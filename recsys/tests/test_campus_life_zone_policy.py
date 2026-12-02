@@ -414,23 +414,26 @@ def test_activation_off_still_applies_every_other_policy():
     assert result["selection"]["rejected"]["policy"] == 1
 
 
-def test_activation_default_is_off():
-    """코드 기본값은 OFF (준비 단계 안전 기본값)."""
-    assert DailySelectionConfig().campus_life_zone_enforced is False
+def test_activation_default_is_enforced():
+    """AUD-26: the code default is ENFORCED (this test used to pin OFF, the
+    rollout-era default)."""
+    assert DailySelectionConfig().campus_life_zone_enforced is True
 
 
 def test_activation_state_is_read_from_config_document():
     from campus_life_zone_policy import campus_life_zone_enforced_from_config
 
-    assert campus_life_zone_enforced_from_config(None) is False
-    assert campus_life_zone_enforced_from_config({}) is False
+    # AUD-26: the config document no longer decides. A missing document, an
+    # explicit False and a malformed value are all ENFORCED (this test used to
+    # pin them as OFF).
+    assert campus_life_zone_enforced_from_config(None) is True
+    assert campus_life_zone_enforced_from_config({}) is True
     assert campus_life_zone_enforced_from_config(
         {"campusLifeZoneEnforced": False}
-    ) is False
+    ) is True
     assert campus_life_zone_enforced_from_config(
         {"campusLifeZoneEnforced": True}
     ) is True
-    # 문자열 "true" 같은 느슨한 값은 활성화로 보지 않는다.
     assert campus_life_zone_enforced_from_config(
         {"campusLifeZoneEnforced": "true"}
-    ) is False
+    ) is True

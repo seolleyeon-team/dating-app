@@ -96,9 +96,16 @@ def test_gate_distinguishes_missing_from_mismatch():
     assert _zone_gate([SINCHON], [SONGDO])[1] == "campus_life_zone_mismatch"
 
 
-def test_missing_zone_is_fail_closed_by_default_and_opt_out_is_explicit():
-    assert _zone_gate([], [SINCHON])[0] is False
-    assert _zone_gate([], [SINCHON], allow_missing=True)[0] is True
+def test_missing_zone_is_fail_closed_and_there_is_no_opt_out():
+    # AUD-26: this test used to pin `allow_missing=True` as an explicit
+    # opt-out. A group without a zone is matched with nobody; asking for the
+    # opt-out is refused instead of honoured.
+    from campus_life_zone_policy import CampusLifeZoneCannotBeDisabled
+
+    assert _zone_gate([], [SINCHON]) == (False, "missing_campus_life_zones")
+    assert _zone_gate([SINCHON], []) == (False, "missing_campus_life_zones")
+    with pytest.raises(CampusLifeZoneCannotBeDisabled):
+        _zone_gate([], [SINCHON], allow_missing=True)
     # 값이 있는데 어긋난 경우는 토글과 무관하게 항상 거부된다.
     assert _zone_gate([SINCHON], [SONGDO], allow_missing=True)[0] is False
 
