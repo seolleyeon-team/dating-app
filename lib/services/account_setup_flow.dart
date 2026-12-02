@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 
@@ -6,7 +8,26 @@ import '../router/route_names.dart';
 import '../shared/utils/privacy_log_utils.dart';
 import 'adult_verification_service.dart';
 import 'auth_service.dart';
+import 'onboarding_route_resolver.dart';
 import 'storage_service.dart';
+
+/// Classifies a failed read of `users/{uid}`.
+AccountSetupRead classifyAccountSetupReadError(Object error) {
+  if (error is FirebaseException) {
+    switch (error.code) {
+      case 'permission-denied':
+      case 'unauthenticated':
+        return AccountSetupRead.permissionDenied;
+      case 'unavailable':
+      case 'deadline-exceeded':
+      case 'network-request-failed':
+        return AccountSetupRead.networkFailure;
+    }
+    return AccountSetupRead.retryableFailure;
+  }
+  if (error is TimeoutException) return AccountSetupRead.networkFailure;
+  return AccountSetupRead.retryableFailure;
+}
 
 /// Post-auth setup orchestration for the Yonsei-email-primary flow.
 ///
@@ -33,43 +54,75 @@ class AccountSetupFlow {
 
   String? get currentAppUserId => _firebaseAuth.currentUser?.uid;
 
-  /// Resolves the current setup gate from the canonical session + server doc.
-  Future<AccountSetupState> resolveCurrentState({
+  /// Resolves the current setup gate from the canonical session + server doc
+  /// and reports how the document was read. Never throws.
+  ///
+  /// A failed read is returned as an unresolved result. It is NOT resolved as
+  /// "no document" (RES-16): that answered `emailVerificationPending` and
+  /// sent a fully set-up user to the student-verification screen, or dropped
+  /// a notification deep link, on any transient read failure.
+  Future<AccountSetupResolution> resolve({
     bool emailLinkPending = false,
   }) async {
     final uid = _firebaseAuth.currentUser?.uid;
     if (uid == null || uid.isEmpty) {
-      return resolveAccountSetupState(
-        hasFirebaseSession: false,
-        userDoc: null,
-        emailLinkPending: emailLinkPending,
-        adultVerificationDisabled:
-            AdultVerificationService.isTemporarilyDisabled,
+      return AccountSetupResolution.resolved(
+        resolveAccountSetupState(
+          hasFirebaseSession: false,
+          userDoc: null,
+          emailLinkPending: emailLinkPending,
+          adultVerificationDisabled:
+              AdultVerificationService.isTemporarilyDisabled,
+        ),
+        read: AccountSetupRead.notNeeded,
       );
     }
 
-    Map<String, dynamic>? userDoc;
+    final Map<String, dynamic>? userDoc;
     try {
       userDoc = await _authService.getUserProfile(uid);
     } catch (e) {
       debugPrint(
         '[SetupFlow] users read failed: ${PrivacyLogUtils.errorSummary(e)}',
       );
-      userDoc = null;
+      return AccountSetupResolution.unresolved(
+        classifyAccountSetupReadError(e),
+      );
     }
-    return resolveAccountSetupState(
-      hasFirebaseSession: true,
+    return AccountSetupResolution.resolved(
+      resolveAccountSetupState(
+        hasFirebaseSession: true,
+        userDoc: userDoc,
+        emailLinkPending: emailLinkPending,
+        adultVerificationDisabled:
+            AdultVerificationService.isTemporarilyDisabled,
+      ),
+      read: userDoc == null
+          ? AccountSetupRead.profileMissing
+          : AccountSetupRead.loaded,
       userDoc: userDoc,
-      emailLinkPending: emailLinkPending,
-      adultVerificationDisabled: AdultVerificationService.isTemporarilyDisabled,
     );
+  }
+
+  /// The current setup gate. Throws [AccountSetupReadException] when the
+  /// users document could not be read.
+  Future<AccountSetupState> resolveCurrentState({
+    bool emailLinkPending = false,
+  }) async {
+    final resolution = await resolve(emailLinkPending: emailLinkPending);
+    return resolution.requireState();
   }
 
   /// Maps a resolved state to the route the app should show next.
   ///
   /// `onboardingRequired` resolves the concrete next onboarding step from the
-  /// server profile (via the untouched onboarding resolver).
-  Future<String> routeForState(AccountSetupState state) async {
+  /// server profile (via the untouched onboarding resolver). Pass the
+  /// [userDoc] the state was resolved from to use it instead of reading the
+  /// document again; a failed read throws [AccountSetupReadException].
+  Future<String> routeForState(
+    AccountSetupState state, {
+    Map<String, dynamic>? userDoc,
+  }) async {
     switch (state) {
       case AccountSetupState.unauthenticated:
         return RouteNames.terms;
@@ -86,10 +139,22 @@ class AccountSetupFlow {
       case AccountSetupState.kakaoFriendSnapshotRequired:
         return RouteNames.kakaoFriendConnect;
       case AccountSetupState.onboardingRequired:
+        if (userDoc != null) {
+          return resolveOnboardingNextRoute(userDoc) ??
+              RouteNames.onboardingBasicInfo;
+        }
         final uid = currentAppUserId;
-        final nextRoute = uid == null
-            ? null
-            : await _authService.getOnboardingNextRoute(uid);
+        if (uid == null) return RouteNames.onboardingBasicInfo;
+        final String? nextRoute;
+        try {
+          nextRoute = await _authService.getOnboardingNextRoute(uid);
+        } catch (e) {
+          debugPrint(
+            '[SetupFlow] onboarding read failed: '
+            '${PrivacyLogUtils.errorSummary(e)}',
+          );
+          throw AccountSetupReadException(classifyAccountSetupReadError(e));
+        }
         return nextRoute ?? RouteNames.onboardingBasicInfo;
       case AccountSetupState.tutorialRequired:
         return RouteNames.welcomeTutorial;
@@ -99,9 +164,15 @@ class AccountSetupFlow {
   }
 
   /// Convenience: resolve + map in one step.
+  ///
+  /// Throws [AccountSetupReadException] when the users document could not be
+  /// read: the caller shows a retry state and does not navigate.
   Future<String> resolveNextRoute({bool emailLinkPending = false}) async {
-    final state = await resolveCurrentState(emailLinkPending: emailLinkPending);
-    return routeForState(state);
+    final resolution = await resolve(emailLinkPending: emailLinkPending);
+    return routeForState(
+      resolution.requireState(),
+      userDoc: resolution.userDoc,
+    );
   }
 
   /// Confirms the locally pending PortOne identity-verification session after

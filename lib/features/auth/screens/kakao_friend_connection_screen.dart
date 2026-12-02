@@ -2,6 +2,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/cupertino.dart';
 
 import '../../../router/route_names.dart';
+import '../../../models/account_setup_state.dart';
 import '../../../services/account_setup_flow.dart';
 import '../../../services/kakao_friend_connection_service.dart';
 import '../../../shared/utils/privacy_log_utils.dart';
@@ -29,6 +30,10 @@ class _KakaoFriendConnectionScreenState
   bool _consentRefused = false;
   String? _errorMessage;
 
+  /// True when the connection is done but the account could not be read to
+  /// decide where to go next. The button then only asks the resolver again.
+  bool _setupReadFailed = false;
+
   @override
   void initState() {
     super.initState();
@@ -53,6 +58,8 @@ class _KakaoFriendConnectionScreenState
       if (status == 'completed' && mounted) {
         await _navigateAfterConnection();
       }
+    } on AccountSetupReadException catch (failure) {
+      _showSetupReadFailure(failure);
     } catch (e) {
       debugPrint(
         '[KakaoConnect] resume check skipped: '
@@ -61,24 +68,43 @@ class _KakaoFriendConnectionScreenState
     }
   }
 
+  /// Throws [AccountSetupReadException] when the account cannot be read: an
+  /// unreadable account is not a destination.
   Future<void> _navigateAfterConnection() async {
     final route = await _setupFlow.resolveNextRoute();
     if (!mounted) return;
     Navigator.of(context).pushNamedAndRemoveUntil(route, (r) => false);
   }
 
+  void _showSetupReadFailure(AccountSetupReadException failure) {
+    if (!mounted) return;
+    setState(() {
+      _setupReadFailed = true;
+      _consentRefused = false;
+      _errorMessage = failure.userMessage;
+    });
+  }
+
   Future<void> _connect() async {
     if (_isConnecting) return;
+    // The connection itself already succeeded: only the routing is retried,
+    // without another Kakao authorization.
+    final routeOnly = _setupReadFailed;
     setState(() {
       _isConnecting = true;
       _errorMessage = null;
       _consentRefused = false;
+      _setupReadFailed = false;
     });
 
     try {
-      await _connectionService.runFullConnectionFlow();
-      if (!mounted) return;
+      if (!routeOnly) {
+        await _connectionService.runFullConnectionFlow();
+        if (!mounted) return;
+      }
       await _navigateAfterConnection();
+    } on AccountSetupReadException catch (failure) {
+      _showSetupReadFailure(failure);
     } on KakaoFriendConnectionException catch (e) {
       // 동의 거절/스냅샷 실패 모두 이 화면에 머무르며 재시도한다. 서버에
       // pending 상태를 쓰는 legacy 호출은 더 이상 존재하지 않는다 (one-time

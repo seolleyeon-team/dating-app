@@ -12,6 +12,7 @@ import '../../shop/widgets/heart_spend_confirmation.dart';
 import '../models/event_team_route_args.dart';
 import '../widgets/event_slot_machine.dart';
 import '../widgets/slot_reel_controller.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class SeasonMeetingRouletteScreen extends StatefulWidget {
   final SeasonMeetingRouletteArgs? args;
@@ -760,7 +761,7 @@ class _ProfileImage extends StatelessWidget {
       return const _ProfileImageFallback();
     }
 
-    return Image.network(
+    return SizedNetworkImage(
       photoUrl!,
       fit: BoxFit.cover,
       errorBuilder: (_, __, ___) => const _ProfileImageFallback(),

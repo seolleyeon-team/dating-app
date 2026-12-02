@@ -16,6 +16,9 @@ import '../../../constants/profile_options.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
+import '../services/onboarding_step_save_guard.dart';
+import '../widgets/onboarding_save_failure.dart';
 
 // =============================================================================
 // 색상 상수
@@ -46,7 +49,14 @@ class HeightSelectionScreen extends StatefulWidget {
     this.maxHeight = profileHeightMax,
     this.onBack,
     this.onComplete,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveHeight,
   });
+
+  /// Test seams. Production reads the user document through [UserService] and
+  /// saves through [OnboardingSaveHelper].
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
+  final Future<void> Function(int height)? saveHeight;
 
   @override
   State<HeightSelectionScreen> createState() => _HeightSelectionScreenState();
@@ -57,23 +67,43 @@ class _HeightSelectionScreenState extends State<HeightSelectionScreen> {
   late int _selectedHeight;
   final StorageService _storageService = StorageService();
   final UserService _userService = UserService();
-  bool _isSavingOnExit = false;
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
+
+  /// The height this screen opened with or last saved. Leaving with the same
+  /// value writes nothing, so a height that has not been loaded yet cannot
+  /// replace the stored one.
+  late int _baselineHeight;
+  late final Future<void> _existingLoad;
+
+  bool get _hasUnsavedChanges => _selectedHeight != _baselineHeight;
 
   @override
   void initState() {
     super.initState();
     _selectedHeight = widget.initialHeight;
+    _baselineHeight = widget.initialHeight;
     _scrollController = FixedExtentScrollController(
       initialItem: widget.initialHeight - widget.minHeight,
     );
-    _loadExistingHeight();
+    _existingLoad = _loadExistingHeight();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingHeight() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-
-    final profile = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? profile;
+    try {
+      profile = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('HeightLoad', error, stackTrace);
+      return;
+    }
     final onboarding = profile?['onboarding'];
     if (onboarding is! Map) return;
 
@@ -85,7 +115,13 @@ class _HeightSelectionScreenState extends State<HeightSelectionScreen> {
 
     final clamped = parsed.clamp(widget.minHeight, widget.maxHeight).toInt();
     if (!mounted) return;
-    setState(() => _selectedHeight = clamped);
+    // A height picked while the read was in flight is newer than the stored
+    // one.
+    if (_hasUnsavedChanges) return;
+    setState(() {
+      _selectedHeight = clamped;
+      _baselineHeight = clamped;
+    });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -97,34 +133,53 @@ class _HeightSelectionScreenState extends State<HeightSelectionScreen> {
     });
   }
 
-  Future<void> _saveCurrentHeight() async {
-    if (_isSavingOnExit) return;
-    _isSavingOnExit = true;
-    try {
-      await OnboardingSaveHelper.saveHeight(_selectedHeight);
-    } finally {
-      _isSavingOnExit = false;
-    }
+  Future<OnboardingStepSaveOutcome> _saveCurrentHeight() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final height = _selectedHeight;
+      await (widget.saveHeight ?? OnboardingSaveHelper.saveHeight)(height);
+      _baselineHeight = height;
+    }, tag: 'HeightSave');
   }
 
   Future<void> _handleBack() async {
-    await _saveCurrentHeight();
-    if (!mounted) return;
+    if (_saveGuard.inFlight) return;
+    int? result = _selectedHeight;
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentHeight,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+      // Leaving without saving must not hand the unsaved height to the
+      // caller either.
+      result = exit == OnboardingStepExit.leaveSaved ? _baselineHeight : null;
+    }
     if (widget.onBack != null) {
       widget.onBack!();
     } else {
-      Navigator.of(context).pop(_selectedHeight);
+      Navigator.of(context).pop(result);
     }
   }
 
   Future<void> _handleComplete() async {
     HapticFeedback.mediumImpact();
-    await _saveCurrentHeight();
+    final outcome = await _saveCurrentHeight();
     if (!mounted) return;
-    if (widget.onComplete != null) {
-      widget.onComplete!.call(_selectedHeight);
-    } else {
-      Navigator.of(context).pop(_selectedHeight);
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        // The saved height, not one scrolled to while the save was running.
+        final saved = _baselineHeight;
+        if (widget.onComplete != null) {
+          widget.onComplete!.call(saved);
+        } else {
+          Navigator.of(context).pop(saved);
+        }
     }
   }
 

@@ -215,10 +215,12 @@ class _SplashScreenState extends State<SplashScreen> {
       final route = await _environment.resolveSetupRoute();
       if (!mounted) return;
 
-      // The setup ladder answers "re-verify the email" when it cannot read
-      // the users doc. If the provider has just hydrated this very account
-      // as student-verified from the server, that answer is a failed read,
-      // not a fact: retry instead of sending the user to log in again.
+      // A failed read of the users doc throws AccountSetupReadException
+      // (handled below with the retry state). The ladder still answers
+      // "re-verify the email" when the doc is missing; if the provider has
+      // just hydrated this very account as student-verified from the server,
+      // that answer is not a fact either: retry instead of sending the user
+      // to log in again.
       final auth = _auth;
       if (route == RouteNames.studentVerification &&
           auth != null &&

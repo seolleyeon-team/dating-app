@@ -16,6 +16,7 @@ import '../../../router/route_names.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/team_meeting_request_service.dart';
 import '../models/event_team_route_args.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 정의
@@ -307,7 +308,7 @@ class _ProfileCard extends StatelessWidget {
                   child: SizedBox.expand(
                     child:
                         member.photoUrl != null && member.photoUrl!.isNotEmpty
-                        ? Image.network(
+                        ? SizedNetworkImage(
                             member.photoUrl!,
                             fit: BoxFit.cover,
                             errorBuilder: (_, __, ___) =>

@@ -23,6 +23,7 @@ import '../../../shared/utils/keyed_stream.dart';
 import '../../../shared/utils/privacy_log_utils.dart';
 import '../../../shared/utils/profile_display_image_resolver.dart';
 import '../../../shared/widgets/seolleyeon_bottom_navigation_bar.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class MyPageScreen extends StatefulWidget {
   final Function(int)? onNavTap;
@@ -617,7 +618,7 @@ class _ProfileCard extends StatelessWidget {
                           color: seol.pink50,
                         ),
                         clipBehavior: Clip.antiAlias,
-                        child: Image.network(
+                        child: SizedNetworkImage(
                           avatarUrl,
                           key: ValueKey(avatarUrl),
                           fit: BoxFit.cover,

@@ -9,6 +9,7 @@
 // =============================================================================
 
 import 'package:flutter/cupertino.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -363,7 +364,7 @@ class _CardStack extends StatelessWidget {
                 ),
                 child: Opacity(
                   opacity: 0.5,
-                  child: Image.network(
+                  child: SizedNetworkImage(
                     profile.imageUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) =>
@@ -461,7 +462,7 @@ class _ProfileCard extends StatelessWidget {
           children: [
             // 이미지
             Positioned.fill(
-              child: Image.network(
+              child: SizedNetworkImage(
                 profile.imageUrl,
                 fit: BoxFit.cover,
                 errorBuilder: (_, __, ___) =>

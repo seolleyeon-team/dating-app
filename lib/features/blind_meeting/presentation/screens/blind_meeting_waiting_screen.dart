@@ -10,6 +10,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../../router/route_names.dart';
+import '../../../../shared/utils/keyed_stream.dart';
 import '../../data/blind_meeting_analytics.dart';
 import '../../data/blind_meeting_repository.dart';
 import '../../domain/blind_meeting_application.dart';
@@ -323,39 +324,12 @@ class _BlindMeetingWaitingScreenState extends State<BlindMeetingWaitingScreen> {
         ),
         const SizedBox(height: 20),
         if (waitingForParty && application.partyId != null)
-          StreamBuilder<BlindMeetingParty?>(
-            stream: _repository.watchParty(application.partyId!),
-            builder: (context, snapshot) {
-              final party = snapshot.data;
-              final completed = party?.completedApplicationUserIds.length ?? 0;
-              final total =
-                  party?.memberCount ?? application.partyMemberIds.length;
-              return BlindMeetingCard(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '$completed/$total명 날짜 신청 완료',
-                      style: BlindMeetingText.sectionTitle(palette.ink),
-                    ),
-                    const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: total <= 0 ? 0 : completed / total,
-                      color: palette.accent,
-                      backgroundColor: palette.surfaceMuted,
-                    ),
-                    if (stage ==
-                        BlindMeetingMatchingStage.waitingForCommonDates) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        '전원이 선택한 날짜 중 겹치는 날이 없어요. DNA 수정에서 날짜를 추가해주세요.',
-                        style: BlindMeetingText.caption(palette.inkSoft),
-                      ),
-                    ],
-                  ],
-                ),
-              );
-            },
+          _PartyProgressCard(
+            repository: _repository,
+            partyId: application.partyId!,
+            fallbackMemberCount: application.partyMemberIds.length,
+            stage: stage,
+            palette: palette,
           )
         else
           BlindMeetingCard(
@@ -521,6 +495,78 @@ class _BlindMeetingWaitingScreenState extends State<BlindMeetingWaitingScreen> {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// How many party members have finished their date application.
+///
+/// The surrounding screen rebuilds on every application event and on every
+/// busy / error flag. This widget owns the party listener so that those
+/// rebuilds keep it: it is reopened only for another party id, and it ends
+/// when the card leaves the screen.
+class _PartyProgressCard extends StatefulWidget {
+  final BlindMeetingRepository repository;
+  final String partyId;
+  final int fallbackMemberCount;
+  final BlindMeetingMatchingStage stage;
+  final BlindMeetingPalette palette;
+
+  const _PartyProgressCard({
+    required this.repository,
+    required this.partyId,
+    required this.fallbackMemberCount,
+    required this.stage,
+    required this.palette,
+  });
+
+  @override
+  State<_PartyProgressCard> createState() => _PartyProgressCardState();
+}
+
+class _PartyProgressCardState extends State<_PartyProgressCard> {
+  final _partyStream =
+      KeyedStream<(BlindMeetingRepository, String), BlindMeetingParty?>();
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = widget.palette;
+    final stage = widget.stage;
+    final partyId = widget.partyId;
+    return StreamBuilder<BlindMeetingParty?>(
+      stream: _partyStream.of((
+        widget.repository,
+        partyId,
+      ), () => widget.repository.watchParty(partyId)),
+      builder: (context, snapshot) {
+        final party = snapshot.data;
+        final completed = party?.completedApplicationUserIds.length ?? 0;
+        final total = party?.memberCount ?? widget.fallbackMemberCount;
+        return BlindMeetingCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '$completed/$total명 날짜 신청 완료',
+                style: BlindMeetingText.sectionTitle(palette.ink),
+              ),
+              const SizedBox(height: 8),
+              LinearProgressIndicator(
+                value: total <= 0 ? 0 : completed / total,
+                color: palette.accent,
+                backgroundColor: palette.surfaceMuted,
+              ),
+              if (stage == BlindMeetingMatchingStage.waitingForCommonDates) ...[
+                const SizedBox(height: 10),
+                Text(
+                  '전원이 선택한 날짜 중 겹치는 날이 없어요. DNA 수정에서 날짜를 추가해주세요.',
+                  style: BlindMeetingText.caption(palette.inkSoft),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }

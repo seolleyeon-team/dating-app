@@ -12,6 +12,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../../router/route_names.dart';
+import '../../../../shared/utils/keyed_stream.dart';
 import '../../../chat/models/chat_room_data.dart';
 import '../../data/blind_meeting_analytics.dart';
 import '../../data/blind_meeting_repository.dart';
@@ -56,6 +57,17 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
   String? _actionError;
   String? _actionNotice;
 
+  // One meeting listener for the lifetime of this meeting id. Every action
+  // reloads the view (`_loading` goes true and back) and several flags
+  // rebuild the screen; neither may reopen the listener.
+  final _meetingStream = KeyedStream<String, BlindMeetingSession?>();
+
+  /// The last stream event the builder saw, and whether the view was loaded
+  /// after it. A view loaded after the latest event is at least as new as
+  /// that event, so its session is shown until the next event arrives.
+  BlindMeetingSession? _seenStreamSession;
+  bool _viewIsNewerThanStream = true;
+
   @override
   void initState() {
     super.initState();
@@ -72,6 +84,7 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
       if (!mounted) return;
       setState(() {
         _view = view;
+        _viewIsNewerThanStream = true;
         _loading = false;
       });
     } catch (error) {
@@ -125,6 +138,33 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
   }
 
   Widget _buildBody(BlindMeetingPalette palette) {
+    final view = _view;
+    if (view == null) return _buildStatus(palette) ?? _notFound();
+
+    // Stays mounted while the view reloads, so the listener survives it.
+    final meetingId = widget.args.meetingId;
+    return StreamBuilder<BlindMeetingSession?>(
+      stream: _meetingStream.of(
+        meetingId,
+        () => _repository.watchMeeting(meetingId),
+      ),
+      builder: (context, snapshot) {
+        if (!identical(snapshot.data, _seenStreamSession)) {
+          _seenStreamSession = snapshot.data;
+          _viewIsNewerThanStream = false;
+        }
+        final status = _buildStatus(palette);
+        if (status != null) return status;
+        final session = _viewIsNewerThanStream
+            ? view.session
+            : snapshot.data ?? view.session;
+        return _wrap(_buildContent(palette, view, session));
+      },
+    );
+  }
+
+  /// The loading or error body, or null when the content should be shown.
+  Widget? _buildStatus(BlindMeetingPalette palette) {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -132,25 +172,15 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
     if (error != null) {
       return _wrap(BlindMeetingErrorState(message: error, onRetry: _load));
     }
-    final view = _view;
-    if (view == null) {
-      return _wrap(
-        const BlindMeetingEmptyState(
-          title: '미팅 정보를 찾을 수 없어요',
-          description: '참가 중인 미팅이 아니거나 이미 종료되었어요.',
-        ),
-      );
-    }
-
-    return StreamBuilder<BlindMeetingSession?>(
-      stream: _repository.watchMeeting(widget.args.meetingId),
-      initialData: view.session,
-      builder: (context, snapshot) {
-        final session = snapshot.data ?? view.session;
-        return _wrap(_buildContent(palette, view, session));
-      },
-    );
+    return null;
   }
+
+  Widget _notFound() => _wrap(
+    const BlindMeetingEmptyState(
+      title: '미팅 정보를 찾을 수 없어요',
+      description: '참가 중인 미팅이 아니거나 이미 종료되었어요.',
+    ),
+  );
 
   Widget _wrap(Widget child) => SingleChildScrollView(
     physics: const BouncingScrollPhysics(),

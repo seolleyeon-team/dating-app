@@ -19,6 +19,8 @@ import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../constants/interest_taxonomy.dart';
 import '../../../services/user_service.dart';
+import '../services/onboarding_step_save_guard.dart';
+import '../widgets/onboarding_save_failure.dart';
 
 // =============================================================================
 // 색상 상수
@@ -77,10 +79,22 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
   final TextEditingController _searchController = TextEditingController();
   final StorageService _storageService = StorageService();
   late final UserService _userService = UserService();
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
   bool _isLoadingExistingInterests = true;
-  bool _isSavingOnExit = false;
-  bool _isHandlingBack = false;
+
+  /// Prerequisite repair shows its save as a busy button.
+  bool _isSavingRepair = false;
   String? _repairError;
+
+  /// The selection this screen loaded or last saved. Leaving with the same
+  /// selection writes nothing, so a selection that has not been loaded yet
+  /// cannot clear the stored one.
+  String _baseline = '';
+  late final Future<void> _existingLoad;
+
+  String get _signature => (_selectedInterests.toList()..sort()).join('|');
+
+  bool get _hasUnsavedChanges => _signature != _baseline;
 
   bool get _isPrerequisiteRepair =>
       widget.mode == InterestsSelectionMode.prerequisiteRepair;
@@ -109,7 +123,7 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
   @override
   void initState() {
     super.initState();
-    _loadExistingInterests();
+    _existingLoad = _loadExistingInterests();
   }
 
   @override
@@ -125,9 +139,14 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
           : await _loadInterestsFromFirestore();
       if (!mounted) return;
       setState(() {
-        _selectedInterests
-          ..clear()
-          ..addAll(interests.take(widget.maxSelection));
+        // Interests picked while the read was in flight are newer than the
+        // stored ones.
+        if (!_hasUnsavedChanges) {
+          _selectedInterests
+            ..clear()
+            ..addAll(interests.take(widget.maxSelection));
+          _baseline = _signature;
+        }
         _isLoadingExistingInterests = false;
       });
     } catch (_) {
@@ -158,14 +177,14 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
         .toList(growable: false);
   }
 
-  Future<void> _saveCurrentInterests() async {
-    if (_isSavingOnExit) return;
-    _isSavingOnExit = true;
-    try {
-      await _saveInterests(_selectedInterests.toList());
-    } finally {
-      _isSavingOnExit = false;
-    }
+  Future<OnboardingStepSaveOutcome> _saveCurrentInterests() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final interests = _selectedInterests.toList();
+      final signature = _signature;
+      await _saveInterests(interests);
+      _baseline = signature;
+    }, tag: 'InterestsSave');
   }
 
   Future<bool> _saveInterests(List<String> interests) async {
@@ -178,33 +197,40 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
   }
 
   Future<void> _handleBack() async {
-    if (_isHandlingBack || _isSavingOnExit) return;
-    _isHandlingBack = true;
-    try {
-      if (_isPrerequisiteRepair) {
-        if (!mounted) return;
-        if (widget.onBack != null) {
-          widget.onBack!();
-        } else {
-          Navigator.of(context).pop();
-        }
-        return;
-      }
+    // A save in flight owns the navigation. It is bounded by the guard's
+    // timeout, so this cannot leave the back button dead.
+    if (_saveGuard.inFlight) return;
+    // Prerequisite repair saves only through its own button.
+    if (!_isPrerequisiteRepair && _hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentInterests,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
+    if (widget.onBack != null) {
+      widget.onBack!();
+    } else {
+      Navigator.of(context).pop();
+    }
+  }
 
-      await _saveCurrentInterests();
-      if (!mounted) return;
-      if (widget.onBack != null) {
-        widget.onBack!();
-      } else {
-        Navigator.of(context).pop();
-      }
-    } finally {
-      _isHandlingBack = false;
+  Future<void> _onNextPressed() async {
+    final outcome = await _saveCurrentInterests();
+    if (!mounted) return;
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        Navigator.of(context).pushNamed(RouteNames.onboardingLifestyle);
     }
   }
 
   Future<void> _completePrerequisiteRepair() async {
-    if (_isSavingOnExit || _isLoadingExistingInterests) return;
+    if (_saveGuard.inFlight || _isLoadingExistingInterests) return;
     if (_selectedInterests.isEmpty) {
       setState(() {
         _repairError = '관심사를 1개 이상 선택해주세요.';
@@ -213,41 +239,31 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
     }
 
     setState(() {
-      _isSavingOnExit = true;
+      _isSavingRepair = true;
       _repairError = null;
     });
 
-    var didPopWithSuccess = false;
-    try {
-      final saved = await _saveInterests(_selectedInterests.toList());
-      if (!mounted) return;
-      if (!saved) {
+    final interests = _selectedInterests.toList();
+    final outcome = await _saveGuard.run(() async {
+      final saved = await _saveInterests(interests);
+      if (!saved) throw StateError('interests were not saved');
+    }, tag: 'InterestsRepairSave');
+    if (!mounted) return;
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
         setState(() {
-          _isSavingOnExit = false;
+          _isSavingRepair = false;
           _repairError = '관심사를 저장하지 못했어요. 다시 시도해주세요.';
         });
-        return;
-      }
-
-      didPopWithSuccess = true;
-      Navigator.of(context).pop(true);
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _isSavingOnExit = false;
-        _repairError = '관심사를 저장하지 못했어요. 다시 시도해주세요.';
-      });
-    } finally {
-      if (!didPopWithSuccess && mounted && _isSavingOnExit) {
-        setState(() {
-          _isSavingOnExit = false;
-        });
-      }
+      case OnboardingStepSaveOutcome.saved:
+        Navigator.of(context).pop(true);
     }
   }
 
   void _toggleInterest(String interest) {
-    if (_isSavingOnExit ||
+    if (_saveGuard.inFlight ||
         (_isPrerequisiteRepair && _isLoadingExistingInterests)) {
       return;
     }
@@ -403,20 +419,12 @@ class _InterestsSelectionScreenState extends State<InterestsSelectionScreen> {
                   enabled: _isPrerequisiteRepair
                       ? _selectedInterests.isNotEmpty &&
                             !_isLoadingExistingInterests &&
-                            !_isSavingOnExit
+                            !_isSavingRepair
                       : true,
-                  loading: _isPrerequisiteRepair && _isSavingOnExit,
+                  loading: _isPrerequisiteRepair && _isSavingRepair,
                   onNext: _isPrerequisiteRepair
                       ? _completePrerequisiteRepair
-                      : widget.onComplete ??
-                            () async {
-                              final navigator = Navigator.of(context);
-                              await _saveCurrentInterests();
-                              if (!mounted) return;
-                              navigator.pushNamed(
-                                RouteNames.onboardingLifestyle,
-                              );
-                            },
+                      : widget.onComplete ?? _onNextPressed,
                 ),
               ),
             ],

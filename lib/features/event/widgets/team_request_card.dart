@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 
 import '../../../data/models/event/event_team_match_model.dart';
 import '../../../data/models/event/team_meeting_request_model.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class _AppColors {
   static const Color primary = Color(0xFFB44AC0);
@@ -267,7 +268,7 @@ class _AvatarCircle extends StatelessWidget {
       ),
       clipBehavior: Clip.antiAlias,
       child: photoUrl != null && photoUrl!.isNotEmpty
-          ? Image.network(
+          ? SizedNetworkImage(
               photoUrl!,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => _placeholder(),

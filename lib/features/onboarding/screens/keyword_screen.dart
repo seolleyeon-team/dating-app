@@ -15,6 +15,7 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
 import '../services/onboarding_step_save_guard.dart';
 import '../widgets/onboarding_save_failure.dart';
 
@@ -34,7 +35,14 @@ class _AppColors {
 // 메인 화면
 // =============================================================================
 class KeywordScreen extends StatefulWidget {
-  const KeywordScreen({super.key, @visibleForTesting this.saveKeywords});
+  const KeywordScreen({
+    super.key,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveKeywords,
+  });
+
+  /// Test seam for the stored user document. Production reads Firestore.
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
 
   /// Test seam for the step save. Production uses [OnboardingSaveHelper].
   final Future<void> Function(List<String> keywords)? saveKeywords;
@@ -50,44 +58,77 @@ class _KeywordScreenState extends State<KeywordScreen> {
   final UserService _userService = UserService();
   final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
 
+  /// The selection this screen loaded or last saved. Leaving with the same
+  /// selection writes nothing, so keywords that have not been loaded yet
+  /// cannot be replaced by an empty list.
+  String _baseline = '';
+  late final Future<void> _existingLoad;
+
+  String get _signature => (_selectedKeywords.toList()..sort()).join('|');
+
+  bool get _hasUnsavedChanges => _signature != _baseline;
+
   bool get _canProceed => _selectedKeywords.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    _loadExistingKeywords();
+    _existingLoad = _loadExistingKeywords();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingKeywords() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-    final data = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('KeywordLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
     final onboarding = data['onboarding'];
     if (onboarding is! Map) return;
     final keywordsRaw = onboarding['keywords'];
-    if (keywordsRaw is List && keywordsRaw.isNotEmpty) {
-      _selectedKeywords.addAll(keywordsRaw.map((e) => e.toString()));
-      if (mounted) setState(() {});
-    }
+    if (keywordsRaw is! List || keywordsRaw.isEmpty) return;
+    // A selection made while the read was in flight is newer than the stored
+    // one.
+    if (_hasUnsavedChanges) return;
+    _selectedKeywords.addAll(keywordsRaw.map((e) => e.toString()));
+    _baseline = _signature;
+    setState(() {});
   }
 
   Future<OnboardingStepSaveOutcome> _saveCurrentKeywords() {
-    final keywords = _selectedKeywords.toList();
-    return _saveGuard.run(
-      () =>
-          (widget.saveKeywords ?? OnboardingSaveHelper.saveKeywords)(keywords),
-      tag: 'KeywordSave',
-    );
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final keywords = _selectedKeywords.toList();
+      final signature = _signature;
+      await (widget.saveKeywords ?? OnboardingSaveHelper.saveKeywords)(
+        keywords,
+      );
+      _baseline = signature;
+    }, tag: 'KeywordSave');
   }
 
   Future<void> _handleBack() async {
-    final outcome = await _saveCurrentKeywords();
-    // A save already running belongs to the tap that started it.
-    if (outcome == OnboardingStepSaveOutcome.alreadyRunning) return;
-    if (!mounted) return;
-    // Saving on the way out is best effort: a failed save must not trap the
-    // user on this step.
+    if (_saveGuard.inFlight) return;
+    // Nothing changed since the load (or the last save): leaving writes
+    // nothing. A failed save keeps the step on screen: the user retries,
+    // keeps editing, or explicitly leaves without saving.
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentKeywords,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
     Navigator.of(context).pop();
   }
 

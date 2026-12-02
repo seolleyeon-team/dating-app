@@ -177,7 +177,14 @@ void main() {
     });
 
     test('a refused stamp is explained with the server reason', () {
-      expect(stampScreen, contains('describeSafetyStampSubmitFailure(e)'));
+      // The call also says whether a season replacement is pending.
+      expect(
+        RegExp(
+          r'describeSafetyStampSubmitFailure\(\s*e,\s*'
+          r'pendingSeasonReplacement: _pendingMode,\s*\)',
+        ).hasMatch(stampScreen),
+        isTrue,
+      );
       expect(stampScreen, contains('Text(notice.title)'));
       expect(stampScreen, contains('Text(notice.message)'));
     });

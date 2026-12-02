@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 
 import '../../../data/models/event/event_team_match_model.dart';
 import '../models/event_team_route_args.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class _AppColors {
   static const Color backgroundLight = Color(0xFFF7F3F8);
@@ -230,7 +231,7 @@ class _MiniAvatar extends StatelessWidget {
           ),
           clipBehavior: Clip.antiAlias,
           child: photoUrl != null && photoUrl!.isNotEmpty
-              ? Image.network(
+              ? SizedNetworkImage(
                   photoUrl!,
                   fit: BoxFit.cover,
                   errorBuilder: (_, __, ___) => _placeholder(),

@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import '../../../data/models/event/team_meeting_request_model.dart';
 import '../../../router/route_names.dart';
 import '../../../services/team_meeting_request_service.dart';
+import '../../../shared/utils/keyed_stream.dart';
 import '../models/event_team_route_args.dart';
 import '../widgets/team_request_card.dart';
 
@@ -24,15 +25,26 @@ class _AppColors {
 }
 
 class TeamRequestsScreen extends StatefulWidget {
-  const TeamRequestsScreen({super.key});
+  // Test seam; production code does not pass it.
+  final TeamMeetingRequestService? service;
+
+  const TeamRequestsScreen({super.key, this.service});
 
   @override
   State<TeamRequestsScreen> createState() => _TeamRequestsScreenState();
 }
 
 class _TeamRequestsScreenState extends State<TeamRequestsScreen> {
-  final TeamMeetingRequestService _service = TeamMeetingRequestService();
+  late final TeamMeetingRequestService _service =
+      widget.service ?? TeamMeetingRequestService();
   String? _currentTeamId;
+
+  // One listener for the list on screen: reopened when the team or the tab
+  // changes, not when the screen rebuilds. The tab is part of the key, so
+  // coming back to a tab asks the service for a new stream instead of
+  // listening to the previous (single-subscription) one again.
+  final _requestsStream =
+      KeyedStream<(String, int), List<TeamMeetingRequestDoc>>();
   bool _loading = true;
   int _selectedTab = 0; // 0 = 받은 요청, 1 = 보낸 요청
 
@@ -104,14 +116,20 @@ class _TeamRequestsScreenState extends State<TeamRequestsScreen> {
                     )
                   : _selectedTab == 0
                   ? _RequestList(
-                      stream: _service.watchReceivedRequests(_currentTeamId!),
+                      stream: _requestsStream.of((
+                        _currentTeamId!,
+                        0,
+                      ), () => _service.watchReceivedRequests(_currentTeamId!)),
                       currentTeamId: _currentTeamId!,
                       onCardTap: _onCardTap,
                       emptyIcon: CupertinoIcons.tray,
                       emptyMessage: '받은 요청이 아직 없어요.\n상대 팀의 요청이 오면 여기에 표시돼요.',
                     )
                   : _RequestList(
-                      stream: _service.watchSentRequests(_currentTeamId!),
+                      stream: _requestsStream.of((
+                        _currentTeamId!,
+                        1,
+                      ), () => _service.watchSentRequests(_currentTeamId!)),
                       currentTeamId: _currentTeamId!,
                       onCardTap: _onCardTap,
                       emptyIcon: CupertinoIcons.paperplane,

@@ -14,6 +14,7 @@ import '../../../shared/widgets/profile_photo_mosaic.dart';
 import '../../../router/route_names.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../matching/models/profile_card_args.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class _AppColors {
   static const Color primary = Color(0xFFFF4B6E);
@@ -1777,7 +1778,7 @@ class _PhotoItem extends StatelessWidget {
                     ),
                   ),
                 )
-              : Image.network(imageUrl, fit: BoxFit.cover),
+              : SizedNetworkImage(imageUrl, fit: BoxFit.cover),
         ),
         if (!locked && onRemove != null)
           Positioned(

@@ -10,6 +10,7 @@
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -303,7 +304,7 @@ class _AvatarStack extends StatelessWidget {
                 ],
               ),
               child: ClipOval(
-                child: Image.network(
+                child: SizedNetworkImage(
                   member.imageUrl,
                   fit: BoxFit.cover,
                   errorBuilder: (_, __, ___) => Container(

@@ -12,6 +12,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart' show Colors;
 import 'dart:ui';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 정의
@@ -581,7 +582,7 @@ class _AvatarGroup extends StatelessWidget {
             ],
           ),
           child: ClipOval(
-            child: Image.network(
+            child: SizedNetworkImage(
               url,
               fit: BoxFit.cover,
               errorBuilder: (_, __, ___) => Container(color: Colors.grey[200]),
@@ -617,7 +618,9 @@ class _AvatarGroup extends StatelessWidget {
                     ),
                   ],
                 ),
-                child: ClipOval(child: Image.network(url, fit: BoxFit.cover)),
+                child: ClipOval(
+                  child: SizedNetworkImage(url, fit: BoxFit.cover),
+                ),
               ),
             );
           }).toList(),
@@ -648,7 +651,7 @@ class _AvatarGroup extends StatelessWidget {
                 ],
               ),
               child: ClipOval(
-                child: Image.network(entry.value, fit: BoxFit.cover),
+                child: SizedNetworkImage(entry.value, fit: BoxFit.cover),
               ),
             ),
           );

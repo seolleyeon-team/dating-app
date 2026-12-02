@@ -9,11 +9,22 @@ import UIKit
   private var screenshotOverlayHideWorkItem: DispatchWorkItem?
   private var secureZones: [String: UITextField] = [:]
 
+  // RES-14: personal values the app keeps locally must not travel in an
+  // iCloud / Finder backup. NSUserDefaults cannot be excluded key by key, so
+  // those values are stored as files in a directory under Application
+  // Support that is marked "excluded from backup"
+  // (lib/services/protected_local_store.dart is the only caller).
+  private let protectedStorageChannelName = "com.seolleyeon.app/protected_storage"
+  private let protectedStorageDirectoryName = "SeolleyeonProtected"
+  // The Firestore offline cache lives under Application Support/firestore.
+  private let firestoreCacheDirectoryName = "firestore"
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
+    excludeLocalDataFromBackup()
     if let registrar = registrar(forPlugin: "CaptureProtectedImagePlugin") {
       registrar.register(
         CaptureProtectedImageViewFactory(),
@@ -44,8 +55,137 @@ import UIKit
           result(FlutterMethodNotImplemented)
         }
       }
+      let protectedStorageChannel = FlutterMethodChannel(
+        name: protectedStorageChannelName,
+        binaryMessenger: controller.binaryMessenger
+      )
+      protectedStorageChannel.setMethodCallHandler { [weak self] call, result in
+        guard let self = self else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        self.handleProtectedStorage(call, result: result)
+      }
     }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  // MARK: - RES-14 backup exclusion
+
+  /// Marks `url` (a file or a directory with everything in it) as excluded
+  /// from iCloud and Finder backups.
+  private func excludeFromBackup(_ url: URL) -> Bool {
+    var target = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    do {
+      try target.setResourceValues(values)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /// Creates `name` under Application Support if needed and excludes it from
+  /// backups. Returns nil when either step fails: nothing is stored in a
+  /// directory that could not be excluded.
+  private func backupExcludedDirectory(named name: String) -> URL? {
+    let fileManager = FileManager.default
+    guard
+      let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    else {
+      return nil
+    }
+    let directory = base.appendingPathComponent(name, isDirectory: true)
+    do {
+      try fileManager.createDirectory(
+        at: directory,
+        withIntermediateDirectories: true,
+        attributes: nil
+      )
+    } catch {
+      return nil
+    }
+    guard excludeFromBackup(directory) else { return nil }
+    return directory
+  }
+
+  /// Runs at every launch: the flag belongs to the directory, and a
+  /// directory that was deleted and created again does not keep it.
+  private func excludeLocalDataFromBackup() {
+    _ = backupExcludedDirectory(named: protectedStorageDirectoryName)
+    // The Firestore SDK keeps its offline cache (documents the user has
+    // read: chats, profiles) here. Excluded defensively, whatever the SDK
+    // itself does.
+    _ = backupExcludedDirectory(named: firestoreCacheDirectoryName)
+  }
+
+  /// One file per key; the key is hex-encoded so that it is a safe file name.
+  private func protectedStorageFile(in directory: URL, key: String) -> URL {
+    let name = key.utf8.map { String(format: "%02x", $0) }.joined()
+    return directory.appendingPathComponent(name, isDirectory: false)
+  }
+
+  private func handleProtectedStorage(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard let directory = backupExcludedDirectory(named: protectedStorageDirectoryName) else {
+      result(
+        FlutterError(
+          code: "unavailable",
+          message: "The backup-excluded directory is not available.",
+          details: nil
+        )
+      )
+      return
+    }
+    let fileManager = FileManager.default
+
+    if call.method == "deleteAll" {
+      let files =
+        (try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+      for file in files {
+        try? fileManager.removeItem(at: file)
+      }
+      result(nil)
+      return
+    }
+
+    guard
+      let arguments = call.arguments as? [String: Any],
+      let key = arguments["key"] as? String,
+      !key.isEmpty
+    else {
+      result(FlutterError(code: "invalid-argument", message: "key is required", details: nil))
+      return
+    }
+    let file = protectedStorageFile(in: directory, key: key)
+
+    switch call.method {
+    case "read":
+      guard let data = try? Data(contentsOf: file) else {
+        result(nil)
+        return
+      }
+      result(String(data: data, encoding: .utf8))
+    case "write":
+      guard let value = arguments["value"] as? String else {
+        result(FlutterError(code: "invalid-argument", message: "value is required", details: nil))
+        return
+      }
+      do {
+        try Data(value.utf8).write(
+          to: file,
+          options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+        result(nil)
+      } catch {
+        result(FlutterError(code: "write-failed", message: error.localizedDescription, details: nil))
+      }
+    case "delete":
+      try? fileManager.removeItem(at: file)
+      result(nil)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
   }
 
   override func applicationWillResignActive(_ application: UIApplication) {

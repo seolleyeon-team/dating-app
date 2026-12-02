@@ -18,6 +18,9 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
+import '../services/onboarding_step_save_guard.dart';
+import '../widgets/onboarding_save_failure.dart';
 import '../../../shared/widgets/mbti_choice_grid.dart';
 
 // =============================================================================
@@ -52,6 +55,37 @@ enum RelationshipPreference { serious, friend, open }
 // =============================================================================
 // 메인 화면
 // =============================================================================
+/// Signature of [OnboardingSaveHelper.saveBasicInfo].
+typedef BasicInfoSave =
+    Future<void> Function({
+      required String nickname,
+      required String gender,
+      required String region,
+      required String education,
+      required int height,
+      required int age,
+      required String grade,
+      required bool isRa,
+      required String mbti,
+      required List<String> loveLanguages,
+      required String relationship,
+    });
+
+/// The values this step saves, comparable field by field.
+typedef _BasicInfoValues = ({
+  String nickname,
+  String gender,
+  String region,
+  String education,
+  int height,
+  int age,
+  String grade,
+  bool isRa,
+  String mbti,
+  String loveLanguages,
+  String relationship,
+});
+
 class BasicInfoScreen extends StatefulWidget {
   final int currentStep;
   final int totalSteps;
@@ -75,7 +109,14 @@ class BasicInfoScreen extends StatefulWidget {
     this.totalSteps = 9,
     this.onBack,
     this.onNext,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveBasicInfo,
   });
+
+  /// Test seams. Production reads the user document through [UserService] and
+  /// saves through [OnboardingSaveHelper].
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
+  final BasicInfoSave? saveBasicInfo;
 
   @override
   State<BasicInfoScreen> createState() => _BasicInfoScreenState();
@@ -106,13 +147,48 @@ class _BasicInfoScreenState extends State<BasicInfoScreen> {
 
   final List<String> _loveLanguages = [];
   RelationshipPreference _relationship = RelationshipPreference.serious;
-  bool _isSavingOnExit = false;
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
+
+  /// The values this screen loaded or last saved. Leaving with the same
+  /// values writes nothing, and a field the user has not touched takes the
+  /// stored value when the read arrives, so defaults that were never loaded
+  /// cannot replace stored values.
+  late _BasicInfoValues _baseline;
+  late final Future<void> _existingLoad;
+
+  String get _mbti =>
+      '${_mbtiE.name.toUpperCase()}${_mbtiN.name.toUpperCase()}${_mbtiF.name.toUpperCase()}${_mbtiJ.name.toUpperCase()}';
+
+  _BasicInfoValues _currentValues() => (
+    nickname: _nicknameController.text.trim(),
+    gender: _gender?.name ?? '',
+    region: _selectedRegion ?? '',
+    education: _selectedEducation ?? '',
+    height: int.tryParse(_heightController.text) ?? 0,
+    age: _age.round(),
+    grade: _selectedGrade,
+    isRa: _isRa,
+    mbti: _mbti,
+    loveLanguages: _loveLanguages.join('|'),
+    relationship: _relationship.name,
+  );
+
+  bool get _hasUnsavedChanges => _currentValues() != _baseline;
 
   @override
   void initState() {
     super.initState();
-    _loadExistingBasicInfo();
+    _baseline = _currentValues();
+    _existingLoad = _loadExistingBasicInfo();
     _showStudentVerificationWelcomeIfNeeded();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _showStudentVerificationWelcomeIfNeeded() async {
@@ -134,9 +210,13 @@ class _BasicInfoScreenState extends State<BasicInfoScreen> {
   }
 
   Future<void> _loadExistingBasicInfo() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-    final data = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('BasicInfoLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
     final onboarding = data['onboarding'];
     if (onboarding is! Map) return;
@@ -151,33 +231,43 @@ class _BasicInfoScreenState extends State<BasicInfoScreen> {
     final mbtiStr = (onboarding['mbti']?.toString() ?? '').toLowerCase();
     final loveLanguagesRaw = onboarding['loveLanguages'];
     final relationshipStr = onboarding['relationship']?.toString() ?? '';
-    if (nickname.isNotEmpty) {
+    // A field edited while the read was in flight is newer than the stored
+    // value: only untouched fields take what was stored.
+    final before = _currentValues();
+    final base = _baseline;
+    if (nickname.isNotEmpty && before.nickname == base.nickname) {
       _nicknameController.text = nickname;
     }
-    if (height is int && height > 0) {
+    if (height is int && height > 0 && before.height == base.height) {
       _heightController.text = height.toString();
     }
-    if (age is int && age > 0) {
+    if (age is int && age > 0 && before.age == base.age) {
       _age = age.toDouble();
     }
-    if (grade != null && _gradeOptions.contains(grade)) {
+    if (grade != null &&
+        _gradeOptions.contains(grade) &&
+        before.grade == base.grade) {
       _selectedGrade = grade;
     }
-    if (isRa is bool) {
+    if (isRa is bool && before.isRa == base.isRa) {
       _isRa = isRa;
     }
-    if (region != null && region.isNotEmpty) {
+    if (region != null && region.isNotEmpty && before.region == base.region) {
       _selectedRegion = region;
     }
-    if (education != null && education.isNotEmpty) {
+    if (education != null &&
+        education.isNotEmpty &&
+        before.education == base.education) {
       _selectedEducation = education;
     }
-    if (genderStr == 'male') {
-      _gender = Gender.male;
-    } else if (genderStr == 'female') {
-      _gender = Gender.female;
+    if (before.gender == base.gender) {
+      if (genderStr == 'male') {
+        _gender = Gender.male;
+      } else if (genderStr == 'female') {
+        _gender = Gender.female;
+      }
     }
-    if (mbtiStr.length >= 4) {
+    if (mbtiStr.length >= 4 && before.mbti == base.mbti) {
       if (mbtiStr[0] == 'e') {
         _mbtiE = MbtiE.e;
       } else if (mbtiStr[0] == 'i') {
@@ -205,55 +295,116 @@ class _BasicInfoScreenState extends State<BasicInfoScreen> {
         }
       }
     }
-    if (loveLanguagesRaw is List && loveLanguagesRaw.isNotEmpty) {
+    if (loveLanguagesRaw is List &&
+        loveLanguagesRaw.isNotEmpty &&
+        before.loveLanguages == base.loveLanguages) {
       _loveLanguages
         ..clear()
         ..addAll(loveLanguagesRaw.map((e) => e.toString()));
     }
-    if (relationshipStr == 'serious') {
-      _relationship = RelationshipPreference.serious;
-    } else if (relationshipStr == 'friend') {
-      _relationship = RelationshipPreference.friend;
-    } else if (relationshipStr == 'open') {
-      _relationship = RelationshipPreference.open;
+    if (before.relationship == base.relationship) {
+      if (relationshipStr == 'serious') {
+        _relationship = RelationshipPreference.serious;
+      } else if (relationshipStr == 'friend') {
+        _relationship = RelationshipPreference.friend;
+      } else if (relationshipStr == 'open') {
+        _relationship = RelationshipPreference.open;
+      }
     }
-    if (mounted) {
-      setState(() {});
-    }
+    // Untouched fields now hold stored values; edited fields stay unsaved.
+    final loaded = _currentValues();
+    _baseline = (
+      nickname: before.nickname == base.nickname
+          ? loaded.nickname
+          : base.nickname,
+      gender: before.gender == base.gender ? loaded.gender : base.gender,
+      region: before.region == base.region ? loaded.region : base.region,
+      education: before.education == base.education
+          ? loaded.education
+          : base.education,
+      height: before.height == base.height ? loaded.height : base.height,
+      age: before.age == base.age ? loaded.age : base.age,
+      grade: before.grade == base.grade ? loaded.grade : base.grade,
+      isRa: before.isRa == base.isRa ? loaded.isRa : base.isRa,
+      mbti: before.mbti == base.mbti ? loaded.mbti : base.mbti,
+      loveLanguages: before.loveLanguages == base.loveLanguages
+          ? loaded.loveLanguages
+          : base.loveLanguages,
+      relationship: before.relationship == base.relationship
+          ? loaded.relationship
+          : base.relationship,
+    );
+    setState(() {});
   }
 
-  Future<void> _saveCurrentBasicInfo() async {
-    if (_isSavingOnExit) return;
-    _isSavingOnExit = true;
-    try {
-      final nickname = _nicknameController.text.trim();
-      final mbti =
-          '${_mbtiE.name.toUpperCase()}${_mbtiN.name.toUpperCase()}${_mbtiF.name.toUpperCase()}${_mbtiJ.name.toUpperCase()}';
-      await OnboardingSaveHelper.saveBasicInfo(
-        nickname: nickname,
-        gender: _gender?.name ?? '',
-        region: _selectedRegion ?? '',
-        education: _selectedEducation ?? '',
-        height: int.tryParse(_heightController.text) ?? 0,
-        age: _age.round(),
-        grade: _selectedGrade,
-        isRa: _isRa,
-        mbti: mbti,
-        loveLanguages: _loveLanguages,
-        relationship: _relationship.name,
+  Future<OnboardingStepSaveOutcome> _saveCurrentBasicInfo() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      // The controllers are gone with the screen; nothing left to read.
+      if (!mounted) return;
+      final values = _currentValues();
+      await (widget.saveBasicInfo ?? OnboardingSaveHelper.saveBasicInfo)(
+        nickname: values.nickname,
+        gender: values.gender,
+        region: values.region,
+        education: values.education,
+        height: values.height,
+        age: values.age,
+        grade: values.grade,
+        isRa: values.isRa,
+        mbti: values.mbti,
+        loveLanguages: List<String>.of(_loveLanguages),
+        relationship: values.relationship,
       );
-    } finally {
-      _isSavingOnExit = false;
-    }
+      _baseline = values;
+    }, tag: 'BasicInfoSave');
   }
 
   Future<void> _handleBack() async {
-    await _saveCurrentBasicInfo();
-    if (!mounted) return;
+    if (_saveGuard.inFlight) return;
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentBasicInfo,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
     if (widget.onBack != null) {
       widget.onBack!();
     } else {
       Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _onNextPressed() async {
+    HapticFeedback.mediumImpact();
+    if (!_validateRequiredFields()) return;
+    final outcome = await _saveCurrentBasicInfo();
+    if (!mounted) return;
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        if (widget.onNext != null) {
+          widget.onNext!.call(
+            _nicknameController.text.trim(),
+            _gender!,
+            _selectedRegion ?? '',
+            _selectedEducation ?? '',
+            int.tryParse(_heightController.text) ?? 0,
+            _age.round(),
+            _mbti,
+            _loveLanguages,
+            _relationship,
+          );
+        } else {
+          Navigator.of(
+            context,
+          ).pushNamed(RouteNames.onboardingInterestsSelection);
+        }
     }
   }
 
@@ -733,44 +884,7 @@ class _BasicInfoScreenState extends State<BasicInfoScreen> {
                   left: 0,
                   right: 0,
                   bottom: 0,
-                  child: _BottomButton(
-                    onNext: () async {
-                      HapticFeedback.mediumImpact();
-                      if (!_validateRequiredFields()) return;
-                      try {
-                        await _saveCurrentBasicInfo();
-                      } catch (e) {
-                        if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('저장 실패: $e'),
-                            backgroundColor: Colors.red,
-                          ),
-                        );
-                        return;
-                      }
-                      if (!context.mounted) return;
-                      final mbti =
-                          '${_mbtiE.name.toUpperCase()}${_mbtiN.name.toUpperCase()}${_mbtiF.name.toUpperCase()}${_mbtiJ.name.toUpperCase()}';
-                      if (widget.onNext != null) {
-                        widget.onNext!.call(
-                          _nicknameController.text.trim(),
-                          _gender!,
-                          _selectedRegion ?? '',
-                          _selectedEducation ?? '',
-                          int.tryParse(_heightController.text) ?? 0,
-                          _age.round(),
-                          mbti,
-                          _loveLanguages,
-                          _relationship,
-                        );
-                      } else {
-                        Navigator.of(
-                          context,
-                        ).pushNamed(RouteNames.onboardingInterestsSelection);
-                      }
-                    },
-                  ),
+                  child: _BottomButton(onNext: _onNextPressed),
                 ),
               ],
             ),

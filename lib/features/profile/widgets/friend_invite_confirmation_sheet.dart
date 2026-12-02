@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 /// 친구 초대 확인 Bottom Sheet — 설레연 톤 (Quiet Romance / Clear Trust)
 ///
@@ -89,7 +90,13 @@ class FriendInviteConfirmationSheet extends StatelessWidget {
                 shape: BoxShape.circle,
                 image: hasImage
                     ? DecorationImage(
-                        image: NetworkImage(imageUrl),
+                        // Decoded at the 84 px circle, not the source
+                        // resolution.
+                        image: sizedNetworkImageProvider(
+                          context,
+                          imageUrl,
+                          box: const Size(84, 84),
+                        ),
                         fit: BoxFit.cover,
                       )
                     : null,

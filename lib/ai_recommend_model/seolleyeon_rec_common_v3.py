@@ -47,6 +47,7 @@ from campus_life_zone_policy import (  # noqa: F401
     campus_zone_compatibility,
     has_compatible_campus_life_zone,
     load_campus_life_zone_activation_with_version,
+    resolve_campus_life_zone_override,
     normalize_campus_life_zones,
     read_campus_life_zones_from_user_doc,
     read_persisted_campus_life_zones,
@@ -797,7 +798,8 @@ def resolve_campus_life_zone_activation(
     조회가 필요한데 실패하면 예외가 그대로 올라가 배치가 중단된다.
     """
     if override is not None:
-        return (ACTIVATION_ENFORCED if override else ACTIVATION_OFF), 0
+        # AUD-26: an explicit "off" is refused, never honoured.
+        return resolve_campus_life_zone_override(override), 0
     return load_campus_life_zone_activation_for_project(
         project_id, database=database
     )

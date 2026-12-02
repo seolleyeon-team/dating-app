@@ -34,11 +34,16 @@ abstract class SafetyStampBleTransport {
 
   /// Scans for the partner's advertisement and emits the RSSI of every
   /// matching sighting until [timeout] or [stopScan].
+  ///
+  /// [otherPartnerServiceUuids]: in a group room any other participant of
+  /// the meeting counts as "the partner"; their promise-scoped UUIDs are
+  /// matched as well.
   Stream<int> scanForPartner({
     required String partnerServiceUuid,
     required String legacyServiceUuid,
     required Set<String> partnerNames,
     required Duration timeout,
+    Set<String> otherPartnerServiceUuids = const <String>{},
   });
 
   Future<void> stopScan();
@@ -137,8 +142,12 @@ class FlutterSafetyStampBleTransport implements SafetyStampBleTransport {
     required String legacyServiceUuid,
     required Set<String> partnerNames,
     required Duration timeout,
+    Set<String> otherPartnerServiceUuids = const <String>{},
   }) {
-    final partnerServiceGuid = Guid(partnerServiceUuid);
+    final partnerServiceGuids = <Guid>{
+      Guid(partnerServiceUuid),
+      for (final uuid in otherPartnerServiceUuids) Guid(uuid),
+    };
     late final StreamController<int> controller;
     StreamSubscription<List<ScanResult>>? subscription;
 
@@ -148,7 +157,7 @@ class FlutterSafetyStampBleTransport implements SafetyStampBleTransport {
           for (final result in results) {
             final advertisement = result.advertisementData;
             final hasPartnerService = advertisement.serviceUuids.any(
-              (service) => service == partnerServiceGuid,
+              partnerServiceGuids.contains,
             );
 
             if (!hasPartnerService) {
@@ -167,7 +176,7 @@ class FlutterSafetyStampBleTransport implements SafetyStampBleTransport {
             // both platforms. The fixed UUID remains in the filter for old
             // builds. Do not use withNames: iOS may omit or normalize local
             // names.
-            withServices: [partnerServiceGuid, Guid(legacyServiceUuid)],
+            withServices: [...partnerServiceGuids, Guid(legacyServiceUuid)],
             timeout: timeout,
             androidUsesFineLocation: true,
           );

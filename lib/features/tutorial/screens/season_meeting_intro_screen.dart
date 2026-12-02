@@ -13,6 +13,7 @@ import 'dart:ui';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import '../../../router/route_names.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -325,7 +326,7 @@ class _EventCard extends StatelessWidget {
           children: [
             // 배경 이미지
             Positioned.fill(
-              child: Image.network(
+              child: SizedNetworkImage(
                 'https://lh3.googleusercontent.com/aida-public/AB6AXuDIzeAuIYaRUxnoZ4CYkgzsDZnHZ1lHW9heZAPx8BVDVLcP0JCvYzJZA22Ci5vSP0SYf0OZeCTnGYxz5mF1OWdQBsLENkg0PPumFiYXMsX_G1T_TWnBhzubbHrFfeBF0gDPJ7JNuctcOSYru_PHJca5noPbuS8f5l4hDFd0eNnJWR9jSll9TZVgqTcL_LUvPFhXUH6Du3vdg9ejT2nZl5-UVe6gopy7u2TEhFlzQYGsYkp_uhNnR2HukqTcCfvHIu9AMXqkLpBFuCc',
                 fit: BoxFit.cover,
                 errorBuilder: (_, __, ___) =>

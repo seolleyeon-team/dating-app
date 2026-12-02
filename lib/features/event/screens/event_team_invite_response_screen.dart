@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 
 import '../../../services/event_team_service.dart';
 import '../../../services/storage_service.dart';
+import '../../../shared/utils/keyed_stream.dart';
 import '../models/event_team_route_args.dart';
 import '../widgets/team_invite_response_sheet.dart';
 
@@ -18,7 +19,16 @@ class _C {
 class EventTeamInviteResponseScreen extends StatefulWidget {
   final EventTeamInviteResponseArgs args;
 
-  const EventTeamInviteResponseScreen({super.key, required this.args});
+  // Test seams; production code passes neither.
+  final EventTeamService? eventTeamService;
+  final StorageService? storageService;
+
+  const EventTeamInviteResponseScreen({
+    super.key,
+    required this.args,
+    this.eventTeamService,
+    this.storageService,
+  });
 
   @override
   State<EventTeamInviteResponseScreen> createState() =>
@@ -27,8 +37,14 @@ class EventTeamInviteResponseScreen extends StatefulWidget {
 
 class _EventTeamInviteResponseScreenState
     extends State<EventTeamInviteResponseScreen> {
-  final EventTeamService _eventTeam = EventTeamService();
-  final StorageService _storage = StorageService();
+  late final EventTeamService _eventTeam =
+      widget.eventTeamService ?? EventTeamService();
+  late final StorageService _storage =
+      widget.storageService ?? StorageService();
+
+  // Loading the user id rebuilds this screen; the invite listener follows
+  // the invite id only.
+  final _inviteStream = KeyedStream<String, EventTeamInviteDoc?>();
 
   String? _meId;
   bool _sheetShown = false;
@@ -79,7 +95,10 @@ class _EventTeamInviteResponseScreenState
       ),
       child: SafeArea(
         child: StreamBuilder<EventTeamInviteDoc?>(
-          stream: _eventTeam.watchInvite(widget.args.inviteId),
+          stream: _inviteStream.of(
+            widget.args.inviteId,
+            () => _eventTeam.watchInvite(widget.args.inviteId),
+          ),
           builder: (context, snap) {
             final invite = snap.data;
             if (snap.connectionState == ConnectionState.waiting &&

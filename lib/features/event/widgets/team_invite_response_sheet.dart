@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../../../services/event_team_service.dart';
 import '../../../services/storage_service.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 /// 팀 초대 상세 응답 Bottom Sheet
 /// 설레연 톤 — Quiet Romance / Clear Trust
@@ -290,7 +291,7 @@ class _TeamInviteResponseSheetState extends State<_TeamInviteResponseSheet> {
           // 프로필 이미지
           ClipOval(
             child: p.imageUrl != null && p.imageUrl!.isNotEmpty
-                ? Image.network(
+                ? SizedNetworkImage(
                     p.imageUrl!,
                     width: 56,
                     height: 56,

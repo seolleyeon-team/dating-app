@@ -3,11 +3,13 @@ import 'package:flutter/services.dart';
 
 import '../../../../router/route_names.dart';
 import '../../../../shared/utils/error_text.dart';
+import '../../../../shared/utils/keyed_stream.dart';
 import '../../data/blind_meeting_repository.dart';
 import '../../domain/blind_meeting_application.dart';
 import '../../domain/blind_meeting_party.dart';
 import '../theme/blind_meeting_palette.dart';
 import '../widgets/blind_meeting_common.dart';
+import '../../../../shared/widgets/sized_network_image.dart';
 
 class BlindMeetingPartyScreen extends StatefulWidget {
   final BlindMeetingRepository? repository;
@@ -29,6 +31,10 @@ class _BlindMeetingPartyScreenState extends State<BlindMeetingPartyScreen> {
   bool _busy = false;
   String? _error;
   BlindMeetingApplication? _application;
+
+  // `_busy` and `_error` rebuild this screen; the party listener follows the
+  // party id only.
+  final _partyStream = KeyedStream<String, BlindMeetingParty?>();
 
   @override
   void initState() {
@@ -166,7 +172,10 @@ class _BlindMeetingPartyScreenState extends State<BlindMeetingPartyScreen> {
                 : _partyId == null
                 ? _errorBody(palette)
                 : StreamBuilder<BlindMeetingParty?>(
-                    stream: _repository.watchParty(_partyId!),
+                    stream: _partyStream.of(
+                      _partyId!,
+                      () => _repository.watchParty(_partyId!),
+                    ),
                     builder: (context, snapshot) {
                       if (!snapshot.hasData) {
                         return snapshot.hasError
@@ -311,7 +320,14 @@ class _MemberCard extends StatelessWidget {
               CircleAvatar(
                 radius: 28,
                 backgroundColor: palette.surfaceMuted,
-                backgroundImage: url.isNotEmpty ? NetworkImage(url) : null,
+                // Decoded at the 56 px circle, not the source resolution.
+                backgroundImage: url.isNotEmpty
+                    ? sizedNetworkImageProvider(
+                        context,
+                        url,
+                        box: const Size(56, 56),
+                      )
+                    : null,
                 child: url.isEmpty
                     ? Icon(Icons.person, color: palette.inkFaint)
                     : null,

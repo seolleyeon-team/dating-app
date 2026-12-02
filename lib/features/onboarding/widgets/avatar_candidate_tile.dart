@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'avatar_generation_models.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 /// 아바타 후보 단일 타일.
 ///
@@ -63,7 +64,7 @@ class AvatarCandidateTile extends StatelessWidget {
                         _brokenImage(),
                   )
                 else
-                  Image.network(
+                  SizedNetworkImage(
                     candidate.previewUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (context, error, stackTrace) =>

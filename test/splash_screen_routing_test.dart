@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:seolleyeon/features/splash/splash_screen.dart';
+import 'package:seolleyeon/models/account_setup_state.dart';
 import 'package:seolleyeon/providers/auth_provider.dart';
 import 'package:seolleyeon/router/route_names.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -275,6 +276,64 @@ void main() {
     await _advance(tester, const Duration(milliseconds: 1500));
 
     expect(find.text('route:${RouteNames.terms}'), findsOneWidget);
+    h.provider.dispose();
+  });
+
+  // RES-16: the resolver now reports an unreadable users document as
+  // AccountSetupReadException instead of answering "verify the email again".
+  for (final read in [
+    AccountSetupRead.networkFailure,
+    AccountSetupRead.permissionDenied,
+    AccountSetupRead.retryableFailure,
+  ]) {
+    testWidgets('RES-16: users document unreadable (${read.name}) shows the '
+        'existing retry state and routes after recovery', (tester) async {
+      final h = AuthHarness()..signedInAs('u1');
+      final env = _FakeSplashEnvironment(h.session)
+        ..routeError = AccountSetupReadException(read);
+      await tester.pumpWidget(_app(h.start(), env));
+      await _advance(tester, const Duration(milliseconds: 1500));
+
+      expect(find.byKey(const ValueKey('splash-retry')), findsOneWidget);
+      expect(
+        find.text('route:${RouteNames.studentVerification}'),
+        findsNothing,
+      );
+      expect(find.text('route:${RouteNames.terms}'), findsNothing);
+      expect(h.auth.signOutCalls, 0);
+
+      // Still failing: one retry state, not a second one and not a route.
+      await tester.tap(find.byKey(const ValueKey('splash-retry')));
+      await _advance(tester, const Duration(milliseconds: 100));
+      expect(find.byKey(const ValueKey('splash-retry')), findsOneWidget);
+
+      env.routeError = null;
+      await tester.tap(find.byKey(const ValueKey('splash-retry')));
+      await _advance(tester, const Duration(milliseconds: 100));
+      expect(find.text('route:${RouteNames.main}'), findsOneWidget);
+      h.provider.dispose();
+    });
+  }
+
+  testWidgets('RES-16: app restart after an unreadable users document '
+      'routes the account as it is', (tester) async {
+    final h = AuthHarness()..signedInAs('u1');
+    final env = _FakeSplashEnvironment(h.session)
+      ..routeError = const AccountSetupReadException(
+        AccountSetupRead.networkFailure,
+      );
+    await tester.pumpWidget(_app(h.start(), env));
+    await _advance(tester, const Duration(milliseconds: 1500));
+    expect(find.byKey(const ValueKey('splash-retry')), findsOneWidget);
+
+    // Restart: a new splash over the same session, the read works again.
+    await tester.pumpWidget(const SizedBox.shrink());
+    env.routeError = null;
+    await tester.pumpWidget(_app(h.provider, env));
+    await _advance(tester, const Duration(milliseconds: 1500));
+
+    expect(find.text('route:${RouteNames.main}'), findsOneWidget);
+    expect(find.byKey(const ValueKey('splash-retry')), findsNothing);
     h.provider.dispose();
   });
 
