@@ -245,9 +245,27 @@ export function isBambooContentReport(contentType: unknown, source: unknown): bo
 }
 
 /**
- * True for an open account report of exactly this pair. A Bamboo report is
- * never an account report: its `reportedId` is the anonymous author, so
- * matching one here would answer "did X write what I reported?" (NEW-20).
+ * True for an account (profile) report, whatever its status. A Bamboo report
+ * is never an account report: its `reportedId` is the anonymous author.
+ * Reports written before `reportKind` existed carry neither a kind nor a
+ * source and are account reports too.
+ *
+ * RES-03: the moderation console decides which queue a report belongs to
+ * with this same predicate, so every report that can block its pair from
+ * reporting again can also be closed there.
+ */
+export function isAccountReportData(
+  data: Record<string, unknown> | undefined,
+): boolean {
+  if (!data) return false;
+  if (isBambooContentReport(data.contentType, data.source)) return false;
+  if (data.reportKind === "community") return false;
+  return data.contentId == null && data.contentSnapshot == null;
+}
+
+/**
+ * True for an open account report of exactly this pair. Matching a Bamboo
+ * report here would answer "did X write what I reported?" (NEW-20).
  */
 export function isOpenAccountReportOfPair(
   data: Record<string, unknown> | undefined,
@@ -257,9 +275,7 @@ export function isOpenAccountReportOfPair(
   if (!data) return false;
   if (data.reporterId !== reporterUid || data.reportedId !== reportedUid) return false;
   if (!OPEN_REPORT_STATUSES.has(asString(data.status))) return false;
-  if (isBambooContentReport(data.contentType, data.source)) return false;
-  if (data.reportKind === "community") return false;
-  return data.contentId == null && data.contentSnapshot == null;
+  return isAccountReportData(data);
 }
 
 function getCallableData(request: CallableRequest<unknown>): Record<string, unknown> {

@@ -36,6 +36,11 @@ import {
 } from "./accountDeletionAuthorization";
 import { releaseAdultIdentityOwnership } from "./adultIdentityOwnership";
 import { kakaoIdentityHash } from "./kakaoIdentityLink";
+import {
+  DELETION_LOCK_SANCTION_FIELD,
+  SANCTION_IDENTITY_HMAC_KEY,
+  captureSanctionIdentityOnUserMutation,
+} from "./sanctionIdentityRegistry";
 import { normalizeYonseiEmail } from "./studentVerificationEmail";
 
 const DEFAULT_SOURCE_PHOTO_BUCKET = "seolleyeon-final-private-source-photos";
@@ -62,6 +67,8 @@ export const CLEANUP_AVATAR_MEDIA_CALLABLE_OPTIONS: CallableOptions = {
   memory: "512MiB",
   invoker: "public",
   enforceAppCheck: true,
+  // RES-02: deleting a SANCTIONED account records its mailbox HMAC first.
+  secrets: [SANCTION_IDENTITY_HMAC_KEY],
 };
 
 export type AvatarCleanupReason = "consent_withdrawal" | "account_deletion";
@@ -1158,21 +1165,34 @@ export function createAvatarCleanupFirestoreExecutor(
           return;
         case "lockAccountForDeletion":
           if (await skipUserDocOperation()) return;
-          await firestore
-            .collection("users")
-            .doc(uid)
-            .set(
-              {
-                status: "deleting",
-                isWithdrawn: true,
-                withdrawnAt: now,
-                loginDisabled: true,
-                profileVisible: false,
-                canRejoin: false,
-                updatedAt: now,
-              },
-              { merge: true },
-            );
+          // RES-02: the lock overwrites `status` (banned / suspended become
+          // "deleting"), so the sanction is read in the SAME transaction and
+          // its registry entry is committed with the lock — before any
+          // identity document of this account is deleted. A sanctioned
+          // account whose registry cannot be written aborts here with a
+          // retryable error and nothing has been deleted yet. What the lock
+          // observed is stamped on the document so a resumed deletion does
+          // not have to infer it from the overwritten status.
+          await captureSanctionIdentityOnUserMutation(
+            firestore,
+            uid,
+            (transaction, userRef, sanction) => {
+              transaction.set(
+                userRef,
+                {
+                  [DELETION_LOCK_SANCTION_FIELD]: sanction ?? "none",
+                  status: "deleting",
+                  isWithdrawn: true,
+                  withdrawnAt: now,
+                  loginDisabled: true,
+                  profileVisible: false,
+                  canRejoin: false,
+                  updatedAt: now,
+                },
+                { merge: true },
+              );
+            },
+          );
           await firestore
             .collection("publicProfiles")
             .doc(uid)
@@ -1187,7 +1207,16 @@ export function createAvatarCleanupFirestoreExecutor(
             .catch(() => undefined);
           return;
         case "deletePublicUser":
-          await firestore.collection("users").doc(uid).delete();
+          // RES-02: last point at which the sanction state exists. A sanction
+          // applied AFTER the lock (a moderation decision racing the
+          // deletion) is captured here, atomically with the delete.
+          await captureSanctionIdentityOnUserMutation(
+            firestore,
+            uid,
+            (transaction, userRef) => {
+              transaction.delete(userRef);
+            },
+          );
           return;
         case "deleteAuthUser": {
           const authIds = new Set(

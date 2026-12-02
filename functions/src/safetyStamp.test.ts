@@ -296,3 +296,70 @@ describe("B-12 submitSafetyStamp reads no client-supplied time", () => {
     assert.deepEqual([...new Set(requestFields)], ["phase", "promiseId", "roomId", "verification"]);
   });
 });
+
+// RES-06 follow-up: which schedule an arrival stamp is judged against.
+import { resolveSafetyStampSchedule } from "./safetyStamp";
+
+describe("safety stamp schedule source (RES-06 follow-up)", () => {
+  const lock = { promiseId: "p1", meetupStartAtMs: 1_800_000_000_000, observedAtMs: 1_799_000_000_000 };
+  const base = { phase: "meetup" as const, promiseId: "p1", isSeasonRoom: true, lock };
+
+  it("a confirmed promise always uses its own dateTime (B-12 unchanged), season room or not", () => {
+    for (const promiseStatus of ["confirmed", "in_progress"]) {
+      assert.deepEqual(resolveSafetyStampSchedule({ ...base, promiseStatus }), { kind: "promise" });
+      assert.deepEqual(
+        resolveSafetyStampSchedule({ ...base, promiseStatus, isSeasonRoom: false, lock: null }),
+        { kind: "promise" }
+      );
+    }
+  });
+
+  it("season meeting, replacement pending / rejected / withdrawn: the server lock's active time", () => {
+    for (const promiseStatus of ["requested", "rejected", "cancelled", "canceled"]) {
+      assert.deepEqual(resolveSafetyStampSchedule({ ...base, promiseStatus }), {
+        kind: "season_active_lock",
+        startMs: lock.meetupStartAtMs,
+      });
+    }
+  });
+
+  it("an ordinary promise never takes the lock path", () => {
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, isSeasonRoom: false, promiseStatus: "requested" }),
+      { kind: "refused", reason: "not_confirmed" }
+    );
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, isSeasonRoom: false, promiseStatus: "cancelled" }),
+      { kind: "refused", reason: "terminal" }
+    );
+  });
+
+  it("season room without a lock, a lock for another promise, goodbye, completed: refused as before", () => {
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, lock: null, promiseStatus: "requested" }),
+      { kind: "refused", reason: "not_confirmed" }
+    );
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, lock: null, promiseStatus: "rejected" }),
+      { kind: "refused", reason: "terminal" }
+    );
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, promiseId: "p2", promiseStatus: "requested" }),
+      { kind: "refused", reason: "not_confirmed" }
+    );
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, phase: "goodbye", promiseStatus: "requested" }),
+      { kind: "refused", reason: "not_confirmed" }
+    );
+    for (const promiseStatus of ["completed", "expired"]) {
+      assert.deepEqual(resolveSafetyStampSchedule({ ...base, promiseStatus }), {
+        kind: "refused",
+        reason: "terminal",
+      });
+    }
+    assert.deepEqual(resolveSafetyStampSchedule({ ...base, promiseStatus: "" }), {
+      kind: "refused",
+      reason: "not_confirmed",
+    });
+  });
+});

@@ -142,7 +142,8 @@ test("S3 just before / just after each threshold; one alert per level; hourly ov
   const justBeforeDeadline = await at(24 * HOUR - 1);
   assert.deepEqual(justBeforeDeadline.ids, [`${id}_20h_once`, `${id}_23h_once`]);
   assert.equal(justBeforeDeadline.stats.created, 0);
-  const overdueId = moderationAlertId(id, "overdue", t0 + 24 * HOUR);
+  const overdueId = moderationAlertId(id, "overdue", t0 + 24 * HOUR, t0 + 24 * HOUR);
+  assert.equal(overdueId, `${id}_overdue_h00`);
   const atDeadline = await at(24 * HOUR);
   assert.deepEqual(atDeadline.ids, [`${id}_20h_once`, `${id}_23h_once`, overdueId].sort());
   assert.equal(atDeadline.stats.created, 1);
@@ -153,7 +154,7 @@ test("S3 just before / just after each threshold; one alert per level; hourly ov
     assert.equal(again.stats.existing, 1);
     assert.equal(again.ids.length, 3);
   }
-  // next clock hour while still open: one reminder (unchanged 2026-09-17 behaviour)
+  // next hour after the deadline while still open: one reminder (RES-11 hourly bucket h01)
   const nextHour = await at(25 * HOUR);
   assert.equal(nextHour.stats.created, 1);
   assert.equal(nextHour.ids.length, 4);
@@ -165,28 +166,34 @@ test("S3 just before / just after each threshold; one alert per level; hourly ov
   assert.equal(closed.ids.length, 4);
 });
 
-test("S4 processed reports, account reports and malformed legacy documents are never alerted", async () => {
+test("S4 processed reports and malformed legacy documents are never alerted; open account reports are (RES-03)", async () => {
   await wipe();
   const now = Date.now();
   const old = now - 40 * HOUR;
   const ids = await seed("skip", [
     bamboo(old, { status: "actioned" }),
     bamboo(old, { status: "dismissed" }),
-    account(old),
-    account(old, { status: "reviewing" }),
+    account(old, { status: "actioned" }),
+    account(old, { status: "dismissed" }),
     bamboo(old, { status: "test_only" }),
     { ...bamboo(old), status: undefined as unknown as string },
     // no createdAt and no deadlineAt: cannot be due, must not throw
     { reporterId: "rep", reportedId: "author", reason: "x", source: "bamboo_post", status: "pending" },
   ].map((doc) => Object.fromEntries(Object.entries(doc).filter(([, v]) => v !== undefined))));
-  const [open, reviewing, playReview] = await seed("alert", [
+  const [open, reviewing, playReview, accountOpen, accountReviewing] = await seed("alert", [
     bamboo(old),
     bamboo(old, { status: "reviewing" }),
     bamboo(old, { dataPartition: "play_review", reviewFixture: true }),
+    account(old),
+    account(old, { status: "reviewing" }),
   ]);
   const stats = await runCommunityModerationDeadlineSweep(db, { nowMs: now });
-  assert.equal(stats.created, 3);
-  assert.equal(stats.scanned, 3, "only open Bamboo reports are read");
+  assert.equal(stats.created, 5);
+  assert.equal(stats.scanned, 5, "only open reports of the two console queues are read");
+  assert.equal((await alertsOf(accountOpen))[0].get("level"), "overdue");
+  assert.equal((await alertsOf(accountOpen))[0].get("queue"), "account", "the alert names its queue");
+  assert.equal((await alertsOf(accountReviewing))[0].get("queue"), "account");
+  assert.equal((await alertsOf(open))[0].get("queue"), "bamboo");
   for (const id of ids) assert.equal((await alertsOf(id)).length, 0, id);
   assert.equal((await alertsOf(open))[0].get("level"), "overdue");
   assert.equal((await alertsOf(reviewing))[0].get("level"), "overdue");
@@ -195,32 +202,33 @@ test("S4 processed reports, account reports and malformed legacy documents are n
   assert.equal((await alertsOf(open))[0].get("unread"), true);
 });
 
-test("S5 1,050 due reports among 1,850: every one alerted exactly once, pages bounded", async () => {
+test("S5 1,250 due reports (1,050 Bamboo + 200 account) among 1,850: every one alerted exactly once, pages bounded", async () => {
   await wipe();
   const now = Date.now();
   const due = await seed("many", Array.from({ length: 1050 }, (_, i) =>
     bamboo(now - 21 * HOUR - i * 1000, i % 3 === 0 ? { source: "bamboo_comment" } : i % 5 === 0 ? { status: "reviewing" } : {})));
   await seed("young", Array.from({ length: 300 }, (_, i) => bamboo(now - HOUR - i)));
   await seed("closed", Array.from({ length: 300 }, (_, i) => bamboo(now - 50 * HOUR - i, { status: i % 2 ? "actioned" : "dismissed" })));
-  await seed("acct", Array.from({ length: 200 }, (_, i) => account(now - 50 * HOUR - i)));
+  const dueAccount = await seed("acct", Array.from({ length: 200 }, (_, i) => account(now - 50 * HOUR - i)));
+  due.push(...dueAccount);
   const started = Date.now();
   const first = await runCommunityModerationDeadlineSweep(db, { nowMs: now });
   const firstMs = Date.now() - started;
-  assert.equal(first.scanned, 1050, "reads are bounded by the due open Bamboo reports, not by the collection");
-  assert.equal(first.due, 1050);
-  assert.equal(first.created, 1050);
+  assert.equal(first.scanned, 1250, "reads are bounded by the due open reports, not by the collection");
+  assert.equal(first.due, 1250);
+  assert.equal(first.created, 1250);
   assert.equal(first.existing, 0);
   assert.equal(first.truncated, false);
   const alerts = await alertDocs();
-  assert.equal(alerts.length, 1050);
+  assert.equal(alerts.length, 1250);
   assert.deepEqual([...new Set(alerts.map((d) => d.get("reportId")))].sort(), [...due].sort());
   const startedAgain = Date.now();
   const second = await runCommunityModerationDeadlineSweep(db, { nowMs: now });
   const secondMs = Date.now() - startedAgain;
   assert.equal(second.created, 0);
-  assert.equal(second.existing, 1050);
-  assert.equal((await alertDocs()).length, 1050);
-  console.log(`[AUD-14 S5] 1850 reports / 1050 due: run 1 = ${first.scanned} report reads + ${first.due} alert reads, ` +
+  assert.equal(second.existing, 1250);
+  assert.equal((await alertDocs()).length, 1250);
+  console.log(`[AUD-14 S5] 1850 reports / 1250 due: run 1 = ${first.scanned} report reads + ${first.due} alert reads, ` +
     `${first.created} writes, ${first.pages} pages, ${firstMs} ms; run 2 = ${second.scanned} + ${second.due} reads, ` +
     `${second.created} writes, ${secondMs} ms`);
 });
@@ -261,8 +269,12 @@ test("S8 while the composite index is missing the sweep falls back to a status s
   await wipe();
   const now = Date.now();
   const due = await seed("fb", Array.from({ length: 230 }, (_, i) => bamboo(now - 25 * HOUR - i * 1000)));
-  await seed("fbskip", [...Array.from({ length: 30 }, (_, i) => account(now - 25 * HOUR - i)), bamboo(now - HOUR), bamboo(now - 30 * HOUR, { status: "dismissed" })]);
-  // What production answers until reports(source,status,createdAt) is built.
+  due.push(...await seed("fbacct", Array.from({ length: 30 }, (_, i) => account(now - 25 * HOUR - i))));
+  // written before reportKind existed: only the status scan can find it (no field to query)
+  due.push(...await seed("fblegacy", [{ reporterId: "rep", reportedId: "other", reason: "old", status: "pending", createdAt: Timestamp.fromMillis(now - 30 * HOUR) }]));
+  await seed("fbskip", [bamboo(now - HOUR), account(now - HOUR), bamboo(now - 30 * HOUR, { status: "dismissed" }), account(now - 30 * HOUR, { status: "dismissed" })]);
+  // What production answers until reports(source | reportKind, status, createdAt) is built.
+  let missingIndexField = "reportKind";
   const withoutIndex = new Proxy(db, {
     get(target, prop) {
       if (prop !== "collection") {
@@ -276,7 +288,7 @@ test("S8 while the composite index is missing the sweep falls back to a status s
           get(inner, key) {
             if (key === "where") {
               return (field: string, ...rest: unknown[]) => {
-                if (field === "source") throw Object.assign(new Error("9 FAILED_PRECONDITION: The query requires an index."), { code: 9 });
+                if (field === missingIndexField) throw Object.assign(new Error("9 FAILED_PRECONDITION: The query requires an index."), { code: 9 });
                 return (inner.where as (...args: unknown[]) => unknown)(field, ...rest);
               };
             }
@@ -287,14 +299,202 @@ test("S8 while the composite index is missing the sweep falls back to a status s
       };
     },
   }) as Firestore;
+  // only the new account index is missing: the status scan still alerts every due report of
+  // both queues exactly once (whatever the indexed part had already created is left alone)
   const stats = await runCommunityModerationDeadlineSweep(withoutIndex, { nowMs: now, pageSize: 100 });
   assert.equal(stats.usedFallback, true);
-  assert.equal(stats.created, 230);
+  assert.equal(stats.created, 261);
+  assert.equal((await alertDocs()).length, 261);
+  missingIndexField = "source";
+  const both = await runCommunityModerationDeadlineSweep(withoutIndex, { nowMs: now, pageSize: 100 });
+  assert.equal(both.usedFallback, true);
+  assert.equal(both.created, 0);
+  assert.equal(both.existing, 261);
   const alerts = await alertDocs();
   assert.deepEqual([...new Set(alerts.map((d) => d.get("reportId")))].sort(), [...due].sort());
   // and the indexed path agrees: nothing left to create
   const indexed = await runCommunityModerationDeadlineSweep(db, { nowMs: now });
   assert.equal(indexed.usedFallback, false);
   assert.equal(indexed.created, 0);
-  assert.equal(indexed.existing, 230);
+  assert.equal(indexed.existing, 260, "every report with a queryable kind; the kind-less legacy report needs the reportKind backfill");
+});
+
+// ---------------------------------------------------------------------------
+// RES-11 — overdue cadence: hourly for 24 h after the deadline, then daily.
+// ---------------------------------------------------------------------------
+
+const overdueIds = async (reportId: string) =>
+  (await alertsOf(reportId)).filter((d) => d.get("level") === "overdue").map((d) => d.id).sort();
+
+test("S9 [RES-11] 1 h, 23 h, exactly 24 h, 25 h, 48 h and 72 h after the deadline; repeated runs add nothing", async () => {
+  await wipe();
+  const deadline = Date.UTC(2026, 10, 21, 3, 10, 0);
+  const [id, acct] = await seed("cad", [bamboo(deadline - 24 * HOUR), account(deadline - 24 * HOUR)]);
+  const expected: string[] = [];
+  const at = async (hoursAfterDeadline: number, bucket: string | null) => {
+    if (bucket) expected.push(`${id}_overdue_${bucket}`);
+    for (let repeat = 0; repeat < 3; repeat++) {
+      const stats = await runCommunityModerationDeadlineSweep(db, { nowMs: deadline + hoursAfterDeadline * HOUR });
+      assert.equal(stats.created, repeat === 0 && bucket ? 2 : 0, `${hoursAfterDeadline} h run ${repeat}`);
+    }
+    assert.deepEqual(await overdueIds(id), [...expected].sort(), `${hoursAfterDeadline} h`);
+    // the account report follows the same cadence
+    assert.deepEqual(await overdueIds(acct), expected.map((e) => e.replace(id, acct)).sort());
+  };
+  await at(1, "h01");
+  await at(1.75, null); // same hourly bucket, later 15-minute runs
+  await at(23, "h23");
+  await at(23.99, null);
+  await at(24, "d1"); // the boundary: the first daily bucket, and only that
+  await at(25, null); // an hour later: the old scheme would have alerted again
+  await at(47.99, null);
+  await at(48, "d2");
+  await at(60, null);
+  await at(72, "d3");
+  await at(95.5, null);
+  const last = (await alertsOf(id)).find((d) => d.id === `${id}_overdue_d3`);
+  assert.equal(last?.get("overdueBucket"), "d3");
+  assert.equal(last?.get("level"), "overdue");
+  assert.equal(last?.get("unread"), true);
+});
+
+test("S10 [RES-11] overlapping runs in one bucket and across a boundary create each alert once", async () => {
+  await wipe();
+  const deadline = Date.UTC(2026, 10, 21, 3, 10, 0);
+  const ids = await seed("lap", Array.from({ length: 60 }, () => bamboo(deadline - 24 * HOUR)));
+  const run = (hours: number, pageSize: number) =>
+    runCommunityModerationDeadlineSweep(db, { nowMs: deadline + hours * HOUR, pageSize });
+  // two runs just before the hourly→daily boundary and two just after, all at once
+  const results = await Promise.all([run(23.9, 25), run(23.95, 60), run(24, 25), run(24.1, 200)]);
+  const all = await alertDocs();
+  assert.equal(all.length, 120, "h23 and d1 for each report, nothing else");
+  assert.equal(results.reduce((sum, r) => sum + r.created, 0), 120, "each alert was created by exactly one run");
+  for (const id of ids) assert.deepEqual(await overdueIds(id), [`${id}_overdue_d1`, `${id}_overdue_h23`]);
+});
+
+test("S11 [RES-11] a report closed or dismissed mid-way gets nothing more; reviewing keeps its reminders", async () => {
+  await wipe();
+  const deadline = Date.UTC(2026, 10, 21, 3, 10, 0);
+  const [actioned, dismissed, reviewing, accountDismissed] = await seed("mid", [
+    bamboo(deadline - 24 * HOUR), bamboo(deadline - 24 * HOUR), bamboo(deadline - 24 * HOUR), account(deadline - 24 * HOUR),
+  ]);
+  const run = (hours: number) => runCommunityModerationDeadlineSweep(db, { nowMs: deadline + hours * HOUR });
+  assert.equal((await run(2)).created, 4);
+  await db.collection("reports").doc(actioned).update({ status: "actioned" });
+  await db.collection("reports").doc(dismissed).update({ status: "dismissed" });
+  await db.collection("reports").doc(accountDismissed).update({ status: "dismissed" });
+  await db.collection("reports").doc(reviewing).update({ status: "reviewing" });
+  for (const hours of [3, 24, 49, 200]) {
+    const stats = await run(hours);
+    assert.equal(stats.created, 1, `${hours} h: only the report still under review`);
+    assert.equal(stats.scanned, 1);
+  }
+  for (const id of [actioned, dismissed, accountDismissed]) assert.equal((await alertsOf(id)).length, 1, id);
+  assert.deepEqual(await overdueIds(reviewing), ["h02", "h03", "d1", "d2", "d8"].map((b) => `${reviewing}_overdue_${b}`).sort());
+});
+
+test("S12 [RES-11] an operator's read state survives later buckets and repeated runs", async () => {
+  await wipe();
+  const deadline = Date.UTC(2026, 10, 21, 3, 10, 0);
+  const [id] = await seed("read", [bamboo(deadline - 24 * HOUR)]);
+  const run = (hours: number) => runCommunityModerationDeadlineSweep(db, { nowMs: deadline + hours * HOUR });
+  await run(-3); // 21 h after the report: the 20 h alert
+  await run(-0.5);
+  await run(0.5);
+  const first = await alertsOf(id);
+  assert.deepEqual(first.map((d) => d.id).sort(), [`${id}_20h_once`, `${id}_23h_once`, `${id}_overdue_h00`]);
+  for (const doc of first) await doc.ref.update({ unread: false, acknowledgedBy: "op_1" });
+  const createdAt = new Map(first.map((d) => [d.id, (d.get("createdAt") as Timestamp).toMillis()]));
+  for (const hours of [0.75, 1.2, 1.3, 30, 30.5, 50]) await run(hours);
+  const after = await alertsOf(id);
+  assert.equal(after.length, 6, "h01, d1, d2 were added");
+  for (const doc of after.filter((d) => createdAt.has(d.id))) {
+    assert.equal(doc.get("unread"), false, `${doc.id} read state reset`);
+    assert.equal(doc.get("acknowledgedBy"), "op_1");
+    assert.equal((doc.get("createdAt") as Timestamp).toMillis(), createdAt.get(doc.id), "createdAt not rewritten");
+  }
+  for (const doc of after.filter((d) => !createdAt.has(d.id))) assert.equal(doc.get("unread"), true);
+});
+
+test("S13 [RES-11] a report overdue for 10 days: 34 overdue alerts at the 15-minute cadence (was 240)", async () => {
+  await wipe();
+  const deadline = Date.UTC(2026, 10, 21, 3, 10, 0);
+  const [id] = await seed("ten", [bamboo(deadline - 24 * HOUR)]);
+  let created = 0;
+  // every 15 minutes from 5 h before the deadline to exactly 10 days after it
+  for (let offset = -5 * HOUR; offset <= 240 * HOUR; offset += 15 * 60_000) {
+    created += (await runCommunityModerationDeadlineSweep(db, { nowMs: deadline + offset })).created;
+  }
+  const overdue = await overdueIds(id);
+  assert.equal(overdue.length, 34, "24 hourly + 10 daily");
+  assert.equal(overdue.filter((alertId) => /_overdue_h[0-9]{2}$/.test(alertId)).length, 24);
+  assert.deepEqual(
+    overdue.filter((alertId) => /_overdue_d[0-9]+$/.test(alertId)).sort(),
+    Array.from({ length: 10 }, (_, i) => `${id}_overdue_d${i + 1}`).sort(),
+  );
+  assert.equal((await alertsOf(id)).length, 36, "plus the 20 h and 23 h alerts");
+  assert.equal(created, 36);
+});
+
+test("S14 [RES-11] first runs after the deploy: an alert of the clock-hour scheme in the same bucket is not doubled", async () => {
+  await wipe();
+  const clockHour = (ms: number) => Math.floor(ms / HOUR);
+  const deadline = Date.UTC(2026, 10, 21, 3, 10, 0);
+  const [hourly, daily, stale] = await seed("old", [
+    bamboo(deadline - 24 * HOUR), bamboo(deadline - 24 * HOUR - 100 * HOUR), bamboo(deadline - 24 * HOUR),
+  ]);
+  const dailyDeadline = deadline - 100 * HOUR;
+  // "now" = 05:30 after a 03:10 deadline → bucket h02 = [05:10, 06:10)
+  const now = deadline + 2 * HOUR + 20 * 60_000;
+  const legacyAlert = (reportId: string, writtenAt: number) =>
+    db.collection("moderation_alerts").doc(`${reportId}_overdue_${clockHour(writtenAt)}`).set({
+      reportId, level: "overdue", dataPartition: "production", deadlineAt: Timestamp.fromMillis(deadline),
+      createdAt: Timestamp.fromMillis(writtenAt), unread: false,
+    });
+  // the old sweep alerted at 05:15 — inside bucket h02
+  await legacyAlert(hourly, now - 15 * 60_000);
+  // daily bucket d4 of the second report began 6 h 20 min ago; the old sweep alerted 3 h ago
+  assert.equal(Math.floor((now - dailyDeadline) / (24 * HOUR)), 4);
+  await legacyAlert(daily, now - 3 * HOUR);
+  // the third report's only old alert was written at 05:05 — same clock hour, but in bucket h01
+  await legacyAlert(stale, now - 25 * 60_000);
+  const first = await runCommunityModerationDeadlineSweep(db, { nowMs: now });
+  assert.equal(first.due, 3);
+  assert.equal(first.created, 1, "only the report whose bucket holds no alert yet");
+  assert.equal(first.legacyCovered, 2);
+  assert.deepEqual(await overdueIds(stale), [`${stale}_overdue_${clockHour(now)}`, `${stale}_overdue_h02`].sort());
+  assert.equal((await alertsOf(hourly)).length, 1);
+  assert.equal((await alertsOf(daily)).length, 1);
+  // the legacy documents are never rewritten (read state)
+  assert.equal((await alertsOf(hourly))[0].get("unread"), false);
+  const again = await runCommunityModerationDeadlineSweep(db, { nowMs: now + 10 * 60_000 });
+  assert.equal(again.created, 0);
+  // the next buckets are alerted under the new ids
+  const next = await runCommunityModerationDeadlineSweep(db, { nowMs: now + HOUR });
+  assert.equal(next.created, 2, "h03 of the two hourly reports; the daily report stays in d4");
+  assert.deepEqual((await overdueIds(hourly)).filter((alertId) => /_h[0-9]{2}$/.test(alertId)), [`${hourly}_overdue_h03`]);
+  const nextDay = await runCommunityModerationDeadlineSweep(db, { nowMs: dailyDeadline + 5 * 24 * HOUR });
+  assert.ok(nextDay.created >= 1);
+  assert.ok((await overdueIds(daily)).includes(`${daily}_overdue_d5`));
+});
+
+test("S15 [RES-03] account reports get the pre-deadline alerts too, in their own partition and queue", async () => {
+  await wipe();
+  const t0 = Date.UTC(2026, 10, 20, 3, 0, 0);
+  const [production, playReview] = await seed("acctq", [
+    account(t0), account(t0, { dataPartition: "play_review", reviewFixture: true }),
+  ]);
+  const at = (hours: number) => runCommunityModerationDeadlineSweep(db, { nowMs: t0 + hours * HOUR });
+  assert.equal((await at(19.9)).scanned, 0);
+  assert.equal((await at(20)).created, 2);
+  assert.equal((await at(23)).created, 2);
+  assert.equal((await at(24)).created, 2);
+  assert.deepEqual((await alertsOf(production)).map((d) => d.id).sort(), [
+    `${production}_20h_once`, `${production}_23h_once`, `${production}_overdue_h00`,
+  ]);
+  for (const doc of await alertsOf(production)) {
+    assert.equal(doc.get("queue"), "account");
+    assert.equal(doc.get("dataPartition"), "production");
+  }
+  for (const doc of await alertsOf(playReview)) assert.equal(doc.get("dataPartition"), "play_review");
 });

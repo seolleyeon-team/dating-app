@@ -35,6 +35,11 @@ import {
 } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 
+import {
+  isMailboxSanctionBlockedInTransaction,
+  logSanctionedRegistrationRefused,
+} from "./sanctionIdentityRegistry";
+
 export const STUDENT_EMAIL_BINDINGS_COLLECTION = "studentEmailBindings";
 
 export type StudentEmailBindingStatus = "pending" | "confirmed";
@@ -42,7 +47,10 @@ export type StudentEmailBindingStatus = "pending" | "confirmed";
 export type StudentEmailBindingClaimRejection =
   | "bound_to_other_account"
   | "reserved_by_other_account"
-  | "legacy_account_conflict";
+  | "legacy_account_conflict"
+  // RES-02: the mailbox belonged to an account that was deleted while under a
+  // moderation sanction (sanctionIdentityRegistry.ts).
+  | "sanctioned_mailbox";
 
 export type StudentEmailBindingClaimDecision =
   | { ok: true; alreadyOwned: boolean }
@@ -181,6 +189,13 @@ export function decideStudentEmailBindingClaim(params: {
  * A confirmed binding is never downgraded to pending, and an account that
  * already holds the mailbox on its users doc (legacy data) is confirmed —
  * never merely reserved — so its ownership cannot lapse.
+ *
+ * RES-02: this is also the choke point of the sanction registry for the
+ * legacy flows. A mailbox whose previous account was deleted under a
+ * moderation sanction is refused here ("sanctioned_mailbox"), before a
+ * reservation, a token or a verified flag can exist. The registry is read by
+ * document id inside this transaction; the deletion writes its entry before
+ * it deletes the old binding, so no interleaving lets a claim through.
  */
 export async function claimStudentEmailBinding(
   db: Firestore,
@@ -244,6 +259,16 @@ export async function claimStudentEmailBinding(
   });
   if (!decision.ok) return decision;
   if (confirmedForSelf) return decision;
+  // Checked only for a claim that would otherwise succeed, so the refusal
+  // below never replaces a more specific one.
+  if (
+    await isMailboxSanctionBlockedInTransaction(db, transaction, normalizedEmail, {
+      nowMs,
+    })
+  ) {
+    logSanctionedRegistrationRefused("student_email_binding_claim");
+    return { ok: false, reason: "sanctioned_mailbox" };
+  }
 
   const selfAlreadyHoldsEmail = legacyCandidates.some(
     (candidate) => candidate.id === params.appUserId
@@ -282,6 +307,17 @@ export function studentEmailBindingClaimError(
         "already-exists",
         "이미 다른 계정에 인증된 연세 이메일이에요.",
         { detail: reason }
+      );
+    case "sanctioned_mailbox":
+      // Deliberately the SAME wire shape as "bound_to_other_account": the
+      // legacy issuance endpoint is callable by any signed-in account with an
+      // arbitrary address, and this flow already answers "this mailbox is
+      // not available to you". A distinct code, message or detail would turn
+      // it into an oracle for "this student was sanctioned".
+      return new HttpsError(
+        "already-exists",
+        "이미 다른 계정에 인증된 연세 이메일이에요.",
+        { detail: "bound_to_other_account" }
       );
   }
 }

@@ -364,7 +364,11 @@ async function seedChargedOpenApplication(
   patch: Record<string, unknown> = {}
 ): Promise<void> {
   await db.collection("users").doc(uid).set(
-    { heartBalance: 100 - BLIND_MEETING_HEART_COST, isStudentVerified: true, adultVerified: true, realNameVerified: true },
+    {
+      heartBalance: 100 - BLIND_MEETING_HEART_COST, isStudentVerified: true, adultVerified: true, realNameVerified: true,
+      // FND-ZONE-4: the paid application path refuses an account without a zone.
+      onboarding: { campusLifeZones: ["sinchon"] },
+    },
     { merge: true }
   );
   await db
@@ -578,7 +582,8 @@ async function submitNewApplication(
   await db
     .collection("users")
     .doc(params.userId)
-    .set({ heartBalance: 100000 }, { merge: true });
+    // FND-ZONE-4: the paid application path refuses an account without a zone.
+    .set({ heartBalance: 100000, onboarding: { campusLifeZones: ["sinchon"] } }, { merge: true });
   await createPaidBlindMeetingApplication(params);
 }
 
@@ -1374,7 +1379,7 @@ test("cancel → DNA start twice charges once (stale dnaApplicationCompleted is 
     {
       heartBalance: 100 - BLIND_MEETING_HEART_COST,
       isStudentVerified: true, adultVerified: true, realNameVerified: true,
-      onboarding: { lifestyle: { drinking: "sometimes", smoking: "nonSmoker" } },
+      onboarding: { campusLifeZones: ["sinchon"], lifestyle: { drinking: "sometimes", smoking: "nonSmoker" } },
     },
     { merge: true }
   );
@@ -1420,7 +1425,7 @@ test("paid DNA start refuses, without charging, while a completed application is
     await db.collection("users").doc(uid).set({
       heartBalance: 100,
       isStudentVerified: true, adultVerified: true, realNameVerified: true,
-      onboarding: { lifestyle: { drinking: "sometimes", smoking: "nonSmoker" } },
+      onboarding: { campusLifeZones: ["sinchon"], lifestyle: { drinking: "sometimes", smoking: "nonSmoker" } },
     });
     await seedApplication(uid, status, {
       ...extra,

@@ -33,3 +33,39 @@ export const BLIND_MEETING_SCHEDULE_OPTIONS = {
   maxInstances: 2,
   retryCount: 2,
 };
+
+/**
+ * RES-08 - explicit limits of the two ticks (they ran on the default 60 s).
+ *
+ * The time budget is what the tick itself watches: when it is spent no new
+ * meeting / date is started, the cursors are saved and the next run resumes.
+ * It ends well before the function timeout (room for the work in flight) and
+ * before the next scheduled run, so two runs of one tick do not normally
+ * overlap. The caps bound the reads of one run regardless of the backlog.
+ */
+export const BLIND_MEETING_LIFECYCLE_TICK_LIMITS = {
+  /** Every 5 minutes: finish inside the period. */
+  timeoutSeconds: 300,
+  budgetMs: 220_000,
+  /** Meetings read per query page. */
+  pageSize: 50,
+  /** Meetings one step handles per run; the rest waits for the next run. */
+  maxMeetingsPerStep: 200,
+  /** Meetings handled at the same time inside one step. */
+  concurrency: 4,
+} as const;
+
+export const BLIND_MEETING_MATCHING_TICK_LIMITS = {
+  /** Every 10 minutes. */
+  timeoutSeconds: 540,
+  budgetMs: 420_000,
+  /** Open applications loaded for one date (the matcher's candidate pool). */
+  maxApplicationsPerDate: 400,
+  /** Meetings with an open replacement search handled per run. */
+  maxReplacementSearches: 50,
+  /** Waiting applications considered for one replacement search. */
+  maxReplacementCandidates: 300,
+} as const;
+
+/** Legacy-status repair: meetings read per run (the sets should be empty). */
+export const LEGACY_REPAIR_BATCH_LIMIT = 200;

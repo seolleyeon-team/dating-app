@@ -13,6 +13,11 @@ import {
   type CallableRequest,
 } from "firebase-functions/v2/https";
 
+import {
+  CAMPUS_LIFE_ZONE_MISMATCH_MESSAGE,
+  CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE,
+  evaluateTeamPairAtCommit,
+} from "./campusLifeZoneEligibility";
 import { canTransitionTeamMeetingRequest } from "./seasonMeetingStateMachine";
 import {
   assertExistingSeasonMeetingChatRoom,
@@ -700,6 +705,8 @@ export function createRespondTeamMeetingRequestFunction(
           const toTeamId = asString(requestData.toTeamId);
           const fromTeamMemberUids = readStringList(requestData.fromTeamMemberUids);
           const toTeamMemberUids = readStringList(requestData.toTeamMemberUids);
+          let fromGroupData: Record<string, unknown> | null = null;
+          let toGroupData: Record<string, unknown> | null = null;
           if (
             SAFE_PATH_SEGMENT.test(fromTeamId) &&
             SAFE_PATH_SEGMENT.test(toTeamId)
@@ -710,6 +717,58 @@ export function createRespondTeamMeetingRequestFunction(
             ]);
             assertGroupMembersUnchanged(fromGroupSnap, fromTeamMemberUids, "from");
             assertGroupMembersUnchanged(toGroupSnap, toTeamMemberUids, "to");
+            fromGroupData = (fromGroupSnap.data() ?? {}) as Record<string, unknown>;
+            toGroupData = (toGroupSnap.data() ?? {}) as Record<string, unknown>;
+          }
+
+          // AUD-26: accepting is what creates the match, so the same-zone
+          // hard constraint (and the rest of the pair eligibility: no shared
+          // member, every member present and unrestricted, one data partition)
+          // is decided here, on documents read in this transaction: the two
+          // group documents above and the six members' own `users` documents.
+          // The zones stored on the roulette result or the request are not
+          // consulted. Without both group documents nothing can be verified,
+          // so the accept is refused (fail-closed).
+          const pairMemberUids = [...fromTeamMemberUids, ...toTeamMemberUids];
+          if (
+            fromGroupData == null ||
+            toGroupData == null ||
+            pairMemberUids.some((uid) => !SAFE_PATH_SEGMENT.test(uid))
+          ) {
+            throw new HttpsError(
+              "failed-precondition",
+              "팀 구성이 변경되어 매칭을 진행할 수 없어요."
+            );
+          }
+          const pairMemberSnaps =
+            pairMemberUids.length === 0
+              ? []
+              : await tx.getAll(
+                  ...pairMemberUids.map((uid) =>
+                    firestore.collection("users").doc(uid)
+                  )
+                );
+          const pairMembers = pairMemberSnaps.map((snap) =>
+            snap.exists ? ((snap.data() ?? {}) as Record<string, unknown>) : null
+          );
+          const pairVerdict = evaluateTeamPairAtCommit({
+            leftMemberUids: fromTeamMemberUids,
+            rightMemberUids: toTeamMemberUids,
+            leftGroup: fromGroupData,
+            rightGroup: toGroupData,
+            leftUsers: pairMembers.slice(0, fromTeamMemberUids.length),
+            rightUsers: pairMembers.slice(fromTeamMemberUids.length),
+          });
+          if (!pairVerdict.ok) {
+            throw new HttpsError(
+              "failed-precondition",
+              pairVerdict.reason === "zone_mismatch"
+                ? CAMPUS_LIFE_ZONE_MISMATCH_MESSAGE
+                : pairVerdict.reason === "left_zone_missing" ||
+                    pairVerdict.reason === "right_zone_missing"
+                  ? CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE
+                  : "팀 구성이 변경되어 매칭을 진행할 수 없어요."
+            );
           }
 
           const acceptBlocked = await findCrossTeamBlockedPair(

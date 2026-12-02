@@ -108,6 +108,8 @@ const EVERY_CALL: Array<[Name, Record<string, unknown>]> = [
   ["setCommunityReportReviewing", { reportId: "r1" }],
   ["decideCommunityReport", { reportId: "r1", decision: "dismiss", reason: "x" }],
   ["restoreCommunityAccount", { userId: "u1", reason: "x" }],
+  ["getCommunityModerationReport", { reportId: "r1" }],
+  ["liftDeletedAccountSanction", { email: "nobody@yonsei.ac.kr" }],
 ];
 
 test("M1 an active operator is allowed", async () => {
@@ -225,14 +227,16 @@ test("M5 state transitions: reviewing, dismissal, and no way back from a decisio
   assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: "again" }))).code, "failed-precondition");
   assert.equal((await reportDoc(id)).status, "dismissed");
   assert.equal((await reportDoc(id)).dismissalReason, "not a violation");
-  // account reports and unknown ids are not part of this console
-  const accountReport = fresh("account");
-  await db.collection("reports").doc(accountReport).set({ reporterId: "a", reportedId: "b", source: "profile", status: "pending" });
-  assert.equal((await failure(call("setCommunityReportReviewing", asOperator(op), { reportId: accountReport }))).code, "not-found");
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: accountReport, decision: "dismiss", reason: "x" }))).code, "failed-precondition");
+  // RES-03: account reports belong to the console now (communityModerationAccountReports
+  // suite). A report that is neither a Bamboo nor an account report, and unknown ids, do not.
+  const foreign = fresh("foreign");
+  await db.collection("reports").doc(foreign).set({ reporterId: "a", reportedId: "b", source: "feed", contentType: "feed_post", contentId: "p1", status: "pending" });
+  assert.equal((await failure(call("setCommunityReportReviewing", asOperator(op), { reportId: foreign }))).code, "not-found");
+  assert.equal((await failure(call("getCommunityModerationReport", asOperator(op), { reportId: foreign }))).code, "not-found");
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: foreign, decision: "dismiss", reason: "x" }))).code, "failed-precondition");
   assert.equal((await failure(call("setCommunityReportReviewing", asOperator(op), { reportId: fresh("missing") }))).code, "not-found");
   assert.equal((await failure(call("setCommunityReportReviewing", asOperator(op), { reportId: "a/b" }))).code, "invalid-argument");
-  assert.equal((await reportDoc(accountReport)).status, "pending");
+  assert.equal((await reportDoc(foreign)).status, "pending");
 });
 
 test("M6 a decision racing the reviewing transition is never overwritten", async () => {
@@ -284,7 +288,9 @@ test("M7 sanction + restore: account state, sign-in block, audit records; hidden
   assert.equal(account.status, "active");
   assert.equal(account.loginDisabled, false);
   assert.equal(account.isActive, true);
-  assert.equal(account.moderationRestoredBy, op);
+  // RES-12: the operator is on the audit record below, not on the owner-readable account
+  assert.equal(account.moderationRestoredBy, undefined);
+  assert.equal(account.moderationActionedBy, undefined);
   assert.equal(account.moderationRestoreReason, "appeal accepted");
   assert.deepEqual(authCalls, [{ op: "updateUser", uid: author, disabled: false }]);
   const lifted = await auditOf("userId", author);

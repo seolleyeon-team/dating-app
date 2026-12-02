@@ -15,6 +15,12 @@ import { createHash, randomUUID } from "crypto";
 import { isActiveAccountData } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
 import {
+  SANCTION_IDENTITY_HMAC_KEY,
+  isMailboxSanctionBlocked,
+  isMailboxSanctionBlockedInTransaction,
+  logSanctionedRegistrationRefused,
+} from "./sanctionIdentityRegistry";
+import {
   buildStudentEmailBindingDoc,
   isConfirmedStudentEmailBinding,
   studentEmailBindingId,
@@ -635,7 +641,9 @@ export function createSendPrimaryStudentEmailLinkFunction(
       memory: "256MiB",
       maxInstances: 3,
       concurrency: 10,
-      secrets: deps.secrets,
+      // RES-02: the sanction registry key is needed to recognise a mailbox
+      // whose previous account was deleted under a sanction.
+      secrets: [...(deps.secrets ?? []), SANCTION_IDENTITY_HMAC_KEY],
     }),
     async (request) => {
       // Pre-login by design: App Check is enforced, auth is not required.
@@ -680,6 +688,16 @@ export function createSendPrimaryStudentEmailLinkFunction(
 
       const db = deps.db;
       const nowMs = Date.now();
+      // RES-02: this endpoint is pre-login and takes an arbitrary address, so
+      // it must not answer "this mailbox is sanctioned" to anyone. A
+      // sanctioned mailbox goes through the same reservation, rate limit and
+      // response as any other; only the link generation and the delivery are
+      // skipped (no Firebase sign-in link exists, so no Auth user and no
+      // session can come out of it). Completion re-checks inside its
+      // transaction for links issued before the sanctioned deletion.
+      const deliverySuppressed = await isMailboxSanctionBlocked(db, email, {
+        nowMs,
+      });
       const emailHash = sha256Hex(email);
       const requestRef = db
         .collection("studentVerificationEmailRequests")
@@ -859,6 +877,28 @@ export function createSendPrimaryStudentEmailLinkFunction(
             "인증 메일을 준비 중이에요. 잠시 후 다시 시도해주세요."
           );
         }
+      }
+      if (deliverySuppressed) {
+        // The request document is keyed by a plain SHA-256 of the address, so
+        // it must look exactly like a delivered one: no marker that would
+        // turn it into a second, dictionary-reversible sanction record. The
+        // token document stays as well (and is purged on the usual
+        // schedule): its id was never sent to anyone, and completion refuses
+        // this mailbox whatever token is presented.
+        await requestRef.set(
+          {
+            status: "sent",
+            providerMessageId: randomUUID(),
+            sentAt: Timestamp.fromMillis(Date.now()),
+            updatedAt: Timestamp.fromMillis(Date.now()),
+            actionLink: FieldValue.delete(),
+          },
+          { merge: true }
+        );
+        logSanctionedRegistrationRefused("primary_email_link_issuance");
+        return { accepted: true, duplicate: false };
+      }
+      if (!actionLink) {
         try {
           actionLink = await deps.generateActionLink(email, reservation.token);
           await requestRef.update({
@@ -941,7 +981,9 @@ export function createCompletePrimaryStudentEmailAuthFunction(
   db: Firestore,
   auth: Auth
 ) {
-  return onCall(withAppCheck(), async (request) => {
+  // RES-02: the completion consults the sanction registry.
+  const options = withAppCheck({ secrets: [SANCTION_IDENTITY_HMAC_KEY] });
+  return onCall(options, async (request) => {
     const authUid = asNonEmptyString(request.auth?.uid);
     if (!authUid) {
       throw new HttpsError("unauthenticated", "이메일 인증 세션이 필요해요.");
@@ -1073,6 +1115,19 @@ export function createCompletePrimaryStudentEmailAuthFunction(
       });
       if (!decision.ok) {
         throw accountError(decision.reason);
+      }
+      // RES-02: the previous account of this mailbox was deleted while under
+      // a moderation sanction. The caller has proven control of the mailbox
+      // (Firebase-verified session), so the existing typed rejoin refusal is
+      // returned; nothing is created and no session is minted. Read by
+      // document id inside this transaction: the deletion commits its entry
+      // before it deletes the old binding, so a completion can never slip
+      // between the two.
+      if (
+        await isMailboxSanctionBlockedInTransaction(db, transaction, email)
+      ) {
+        logSanctionedRegistrationRefused("primary_email_auth_completion");
+        throw accountError("rejoin_restricted");
       }
 
       const terms = tokenDecision.terms;

@@ -53,10 +53,33 @@ function teamSnapshot(team: TeamSpec): Record<string, unknown> {
   };
 }
 
+// AUD-26: accepting a request re-reads both group documents and the six
+// members' own `users` documents and requires a shared campus life zone, so a
+// fixture team needs a zone on both (it used to rely on the dormant filter).
+// The cross-zone / missing-zone refusals are covered by
+// seasonRouletteZone.emulator-test.ts.
 async function seedGroup(team: TeamSpec): Promise<void> {
+  for (const uid of team.memberUids) {
+    await db
+      .collection("users")
+      .doc(uid)
+      .set(
+        {
+          status: "active",
+          isActive: true,
+          onboarding: { campusLifeZones: ["sinchon"] },
+        },
+        { merge: true }
+      );
+  }
   await db.collection("meetingGroups").doc(team.teamId).set({
     memberUids: team.memberUids,
     memberCount: team.memberUids.length,
+    membersSnapshot: team.memberUids.map((uid) => ({
+      uid,
+      nickname: uid,
+      campusLifeZones: ["sinchon"],
+    })),
     active: true,
     status: "open",
   });

@@ -36,7 +36,9 @@ type Runner = { run: (event: unknown) => Promise<unknown> };
 async function seedUser(uid: string, extra: Record<string, unknown> = {}) {
   await db.collection("users").doc(uid).set({
     kakaoUserId: uid, nickname: `nick_${uid.slice(-4)}`, isActive: true, status: "active",
-    adultVerified: true, realNameVerified: true, ...extra,
+    adultVerified: true, realNameVerified: true,
+    // AUD-26: a match needs a shared campus life zone on both users.
+    onboarding: { campusLifeZones: ["sinchon"] }, ...extra,
   });
 }
 
@@ -275,4 +277,40 @@ test("J: an operations account or a cross-partition pair is never matched or not
   await like(b, c); await like(c, b);
   assert.equal((await matchesBetween(b, c)).length, 0);
   assert.equal((await likeNotificationsOf(c)).length, 0);
+});
+
+test("L (AUD-26): a like across campus life zones, or with no zone on either side, is never notified or matched on either path", async () => {
+  const sinchon = fresh("zs"), songdo = fresh("zg"), noZone = fresh("zn"), both = fresh("zb"), junk = fresh("zj");
+  await seedUser(sinchon);
+  await seedUser(songdo, { onboarding: { campusLifeZones: ["songdo"] } });
+  await seedUser(noZone, { onboarding: {} });
+  await seedUser(both, { onboarding: { campusLifeZones: ["sinchon", "songdo"] } });
+  // A stored value outside the canonical set is not a zone.
+  await seedUser(junk, { onboarding: { campusLifeZones: ["everywhere"] } });
+
+  // interactions path, both directions.
+  await like(sinchon, songdo); await like(songdo, sinchon);
+  assert.equal((await matchesBetween(sinchon, songdo)).length, 0, "cross-zone pair matched");
+  assert.equal((await likeNotificationsOf(songdo)).length, 0);
+  assert.equal((await likeNotificationsOf(sinchon)).length, 0);
+
+  for (const other of [noZone, junk]) {
+    await like(sinchon, other); await like(other, sinchon);
+    assert.equal((await matchesBetween(sinchon, other)).length, 0, "a user without a usable zone matched");
+    assert.equal((await likeNotificationsOf(other)).length, 0);
+  }
+
+  // recEvents path: mutual rec likes across zones create nothing.
+  await runRecEvent(await writeRecLike(sinchon, songdo));
+  await runRecEvent(await writeRecLike(songdo, sinchon));
+  assert.equal((await matchesBetween(sinchon, songdo)).length, 0, "cross-zone rec match");
+  await runRecEvent(await writeRecLike(sinchon, noZone));
+  await runRecEvent(await writeRecLike(noZone, sinchon));
+  assert.equal((await matchesBetween(sinchon, noZone)).length, 0, "zone-less rec match");
+
+  // Sharing ONE zone is enough: a member of both zones matches either.
+  await like(sinchon, both); await like(both, sinchon);
+  assert.equal((await matchesBetween(sinchon, both)).length, 1);
+  await like(songdo, both); await like(both, songdo);
+  assert.equal((await matchesBetween(songdo, both)).length, 1);
 });

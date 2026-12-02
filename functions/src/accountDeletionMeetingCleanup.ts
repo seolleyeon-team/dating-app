@@ -31,6 +31,17 @@
  * inside their transaction), so a match that commits while the deletion is
  * running is either refused or released here — never left confirmed.
  *
+ * RES-10 - a friend party that has not been matched yet cannot hold once a
+ * declared member is gone (the matcher and the replacement fill take a party
+ * only as its complete roster, and there is no member-removal transition).
+ * Before this the party stayed un-matchable until a remaining member cancelled
+ * it by hand. The party operation of this cleanup now dissolves it in the
+ * manual-cancel transaction (blindMeeting/party.ts): the remaining members'
+ * applications are cancelled, the hearts they spent are returned once per the
+ * existing ledger, their memberships are released. The deleted account is not
+ * refunded (its application is closed above, without a refund). A matched
+ * party is left to the seat release.
+ *
  * Kept on purpose: blindMeetingRestrictions/{uid} (safety sanctions),
  * blindMeetingHistory (uid-only re-match avoidance), heartTransactions and
  * meeting_cancel_refund records (financial retention).
@@ -38,6 +49,7 @@
 import { FieldValue, type Firestore } from "firebase-admin/firestore";
 
 import { DELETED_USER_DISPLAY_NAME } from "./accountDeletionConstants";
+import { dissolveBlindMeetingPartyForWithdrawnMembers } from "./blindMeeting/party";
 import { DEFAULT_POLICY, policyFromConfigDoc } from "./blindMeeting/policy";
 import { planSeatRelease } from "./blindMeeting/seatRelease";
 import { BLIND_MEETING_COLLECTIONS } from "./blindMeeting/types";
@@ -326,13 +338,22 @@ export async function applyMeetingCleanupOperation(
           { merge: true }
         );
       return;
-    case "scrubBlindMeetingPartyMember":
+    case "scrubBlindMeetingPartyMember": {
+      const partyId = requirePathSegment(operation.partyId, "partyId");
+      // RES-10: dissolve the party when it can no longer hold (not matched
+      // yet and this member is gone) and refund the remaining members in the
+      // manual-cancel transaction. Idempotent: a re-run, another member's
+      // deletion or a manual cancel that got there first finds it cancelled.
+      await dissolveBlindMeetingPartyForWithdrawnMembers(firestore, {
+        partyId,
+        withdrawnUserId: safeUid,
+      });
       // Nested-map merge: keys are field NAMES under set({merge:true}); the
       // dotted-path form would create a literal top-level key (see the
       // participantInfo defect this finding started from).
       await firestore
         .collection("blindMeetingParties")
-        .doc(requirePathSegment(operation.partyId, "partyId"))
+        .doc(partyId)
         .set(
           {
             memberProfiles: {
@@ -348,6 +369,7 @@ export async function applyMeetingCleanupOperation(
           { merge: true }
         );
       return;
+    }
     case "deleteBlindMeetingPartyMembership":
       await firestore.collection("blindMeetingPartyMemberships").doc(safeUid).delete();
       return;
