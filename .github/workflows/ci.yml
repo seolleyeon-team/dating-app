@@ -193,6 +193,16 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-season-e2e
           "node --test functions/.ci-emulator-lib/seasonRoulette.emulator-test.js functions/.ci-emulator-lib/teamMeetingRequest.emulator-test.js"
+      # AUD-26 / RES-21: same campus life zone is a hard eligibility
+      # constraint of the roulette and of an accepted team request, re-applied
+      # inside the committing transaction, with no config document (the
+      # production state). Its own session: it writes and deletes
+      # recommendationConfig/current and replaces runTransaction.
+      - name: AUD-26 season roulette campus-life-zone constraint (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-aud26-zone
+          "node --test functions/.ci-emulator-lib/seasonRouletteZone.emulator-test.js"
       # P0-3: Bamboo Forest anonymity on the real handlers — authorless public
       # writers, anonymous notifications (no actor uid/nickname), mapping-only
       # fail-closed ownership, delete/report callables, no authorship oracle.
@@ -302,6 +312,100 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-aud17-gender
           "node --test functions/.ci-emulator-lib/blindMeeting/genderBalance.emulator-test.js"
+      # B-11 / RES-02: an account deleted while suspended or banned leaves a
+      # keyed hash of its mailbox; re-verification with that mailbox is
+      # refused on issuance, completion and binding, an ordinary withdrawal
+      # leaves nothing, and a missing key fails closed for sanctioned accounts.
+      - name: RES-02 sanction identity registry (Firestore + Auth + Storage emulators)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth,storage
+          --project demo-res02-sanction
+          "node --test functions/.ci-emulator-lib/sanctionIdentityRegistry.emulator-test.js"
+      # RES-03: account (profile) reports in the moderation console — list,
+      # detail with history, reviewing, dismiss, sanction, one winner under
+      # concurrent decisions, no double sanction, Bamboo queue separation.
+      # Its own session: the suite lists whole report queues.
+      - name: RES-03 account reports in the moderation console (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod-accounts
+          "node --test functions/.ci-emulator-lib/communityModerationAccountReports.emulator-test.js"
+      # RES-24 / RES-12: per-partition report counts, the checkpointed
+      # content-hide job (1,230 documents, injected failure, concurrent
+      # runners), restore only for moderation-sanctioned accounts, registry
+      # lift, and no operator uid on any client-readable document.
+      - name: RES-24 moderation console hardening (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod-hardening
+          "node --test functions/.ci-emulator-lib/communityModerationHardening.emulator-test.js"
+      # RES-12: the operator-id strip / report-kind backfill is dry-run by
+      # default, idempotent, and touches nothing else.
+      - name: RES-12 moderation operator-id migration (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-moderation-migration
+          "node --test scripts/moderation_operator_id_migration.emulator-test.mjs"
+      # RES-01: promise reminders beyond the Cloud Tasks horizon are chained
+      # in hops of at most 29 days (one reminder, on time, at most once, stale
+      # chains skip). AUD-25: the dispatch log's stored shape and what a
+      # TTL-style removal changes.
+      - name: RES-01 promise reminder hops and AUD-25 dispatch log retention (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-res01-reminder
+          "node --test functions/.ci-emulator-lib/promiseReminder.emulator-test.js functions/.ci-emulator-lib/notificationDispatchLogRetention.emulator-test.js"
+      # RES-07: the deletion retention purge reaches due rows behind rows that
+      # keep their state (teams) and behind the first 5,000 media owners
+      # (avatar), resumes, and never treats a lookup error as a missing
+      # account. Its own session: it clears and scans whole collections.
+      - name: RES-07 account deletion retention purge scale (Firestore + Auth emulators)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth
+          --project demo-res07-purge
+          "node --test functions/.ci-emulator-lib/accountDeletionRetentionScale.emulator-test.js"
+      # RES-09: the icebreaker reconcile tick is not starved by rows that
+      # never leave its query. Its own session: it scans the whole
+      # promptParticipants collection group.
+      - name: RES-09 icebreaker reconcile tick (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-res09-icebreaker
+          "node --test functions/.ci-emulator-lib/meetingIcebreakerReconcile.emulator-test.js"
+      # RES-10: a friend party that cannot hold after a member's account is
+      # deleted is dissolved; the remaining members get the manual-cancel
+      # refund from the existing ledger exactly once, the deleted member none;
+      # a matched party is untouched. Its own session: it reads whole
+      # collections.
+      - name: RES-10 friend party dissolution on account deletion (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-party
+          "node --test functions/.ci-emulator-lib/blindMeeting/partyDissolution.emulator-test.js"
+      # RES-21: a leave or a replacement removes the departed member's
+      # participantInfo entry from the room. Its own session.
+      - name: RES-21 participant info after leave and replacement (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-room
+          "node --test functions/.ci-emulator-lib/blindMeeting/participantInfoRelease.emulator-test.js"
+      # AUD-26: a blind-meeting application (solo or party) is refused before
+      # any charge when the applicant has no campus life zone or the party
+      # shares none.
+      - name: AUD-26 blind meeting campus-life-zone gate (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-zone
+          "node --test functions/.ci-emulator-lib/blindMeeting/zoneGate.emulator-test.js"
+      # RES-08: blind-meeting ticks bounded by a budget and resumable (paged
+      # steps with checkpoints, per-meeting isolation, exactly-once
+      # settlement, concurrent matching runs). Its own session: it reads
+      # whole collections.
+      - name: RES-08 blind meeting scheduled ticks (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-ticks
+          "node --test functions/.ci-emulator-lib/blindMeeting/scheduledTicks.emulator-test.js"
 
   rules-attack-suite:
     # The second rules suite (test/firestore_rules, 208 tests: account-takeover
