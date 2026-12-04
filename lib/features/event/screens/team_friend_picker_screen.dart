@@ -6,6 +6,7 @@ import '../../../services/auth_service.dart';
 import '../../../services/event_team_service.dart';
 import '../../../services/friend_service.dart';
 import '../../../services/storage_service.dart';
+import '../../../shared/utils/keyed_stream.dart';
 import '../../../shared/utils/error_text.dart';
 import '../../profile/widgets/friends_list_shared.dart';
 import '../models/event_team_route_args.dart';
@@ -23,17 +24,37 @@ class _Colors {
 class TeamFriendPickerScreen extends StatefulWidget {
   final TeamFriendPickerArgs args;
 
-  const TeamFriendPickerScreen({super.key, required this.args});
+  // Test seams; production code passes none of them.
+  final AuthService? authService;
+  final StorageService? storageService;
+  final FriendService? friendService;
+  final EventTeamService? eventTeamService;
+
+  const TeamFriendPickerScreen({
+    super.key,
+    required this.args,
+    this.authService,
+    this.storageService,
+    this.friendService,
+    this.eventTeamService,
+  });
 
   @override
   State<TeamFriendPickerScreen> createState() => _TeamFriendPickerScreenState();
 }
 
 class _TeamFriendPickerScreenState extends State<TeamFriendPickerScreen> {
-  final AuthService _authService = AuthService();
-  final StorageService _storageService = StorageService();
-  final FriendService _friendService = FriendService();
-  final EventTeamService _eventTeamService = EventTeamService();
+  late final AuthService _authService = widget.authService ?? AuthService();
+  late final StorageService _storageService =
+      widget.storageService ?? StorageService();
+  late final FriendService _friendService =
+      widget.friendService ?? FriendService();
+  late final EventTeamService _eventTeamService =
+      widget.eventTeamService ?? EventTeamService();
+
+  // Every selection rebuilds this screen; the team listener follows the team
+  // setup id only.
+  final _teamStream = KeyedStream<String, EventTeamSetupState?>();
 
   String? _currentUserId;
   bool _ready = false;
@@ -219,8 +240,10 @@ class _TeamFriendPickerScreenState extends State<TeamFriendPickerScreen> {
                 ),
               )
             : StreamBuilder<EventTeamSetupState?>(
-                stream: _eventTeamService.watchTeamSetup(
+                stream: _teamStream.of(
                   widget.args.teamSetupId,
+                  () =>
+                      _eventTeamService.watchTeamSetup(widget.args.teamSetupId),
                 ),
                 builder: (context, teamSnap) {
                   final team = teamSnap.data;

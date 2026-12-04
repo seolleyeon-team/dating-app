@@ -26,6 +26,13 @@
  * schedule lock records when the server first saw that exact time; a no-show
  * is only eligible when that observation happened before the meeting started,
  * so moving the schedule into the past after the fact never qualifies.
+ *
+ * RES-06: once the server has observed a confirmed schedule, that ACTIVE
+ * schedule stays in force until a new one is confirmed or the promise is
+ * genuinely cancelled (the trigger then deletes the lock). A re-request puts
+ * the promise back to `requested` with the PROPOSED time; that is a pending
+ * replacement and decides nothing — cancel windows and no-show reports keep
+ * reading the active schedule from the lock (see seasonMeetingScheduleLock.ts).
  */
 import { createHash } from "node:crypto";
 
@@ -148,15 +155,46 @@ export function readScheduleLock(data: Record<string, unknown> | undefined): Sch
   return { promiseId, meetupStartAtMs, observedAtMs };
 }
 
+/**
+ * RES-06: the active schedule when no promise is confirmed right now (the
+ * promise was re-requested, the replacement was rejected / withdrawn, or the
+ * room no longer points at a promise). The time and its observation come from
+ * the server lock only; check-ins are read from the promise the lock was
+ * observed on and count only when they were stamped for that exact time.
+ */
+function evidenceFromActiveLock(
+  lock: ScheduleLock,
+  lockPromise: Record<string, unknown> | null,
+): ScheduleEvidence {
+  const startMs = lock.meetupStartAtMs;
+  const stamp = lockPromise && isRecord(lockPromise.safetyStamp) ? lockPromise.safetyStamp : {};
+  const stampFor = typeof stamp.stampedForDateTimeMs === "number" ? stamp.stampedForDateTimeMs : null;
+  const forThisTime = stampFor === startMs;
+  const checkedIn = new Set(forThisTime ? stringList(stamp.meetupStampedUserIds) : []);
+  const meetupCompleted = forThisTime &&
+    (lockPromise?.meetupCompletedAt != null || stamp.meetupCompletedAt != null);
+  return { state: "observed", startMs, fixedBeforeStart: lock.observedAtMs < startMs, meetupCompleted, checkedIn };
+}
+
 export function evaluateSchedule(params: {
   promiseId: string | null;
   promise: Record<string, unknown> | null;
   lock: ScheduleLock | null;
+  /**
+   * The promise the lock was observed on, when it is not `promise` (the room
+   * points at another promise, or at none). Omitted / null: no check-ins.
+   */
+  lockPromise?: Record<string, unknown> | null;
 }): ScheduleEvidence {
   const { promiseId, promise, lock } = params;
-  if (!promiseId || !promise) return { state: "unscheduled" };
-  const status = typeof promise.status === "string" ? promise.status.toLowerCase() : "";
-  if (!SCHEDULED_PROMISE_STATUSES.has(status)) return { state: "unscheduled" };
+  const status = promise && typeof promise.status === "string" ? promise.status.toLowerCase() : "";
+  if (!promiseId || !promise || !SCHEDULED_PROMISE_STATUSES.has(status)) {
+    // No confirmed promise. Without a lock the meeting has no schedule; with
+    // one, the schedule the server observed is still in force (RES-06).
+    if (!lock) return { state: "unscheduled" };
+    const lockPromise = promiseId && lock.promiseId === promiseId ? promise : params.lockPromise ?? null;
+    return evidenceFromActiveLock(lock, lockPromise);
+  }
   const startMs = timestampMs(promise.dateTime);
   if (startMs == null) return { state: "invalid" };
   if (!lock || lock.promiseId !== promiseId || lock.meetupStartAtMs !== startMs) {
@@ -165,8 +203,12 @@ export function evaluateSchedule(params: {
   const stamp = isRecord(promise.safetyStamp) ? promise.safetyStamp : {};
   const stampFor = typeof stamp.stampedForDateTimeMs === "number" ? stamp.stampedForDateTimeMs : null;
   const checkedIn = new Set(stampFor === startMs ? stringList(stamp.meetupStampedUserIds) : []);
+  // The stamp's own completion marker is tied to the time it was stamped for
+  // (it can be recorded for the previous active time while a replacement was
+  // pending: safetyStamp.ts, RES-06 follow-up).
   const meetupCompleted = status === "in_progress" || status === "completed" ||
-    promise.meetupCompletedAt != null || stamp.meetupCompletedAt != null;
+    promise.meetupCompletedAt != null ||
+    (stamp.meetupCompletedAt != null && (stampFor == null || stampFor === startMs));
   return { state: "observed", startMs, fixedBeforeStart: lock.observedAtMs < startMs, meetupCompleted, checkedIn };
 }
 
@@ -296,6 +338,14 @@ export async function readSeasonMeetingContext(
     promise = promiseSnap.exists ? ((promiseSnap.data() ?? {}) as Record<string, unknown>) : null;
   }
   const lock = readScheduleLock(lockSnap.exists ? (lockSnap.data() as Record<string, unknown>) : undefined);
+  // RES-06: the active schedule may have been observed on a promise the room
+  // no longer points at (rejected replacement, new proposal). Its check-ins
+  // still belong to the active schedule.
+  let lockPromise: Record<string, unknown> | null = null;
+  if (lock && lock.promiseId !== promiseId && SAFE_ID.test(lock.promiseId)) {
+    const lockPromiseSnap: DocumentSnapshot = await tx.get(roomRef.collection("promises").doc(lock.promiseId));
+    lockPromise = lockPromiseSnap.exists ? ((lockPromiseSnap.data() ?? {}) as Record<string, unknown>) : null;
+  }
   return {
     matchRef,
     match,
@@ -303,7 +353,7 @@ export async function readSeasonMeetingContext(
     participants,
     left: resolved.leftMemberIds,
     right: resolved.rightMemberIds,
-    schedule: evaluateSchedule({ promiseId, promise, lock }),
+    schedule: evaluateSchedule({ promiseId, promise, lock, lockPromise }),
   };
 }
 

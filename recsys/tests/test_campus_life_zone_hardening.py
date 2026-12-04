@@ -85,11 +85,17 @@ class _FailingDb:
 # ---------------------------------------------------------------- activation
 
 
-def test_missing_document_is_explicit_off_not_unknown():
-    """준비 단계: 문서가 없으면 OFF 다. 이것은 장애가 아니다."""
-    assert load_campus_life_zone_activation(_Db(None)) == ACTIVATION_OFF
-    assert load_campus_life_zone_activation(_Db({})) == ACTIVATION_OFF
-    assert load_campus_life_zone_enforced(_Db(None)) is False
+# AUD-26 (owner decision): same-zone is a hard eligibility constraint with no
+# switch. The tests below used to pin the rollout flag ("missing document =
+# explicit OFF", "read failure = UNKNOWN and the batch aborts", "diagnostic
+# tools may opt into OFF"). That policy is reversed; they now pin ENFORCED.
+
+
+def test_missing_document_is_enforced():
+    assert load_campus_life_zone_activation(_Db(None)) == ACTIVATION_ENFORCED
+    assert load_campus_life_zone_activation(_Db({})) == ACTIVATION_ENFORCED
+    assert load_campus_life_zone_enforced(_Db(None)) is True
+    assert ACTIVATION_OFF != ACTIVATION_ENFORCED
 
 
 def test_explicit_true_is_enforced():
@@ -100,40 +106,64 @@ def test_explicit_true_is_enforced():
     assert load_campus_life_zone_enforced(_Db({"campusLifeZoneEnforced": True})) is True
 
 
-def test_loose_values_do_not_enable_the_policy():
-    for loose in ("true", 1, "ON", [True], {"value": True}):
+def test_no_config_value_can_disable_the_policy():
+    for value in (False, "false", 0, None, "true", 1, "ON", [True], {"value": True}):
         assert (
-            campus_life_zone_activation_from_config({"campusLifeZoneEnforced": loose})
-            == ACTIVATION_OFF
-        ), loose
+            campus_life_zone_activation_from_config({"campusLifeZoneEnforced": value})
+            == ACTIVATION_ENFORCED
+        ), value
+        assert (
+            load_campus_life_zone_activation(_Db({"campusLifeZoneEnforced": value}))
+            == ACTIVATION_ENFORCED
+        ), value
 
 
-def test_read_failure_is_unknown_and_batches_abort():
-    """§8 — 조회 실패를 OFF 로 간주하지 않는다.
-
-    활성화된 뒤 config 조회가 실패했는데 OFF 로 진행하면, 그 배치는
-    cross-zone 후보가 들어간 추천을 새로 저장한다. 배치가 한 번 실패하는
-    편이 안전하다.
-    """
-    with pytest.raises(CampusLifeZoneActivationUnknown):
-        load_campus_life_zone_activation(_FailingDb())
-    with pytest.raises(CampusLifeZoneActivationUnknown):
-        load_campus_life_zone_enforced(_FailingDb())
-    with pytest.raises(CampusLifeZoneActivationUnknown):
-        load_campus_life_zone_activation_with_version(_FailingDb())
+def test_read_failure_is_enforced_not_unknown():
+    """An unreadable config never means "no filter", and it no longer stops
+    the batch either: the batch enforces regardless of the document."""
+    assert load_campus_life_zone_activation(_FailingDb()) == ACTIVATION_ENFORCED
+    assert load_campus_life_zone_enforced(_FailingDb()) is True
+    assert load_campus_life_zone_activation_with_version(_FailingDb()) == (
+        ACTIVATION_ENFORCED,
+        0,
+    )
+    # the exception type survives for callers that still catch it
+    assert issubclass(CampusLifeZoneActivationUnknown, RuntimeError)
 
 
-def test_read_only_tools_may_opt_into_off_on_unknown():
-    """결과를 쓰지 않는 진단 도구만 명시적으로 OFF 를 택할 수 있다."""
-    assert load_campus_life_zone_enforced(_FailingDb(), on_unknown="off") is False
+def test_read_only_tools_cannot_opt_into_off():
+    assert load_campus_life_zone_enforced(_FailingDb(), on_unknown="off") is True
+    assert load_campus_life_zone_enforced(_Db(None), on_unknown="off") is True
 
 
-def test_permission_denied_is_also_unknown():
+def test_permission_denied_is_also_enforced():
     class _PermissionDenied(Exception):
         pass
 
-    with pytest.raises(CampusLifeZoneActivationUnknown):
+    assert (
         load_campus_life_zone_activation(_FailingDb(_PermissionDenied("denied")))
+        == ACTIVATION_ENFORCED
+    )
+
+
+def test_explicit_off_requests_are_refused_not_honoured():
+    from campus_life_zone_policy import (
+        CampusLifeZoneCannotBeDisabled,
+        campus_life_zone_disable_request_ignored,
+        campus_zone_compatibility,
+        resolve_campus_life_zone_override,
+    )
+
+    assert resolve_campus_life_zone_override(None) == ACTIVATION_ENFORCED
+    assert resolve_campus_life_zone_override(True) == ACTIVATION_ENFORCED
+    with pytest.raises(CampusLifeZoneCannotBeDisabled):
+        resolve_campus_life_zone_override(False)
+    with pytest.raises(CampusLifeZoneCannotBeDisabled):
+        campus_zone_compatibility([], ["sinchon"], allow_missing_campus_zone=True)
+    assert campus_life_zone_disable_request_ignored(None) is False
+    assert campus_life_zone_disable_request_ignored({}) is False
+    assert campus_life_zone_disable_request_ignored({"campusLifeZoneEnforced": True}) is False
+    assert campus_life_zone_disable_request_ignored({"campusLifeZoneEnforced": False}) is True
 
 
 def test_policy_version_is_read_with_the_state():

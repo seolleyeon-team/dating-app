@@ -47,6 +47,98 @@ enum AccountSetupState {
   complete,
 }
 
+/// How the read of `users/{uid}` behind a resolution ended.
+///
+/// A failed read says nothing about the account, so it is never turned into
+/// a setup state: [AccountSetupState.emailVerificationPending] used to be the
+/// answer to "the document could not be read", which sent a fully set-up
+/// user to the student-verification screen whenever the network blinked.
+enum AccountSetupRead {
+  /// No Firebase session, so nothing was read.
+  notNeeded,
+
+  /// The document was read; the state is what the document says.
+  loaded,
+
+  /// The read succeeded and the document does not exist. Only the email
+  /// completion callable creates it, so the ladder still answers
+  /// [AccountSetupState.emailVerificationPending] (fail closed), but callers
+  /// can tell it apart from "the document says not verified".
+  profileMissing,
+
+  /// The server could not be reached (offline, timeout).
+  networkFailure,
+
+  /// The server refused the read.
+  permissionDenied,
+
+  /// Any other failure; a later attempt may succeed.
+  retryableFailure;
+
+  /// True when the document could not be read at all.
+  bool get isFailure =>
+      this == networkFailure ||
+      this == permissionDenied ||
+      this == retryableFailure;
+}
+
+/// What to tell the user when the account could not be read.
+String accountSetupReadFailureMessage(AccountSetupRead read) {
+  switch (read) {
+    case AccountSetupRead.networkFailure:
+      return '네트워크 연결을 확인한 뒤 다시 시도해 주세요.';
+    case AccountSetupRead.permissionDenied:
+      return '계정 정보를 확인할 수 없어요. 잠시 후 다시 시도해 주세요.';
+    case AccountSetupRead.notNeeded:
+    case AccountSetupRead.loaded:
+    case AccountSetupRead.profileMissing:
+    case AccountSetupRead.retryableFailure:
+      return '계정 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.';
+  }
+}
+
+/// The setup state could not be resolved because `users/{uid}` could not be
+/// read. Callers show a retry state; they must not route on it.
+class AccountSetupReadException implements Exception {
+  const AccountSetupReadException(this.read);
+
+  final AccountSetupRead read;
+
+  String get userMessage => accountSetupReadFailureMessage(read);
+
+  @override
+  String toString() => 'AccountSetupReadException(${read.name})';
+}
+
+/// A setup state together with how the document it is based on was read.
+class AccountSetupResolution {
+  const AccountSetupResolution.resolved(
+    AccountSetupState this.state, {
+    required this.read,
+    this.userDoc,
+  });
+
+  const AccountSetupResolution.unresolved(this.read)
+    : state = null,
+      userDoc = null;
+
+  /// Null exactly when the read failed ([AccountSetupRead.isFailure]).
+  final AccountSetupState? state;
+  final AccountSetupRead read;
+
+  /// The document the state was resolved from, when one was read.
+  final Map<String, dynamic>? userDoc;
+
+  bool get isResolved => state != null;
+
+  /// The state, or [AccountSetupReadException] when the read failed.
+  AccountSetupState requireState() {
+    final resolved = state;
+    if (resolved == null) throw AccountSetupReadException(read);
+    return resolved;
+  }
+}
+
 bool _isTruthy(Object? value) {
   return value == true || value == 'true' || (value is num && value != 0);
 }

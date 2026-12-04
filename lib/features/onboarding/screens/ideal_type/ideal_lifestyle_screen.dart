@@ -17,6 +17,7 @@ import '../../../../router/route_names.dart';
 import '../../../../services/onboarding_save_helper.dart';
 import '../../../../services/storage_service.dart';
 import '../../../../shared/utils/safe_catch.dart';
+import '../../services/onboarding_step_save_guard.dart';
 import '../../widgets/onboarding_save_failure.dart';
 import '../../../../services/user_service.dart';
 
@@ -65,7 +66,22 @@ class IdealLifestyleScreen extends StatefulWidget {
     this.totalSteps = 3,
     this.onBack,
     this.onNext,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveIdealLifestyle,
+    @visibleForTesting this.skipIdealType,
   });
+
+  /// Test seams. Production reads the user document through [UserService] and
+  /// saves through [OnboardingSaveHelper].
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
+  final Future<void> Function({
+    required String? drinking,
+    required String? smoking,
+    required String? exercise,
+    required String? religion,
+  })?
+  saveIdealLifestyle;
+  final Future<void> Function()? skipIdealType;
 
   @override
   State<IdealLifestyleScreen> createState() => _IdealLifestyleScreenState();
@@ -78,8 +94,25 @@ class _IdealLifestyleScreenState extends State<IdealLifestyleScreen> {
   Religion? _religion;
   final StorageService _storageService = StorageService();
   final UserService _userService = UserService();
-  bool _isSavingOnExit = false;
+  // One guard for save, back and skip: only one of them may write and
+  // navigate at a time.
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
   bool _isSkipping = false;
+
+  /// The selection this screen loaded or last saved. Leaving with the same
+  /// selection writes nothing, so a selection that has not been loaded yet
+  /// cannot clear the stored one.
+  late String _baseline;
+  late final Future<void> _existingLoad;
+
+  String get _signature => [
+    _drinking?.name,
+    _smoking?.name,
+    _exercise?.name,
+    _religion?.name,
+  ].join('|');
+
+  bool get _hasUnsavedChanges => _signature != _baseline;
 
   bool get _hasAnySelection =>
       _drinking != null ||
@@ -90,14 +123,30 @@ class _IdealLifestyleScreenState extends State<IdealLifestyleScreen> {
   @override
   void initState() {
     super.initState();
-    _loadExistingIdealLifestyle();
+    _baseline = _signature;
+    _existingLoad = _loadExistingIdealLifestyle();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingIdealLifestyle() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-    final data = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('IdealLifestyleLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
+    // A selection made while the read was in flight is newer than the stored
+    // one.
+    if (_hasUnsavedChanges) return;
     final idealType = data['idealType'];
     if (idealType is! Map) return;
     final lifestyle = idealType['preferredLifestyles'];
@@ -132,27 +181,34 @@ class _IdealLifestyleScreenState extends State<IdealLifestyleScreen> {
         _religion = Religion.values.firstWhere((v) => v.name == r);
       } catch (_) {}
     }
-    if (mounted) setState(() {});
+    _baseline = _signature;
+    setState(() {});
   }
 
-  Future<void> _saveCurrentIdealLifestyle() async {
-    if (_isSavingOnExit) return;
-    _isSavingOnExit = true;
-    try {
-      await OnboardingSaveHelper.saveIdealLifestyle(
+  Future<OnboardingStepSaveOutcome> _saveCurrentIdealLifestyle() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final signature = _signature;
+      await (widget.saveIdealLifestyle ??
+          OnboardingSaveHelper.saveIdealLifestyle)(
         drinking: _drinking?.name,
         smoking: _smoking?.name,
         exercise: _exercise?.name,
         religion: _religion?.name,
       );
-    } finally {
-      _isSavingOnExit = false;
-    }
+      _baseline = signature;
+    }, tag: 'IdealLifestyleSave');
   }
 
   Future<void> _handleBack() async {
-    await _saveCurrentIdealLifestyle();
-    if (!mounted) return;
+    if (_saveGuard.inFlight) return;
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentIdealLifestyle,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
     if (widget.onBack != null) {
       widget.onBack!();
     } else {
@@ -160,24 +216,48 @@ class _IdealLifestyleScreenState extends State<IdealLifestyleScreen> {
     }
   }
 
+  Future<void> _onNextPressed() async {
+    HapticFeedback.mediumImpact();
+    final outcome = await _saveCurrentIdealLifestyle();
+    if (!mounted) return;
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        if (widget.onNext != null) {
+          widget.onNext!.call(_drinking, _smoking, _exercise, _religion);
+        } else {
+          Navigator.of(
+            context,
+          ).pushNamed(RouteNames.onboardingIdealPersonality);
+        }
+    }
+  }
+
   Future<void> _skipToTutorial() async {
-    if (_isSkipping) return;
+    if (_isSkipping || _saveGuard.inFlight) return;
     HapticFeedback.lightImpact();
     setState(() => _isSkipping = true);
-    try {
-      await OnboardingSaveHelper.skipIdealType();
-    } catch (error, stackTrace) {
-      logCaughtError('IdealTypeSkip', error, stackTrace);
-      if (!mounted) return;
-      // 실패해도 버튼은 다시 눌려야 한다.
-      setState(() => _isSkipping = false);
-      await showOnboardingSaveFailure(context);
-      return;
-    }
+    final outcome = await _saveGuard.run(
+      widget.skipIdealType ?? OnboardingSaveHelper.skipIdealType,
+      tag: 'IdealTypeSkip',
+    );
     if (!mounted) return;
-    // 온보딩 완료는 아바타 선택(마지막) 화면이 승인 뒤에 기록한다.
+    // 실패해도 버튼은 다시 눌려야 한다.
     setState(() => _isSkipping = false);
-    Navigator.of(context).pushNamed(RouteNames.onboardingAvatarSelect);
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        // 온보딩 완료는 아바타 선택(마지막) 화면이 승인 뒤에 기록한다.
+        Navigator.of(context).pushNamed(RouteNames.onboardingAvatarSelect);
+    }
   }
 
   @override
@@ -381,24 +461,7 @@ class _IdealLifestyleScreenState extends State<IdealLifestyleScreen> {
                 right: 0,
                 bottom: 0,
                 child: _BottomButton(
-                  onNext: () async {
-                    HapticFeedback.mediumImpact();
-                    final navigator = Navigator.of(context);
-                    await _saveCurrentIdealLifestyle();
-                    if (!mounted) return;
-                    if (widget.onNext != null) {
-                      widget.onNext!.call(
-                        _drinking,
-                        _smoking,
-                        _exercise,
-                        _religion,
-                      );
-                    } else {
-                      navigator.pushNamed(
-                        RouteNames.onboardingIdealPersonality,
-                      );
-                    }
-                  },
+                  onNext: _onNextPressed,
                   label: _hasAnySelection ? '다음' : '그냥 넘어갈게요',
                 ),
               ),

@@ -155,3 +155,43 @@ this table is the current state of each item.
 | B-20 | VERIFIED, no change | Firestore / Auth unenforced by documented decision; 12 debug tokens |
 | APPCHECK-E2E | LIVE NORMAL PATH NOT VERIFIED | |
 | IOS-CRASHLYTICS | CONFIRMED_OPEN | No upload-symbols phase; needs a real archive |
+
+## 2026-12-02 — confirmed policies and RES-01 … RES-24 (`08-res-policy-remediation.md`)
+
+Branch `security/res-policy-remediation-20261123`. Source state only unless a
+row says production. The rows above are the record of 2026-11-22 and are left
+unchanged; where a row below names the same item, the row below is current.
+
+| ID | State | Note |
+|---|---|---|
+| AUD-01 | PRODUCTION_VERIFIED (query level) | Both indexes deployed 2026-11-23 and READY; like → match flow not exercised end to end |
+| AUD-12 | SOURCE_FIXED_DEPLOY_PENDING | All four remaining schedulers (RES-07, RES-08, RES-09) |
+| AUD-24 | SOURCE_FIXED_DEPLOY_PENDING (client release) | Eleven step screens on one exit contract (RES-22) |
+| AUD-25 | SOURCE_FIXED_DEPLOY_PENDING / REQUIRES_ADDITIONAL_APPROVAL | No-op schedule removed from source, still live; dispatch-log TTL is a drafted policy, not enabled |
+| AUD-26 | SOURCE_FIXED_DEPLOY_PENDING | Same campus life zone is a hard constraint on every matching path; cannot be turned off by config |
+| B-11 / RES-02 | SOURCE_FIXED_DEPLOY_PENDING — deploy BLOCKED | Needs secret `SANCTION_IDENTITY_HMAC_KEY` and the retention value |
+| B-15, B-16 / RES-23 | SOURCE_FIXED_DEPLOY_PENDING (client release) | 26 image sites, 10 screens |
+| RES-01 | SOURCE_FIXED_DEPLOY_PENDING | Hops of at most 29 days; not exercised on real Cloud Tasks |
+| RES-03 | SOURCE_FIXED_DEPLOY_PENDING | Needs index `reports(reportKind, status, createdAt)`; 3 legacy reports need the `report-kind` backfill |
+| RES-04 | REQUIRES_ADDITIONAL_APPROVAL | Disuse proven, archives saved; deletion not executed |
+| RES-05 | SOURCE_FIXED_DEPLOY_PENDING | Rules release changes access for sanctioned accounts |
+| RES-06 | SOURCE_FIXED_DEPLOY_PENDING | Client shows the arrival stamp by heuristic (cannot read the lock) |
+| RES-07 | SOURCE_FIXED_DEPLOY_PENDING — deploy BLOCKED | Binds the missing secret |
+| RES-08 | SOURCE_FIXED_DEPLOY_PENDING | Timeouts 300 / 540 s; emulator measurements only |
+| RES-09 | SOURCE_FIXED_DEPLOY_PENDING | |
+| RES-10 | SOURCE_FIXED_DEPLOY_PENDING | Existing ledger refund, once; no notification to the remaining members |
+| RES-11 | SOURCE_FIXED_DEPLOY_PENDING | Hourly for 24 h, then daily |
+| RES-12 | SOURCE_FIXED_DEPLOY_PENDING / REQUIRES_ADDITIONAL_APPROVAL | `strip` migration prepared (1 users document), not run |
+| RES-13 | SOURCE_FIXED_DEPLOY_PENDING / REQUIRES_ADDITIONAL_APPROVAL | dotenv out of the archive; bucket IAM narrowing proposed |
+| RES-14 | PARTIALLY_FIXED / REQUIRES_EXTERNAL_VERIFICATION | Swift not compiled; no backup / restore performed |
+| RES-15 | PARTIALLY_FIXED / REQUIRES_EXTERNAL_VERIFICATION | Logic verified with fakes; window-end stop is best-effort on iOS |
+| RES-16 | SOURCE_FIXED_DEPLOY_PENDING (client release) | |
+| RES-17 | FIXED_AND_VERIFIED | |
+| RES-18 | SOURCE_FIXED_DEPLOY_PENDING | Expression warnings 47 → 1 |
+| RES-19 | REQUIRES_ADDITIONAL_APPROVAL | Keep-list needed; nothing revoked |
+| RES-20 | FIXED_AND_VERIFIED | Header check on the deployed site pending the Hosting deploy |
+| RES-21 | SOURCE_FIXED_DEPLOY_PENDING | Old rooms keep leftover `participantInfo` entries |
+| RES-22 | SOURCE_FIXED_DEPLOY_PENDING (client release) | |
+| RES-24 | SOURCE_FIXED_DEPLOY_PENDING — deploy BLOCKED | Restore callables bind the missing secret |
+| NEW-05 / NEW-13 | unchanged | 11 golden baselines still need visual approval; not regenerated |
+| DEPLOY-READINESS | BLOCKED | `KAKAO_APP_ID`, `SANCTION_IDENTITY_RETENTION_DAYS`, secret `SANCTION_IDENTITY_HMAC_KEY` |

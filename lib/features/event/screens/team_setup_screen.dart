@@ -21,6 +21,8 @@ import '../../../services/kakao_talk_friend_service.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
 import '../../../shared/utils/error_text.dart';
+import '../../../shared/utils/keyed_stream.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class _AppColors {
   static const Color primary = Color(0xFFF0426E);
@@ -35,17 +37,36 @@ class _AppColors {
 }
 
 class TeamSetupScreen extends StatefulWidget {
-  const TeamSetupScreen({super.key});
+  // Test seams; production code passes none of them.
+  final StorageService? storageService;
+  final AuthService? authService;
+  final UserService? userService;
+  final EventTeamService? eventTeamService;
+  final TeamMeetingRequestService? requestService;
+
+  const TeamSetupScreen({
+    super.key,
+    this.storageService,
+    this.authService,
+    this.userService,
+    this.eventTeamService,
+    this.requestService,
+  });
 
   @override
   State<TeamSetupScreen> createState() => _TeamSetupScreenState();
 }
 
 class _TeamSetupScreenState extends State<TeamSetupScreen> {
-  final StorageService _storage = StorageService();
-  final AuthService _auth = AuthService();
-  final UserService _userService = UserService();
-  final EventTeamService _eventTeam = EventTeamService();
+  late final StorageService _storage =
+      widget.storageService ?? StorageService();
+  late final AuthService _auth = widget.authService ?? AuthService();
+  late final UserService _userService = widget.userService ?? UserService();
+  late final EventTeamService _eventTeam =
+      widget.eventTeamService ?? EventTeamService();
+  // One service for the pending-request badge instead of one per build.
+  late final TeamMeetingRequestService _requestService =
+      widget.requestService ?? TeamMeetingRequestService();
   final KakaoTalkFriendService _kakaoFriendService = KakaoTalkFriendService();
   // 3:3 팀 공유 링크는 TEAM_INVITE 토큰만 사용한다 (친구 초대 토큰 금지).
   final FriendInviteService _inviteService = FriendInviteService();
@@ -382,6 +403,7 @@ class _TeamSetupScreenState extends State<TeamSetupScreen> {
                 _Header(
                   onBack: () => Navigator.of(context).pop(),
                   teamSetupId: _teamSetupId,
+                  requestService: _requestService,
                 ),
                 Expanded(
                   child: SingleChildScrollView(
@@ -527,7 +549,10 @@ class _TeamSetupScreenState extends State<TeamSetupScreen> {
                     _teamSetupId != null &&
                     uid != null &&
                     uid.isNotEmpty
-                ? _BottomSlotMachineCTA(teamSetupId: _teamSetupId!)
+                ? _BottomSlotMachineCTA(
+                    teamSetupId: _teamSetupId!,
+                    eventTeam: _eventTeam,
+                  )
                 : const _BottomCTA(isDisabled: true),
           ),
         ],
@@ -546,7 +571,7 @@ class _TeamProfilesData {
   });
 }
 
-class _TeamBody extends StatelessWidget {
+class _TeamBody extends StatefulWidget {
   final String teamSetupId;
   final String currentUserId;
   final EventTeamService eventTeam;
@@ -558,6 +583,33 @@ class _TeamBody extends StatelessWidget {
     required this.eventTeam,
     required this.onInviteSlotTap,
   });
+
+  @override
+  State<_TeamBody> createState() => _TeamBodyState();
+}
+
+class _TeamBodyState extends State<_TeamBody> {
+  // The share-name load, the Kakao invite flag and every other setState of
+  // the screen rebuild this widget. Without these, each rebuild reopened the
+  // team listener and re-read every member profile.
+  final _teamStream =
+      KeyedStream<(EventTeamService, String), EventTeamSetupState?>();
+  final _profiles = SourceFuture<EventTeamSetupState, _TeamProfilesData>();
+  EventTeamSetupState? _fallback;
+
+  String get teamSetupId => widget.teamSetupId;
+  String get currentUserId => widget.currentUserId;
+  EventTeamService get eventTeam => widget.eventTeam;
+  VoidCallback get onInviteSlotTap => widget.onInviteSlotTap;
+
+  @override
+  void didUpdateWidget(_TeamBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.teamSetupId != teamSetupId ||
+        oldWidget.currentUserId != currentUserId) {
+      _fallback = null;
+    }
+  }
 
   EventTeamSetupState _fallbackState() {
     return EventTeamSetupState(
@@ -585,9 +637,14 @@ class _TeamBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<EventTeamSetupState?>(
-      stream: eventTeam.watchTeamSetup(teamSetupId),
+      stream: _teamStream.of((
+        eventTeam,
+        teamSetupId,
+      ), () => eventTeam.watchTeamSetup(teamSetupId)),
       builder: (context, snap) {
-        final state = snap.data ?? _fallbackState();
+        // The same object until the next event, so the profiles are loaded
+        // once per team state.
+        final state = snap.data ?? (_fallback ??= _fallbackState());
         if (snap.connectionState == ConnectionState.waiting &&
             snap.data == null) {
           return const Padding(
@@ -605,7 +662,7 @@ class _TeamBody extends StatelessWidget {
         final canInviteMore = isLeader && state.remainingInviteSlots > 0;
 
         return FutureBuilder<_TeamProfilesData>(
-          future: _loadProfiles(state),
+          future: _profiles.of(state, () => _loadProfiles(state)),
           builder: (context, profSnap) {
             final acceptedProfiles = profSnap.data?.acceptedProfiles ?? [];
             final pendingProfiles = profSnap.data?.pendingProfiles ?? [];
@@ -762,7 +819,7 @@ class _MemberSlotCard extends StatelessWidget {
                   children: [
                     ClipOval(
                       child: url != null && url.isNotEmpty
-                          ? Image.network(
+                          ? SizedNetworkImage(
                               url,
                               width: 64,
                               height: 64,
@@ -926,15 +983,32 @@ class _EmptyInviteSlot extends StatelessWidget {
   }
 }
 
-class _BottomSlotMachineCTA extends StatelessWidget {
+class _BottomSlotMachineCTA extends StatefulWidget {
   final String teamSetupId;
+  final EventTeamService eventTeam;
 
-  const _BottomSlotMachineCTA({required this.teamSetupId});
+  const _BottomSlotMachineCTA({
+    required this.teamSetupId,
+    required this.eventTeam,
+  });
+
+  @override
+  State<_BottomSlotMachineCTA> createState() => _BottomSlotMachineCTAState();
+}
+
+class _BottomSlotMachineCTAState extends State<_BottomSlotMachineCTA> {
+  final _teamStream =
+      KeyedStream<(EventTeamService, String), EventTeamSetupState?>();
 
   @override
   Widget build(BuildContext context) {
+    final teamSetupId = widget.teamSetupId;
+    final eventTeam = widget.eventTeam;
     return StreamBuilder<EventTeamSetupState?>(
-      stream: EventTeamService().watchTeamSetup(teamSetupId),
+      stream: _teamStream.of((
+        eventTeam,
+        teamSetupId,
+      ), () => eventTeam.watchTeamSetup(teamSetupId)),
       builder: (context, snap) {
         final state = snap.data;
         final ready = state?.canStartSlotMachine ?? false;
@@ -947,8 +1021,13 @@ class _BottomSlotMachineCTA extends StatelessWidget {
 class _Header extends StatelessWidget {
   final VoidCallback onBack;
   final String? teamSetupId;
+  final TeamMeetingRequestService requestService;
 
-  const _Header({required this.onBack, this.teamSetupId});
+  const _Header({
+    required this.onBack,
+    required this.requestService,
+    this.teamSetupId,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -985,7 +1064,10 @@ class _Header extends StatelessWidget {
               color: _AppColors.textMain,
             ),
           ),
-          _HeartIconButton(teamSetupId: teamSetupId),
+          _HeartIconButton(
+            teamSetupId: teamSetupId,
+            requestService: requestService,
+          ),
         ],
       ),
     );
@@ -994,8 +1076,9 @@ class _Header extends StatelessWidget {
 
 class _HeartIconButton extends StatelessWidget {
   final String? teamSetupId;
+  final TeamMeetingRequestService requestService;
 
-  const _HeartIconButton({this.teamSetupId});
+  const _HeartIconButton({required this.requestService, this.teamSetupId});
 
   @override
   Widget build(BuildContext context) {
@@ -1028,7 +1111,7 @@ class _HeartIconButton extends StatelessWidget {
                 size: 22,
               ),
             ),
-            _PendingBadge(teamSetupId: teamSetupId!),
+            _PendingBadge(teamSetupId: teamSetupId!, service: requestService),
           ],
         ),
       ),
@@ -1036,16 +1119,29 @@ class _HeartIconButton extends StatelessWidget {
   }
 }
 
-class _PendingBadge extends StatelessWidget {
+class _PendingBadge extends StatefulWidget {
   final String teamSetupId;
+  final TeamMeetingRequestService service;
 
-  const _PendingBadge({required this.teamSetupId});
+  const _PendingBadge({required this.teamSetupId, required this.service});
+
+  @override
+  State<_PendingBadge> createState() => _PendingBadgeState();
+}
+
+class _PendingBadgeState extends State<_PendingBadge> {
+  // Each new listener re-checks the Firebase session before it queries.
+  final _countStream = KeyedStream<(TeamMeetingRequestService, String), int>();
 
   @override
   Widget build(BuildContext context) {
-    final service = TeamMeetingRequestService();
+    final service = widget.service;
+    final teamSetupId = widget.teamSetupId;
     return StreamBuilder<int>(
-      stream: service.watchPendingReceivedCount(teamSetupId),
+      stream: _countStream.of((
+        service,
+        teamSetupId,
+      ), () => service.watchPendingReceivedCount(teamSetupId)),
       builder: (context, snap) {
         final count = snap.data ?? 0;
         if (count == 0) return const SizedBox.shrink();

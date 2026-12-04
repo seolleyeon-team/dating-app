@@ -8,10 +8,15 @@ import 'package:seolleyeon/features/tutorial/screens/bamboo_forest_safety_tutori
 import 'package:seolleyeon/features/tutorial/screens/todays_match_tutorial_screen.dart';
 import 'package:seolleyeon/shared/widgets/mbti_choice_grid.dart';
 
+import 'support/canonical_golden_comparator.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() async {
+    goldenFileComparator = CanonicalGoldenComparator(
+      Uri.parse('test/requested_ui_changes_screenshot_test.dart'),
+    );
     await (FontLoader(
       'Pretendard',
     )..addFont(rootBundle.load('assets/fonts/PretendardVariable.ttf'))).load();

@@ -14,6 +14,9 @@ import { initializeApp } from "firebase-admin/app";
 import type { Auth } from "firebase-admin/auth";
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
 
+// RES-02: the binding claim consults the sanction identity registry and fails
+// closed without its key (read at call time).
+process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-test-sanction-key-0123456789abcdef";
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error(
     "FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec`."

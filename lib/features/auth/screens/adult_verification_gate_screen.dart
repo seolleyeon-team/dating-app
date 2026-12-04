@@ -10,6 +10,7 @@ import 'package:portone_flutter/v2/model/response/identity_verification_response
 import 'package:portone_flutter/v2/portone_identity_verification.dart';
 
 import '../../../config/portone_config.dart';
+import '../../../models/account_setup_state.dart';
 import '../../../services/account_setup_flow.dart';
 import '../../../services/adult_verification_result.dart';
 import '../../../services/adult_verification_service.dart';
@@ -30,6 +31,10 @@ class _AdultVerificationGateScreenState
 
   AdultVerificationResult _result = AdultVerificationResult.notStarted;
   bool _isLoading = true;
+
+  /// Set when the account could not be read after the verification was
+  /// confirmed. The primary action then only asks the resolver again.
+  String? _setupReadFailure;
 
   @override
   void initState() {
@@ -169,9 +174,28 @@ class _AdultVerificationGateScreenState
   /// connection for a fresh account). The screen never picks a destination of
   /// its own.
   Future<void> _continueThroughResolver() async {
-    final route = await _setupFlow.resolveNextRoute();
+    final String route;
+    try {
+      route = await _setupFlow.resolveNextRoute();
+    } on AccountSetupReadException catch (failure) {
+      // An unreadable account is not a destination: stay here and retry.
+      if (!mounted) return;
+      setState(() => _setupReadFailure = failure.userMessage);
+      return;
+    }
     if (!mounted) return;
     Navigator.of(context).pushNamedAndRemoveUntil(route, (r) => false);
+  }
+
+  Future<void> _retrySetupRoute() async {
+    if (_isLoading) return;
+    setState(() {
+      _isLoading = true;
+      _setupReadFailure = null;
+    });
+    await _continueThroughResolver();
+    if (!mounted) return;
+    setState(() => _isLoading = false);
   }
 
   Future<void> _confirmVerificationAndContinue() async {
@@ -197,6 +221,10 @@ class _AdultVerificationGateScreenState
   }
 
   Future<void> _handlePrimaryAction() async {
+    if (_setupReadFailure != null) {
+      await _retrySetupRoute();
+      return;
+    }
     if (_result.canProceedToKakao) {
       await _confirmVerificationAndContinue();
       return;
@@ -205,6 +233,8 @@ class _AdultVerificationGateScreenState
   }
 
   String? get _statusMessage {
+    final setupReadFailure = _setupReadFailure;
+    if (setupReadFailure != null) return setupReadFailure;
     if (_result.status == AdultVerificationStatus.underAge) {
       return '설레연은 연 나이 20세 이상만 이용할 수 있어요.';
     }
@@ -295,7 +325,9 @@ class _AdultVerificationGateScreenState
                   child: _isLoading
                       ? const CupertinoActivityIndicator(color: Colors.white)
                       : Text(
-                          canProceedToKakao ? '계속 진행하기' : '본인인증 시작하기',
+                          canProceedToKakao || _setupReadFailure != null
+                              ? '계속 진행하기'
+                              : '본인인증 시작하기',
                           style: TextStyle(
                             fontSize: 17,
                             fontWeight: FontWeight.w700,

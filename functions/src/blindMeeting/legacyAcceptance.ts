@@ -54,6 +54,7 @@ import {
   updateParticipant,
 } from "./store";
 import { normalizeLegacyParticipantStatus } from "./legacyDepositStatus";
+import { LEGACY_REPAIR_BATCH_LIMIT } from "./runtime";
 import { BLIND_MEETING_COLLECTIONS, ParticipantStatus, asStr } from "./types";
 
 /**
@@ -437,6 +438,8 @@ export async function repairLegacyAwaitingAcceptanceMeetings(): Promise<
   const snap = await db()
     .collection(BLIND_MEETING_COLLECTIONS.meetings)
     .where("serverStatus", "==", "awaiting_acceptance")
+    // RES-08: a legacy set that should be empty; never an unbounded read.
+    .limit(LEGACY_REPAIR_BATCH_LIMIT)
     .get();
   const results: { meetingId: string; outcome: LegacyAcceptanceOutcome }[] = [];
   for (const doc of snap.docs) {

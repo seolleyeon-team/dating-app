@@ -1,7 +1,9 @@
 """컨테이너 안에서 생활권 정책 배선을 확인한다.
 
 production 이미지(recsys/Dockerfile)에 필요한 모듈이 실제로 들어갔는지,
-config 상태(OFF / ON / UNKNOWN)에 따라 일일 추천 선택이 어떻게 달라지는지,
+생활권 정책이 config 문서와 무관하게 항상 ENFORCED 인지 (AUD-26: 문서 없음 /
+false / 조회 실패 모두 ENFORCED, 끄는 스위치 없음), 일일 추천 선택이 그에 따라
+어떻게 동작하는지,
 손상된 생활권 값이 fail-closed 되는지, RRF 품질 게이트 기본값이 2인지를
 네트워크 없이 확인한다.
 
@@ -25,13 +27,13 @@ from recsys.jobs.daily_recommender import (  # noqa: E402,F401
 
 from campus_life_zone_policy import (  # noqa: E402
     ACTIVATION_ENFORCED,
-    ACTIVATION_OFF,
-    CampusLifeZoneActivationUnknown,
+    CampusLifeZoneCannotBeDisabled,
     campus_life_zone_enforced_from_config,
     has_compatible_campus_life_zone,
     load_campus_life_zone_activation,
     load_campus_life_zone_enforced,
     read_persisted_campus_life_zones,
+    resolve_campus_life_zone_override,
 )
 
 
@@ -121,47 +123,81 @@ def run(enforced, actor_zones, candidate_zones):
     )
 
 
-print("[container] activation 판정")
-check("문서 없음 -> OFF", load_campus_life_zone_activation(_Db(None)) == ACTIVATION_OFF)
-check("빈 문서 -> OFF", load_campus_life_zone_activation(_Db({})) == ACTIVATION_OFF)
+# AUD-26 (owner decision 2026-11): same campus life zone is a hard eligibility
+# constraint with no switch. This block used to assert the rollout contract
+# ("문서 없음 -> OFF", "조회 실패 -> UNKNOWN", read-only tools may pick OFF);
+# every one of those states is ENFORCED now.
+print("[container] activation 판정 (항상 ENFORCED)")
 check(
-    "boolean true 만 ON",
-    load_campus_life_zone_activation(_Db({"campusLifeZoneEnforced": True}))
-    == ACTIVATION_ENFORCED
-    and campus_life_zone_enforced_from_config({"campusLifeZoneEnforced": "true"})
-    is False,
+    "문서 없음 -> ENFORCED",
+    load_campus_life_zone_activation(_Db(None)) == ACTIVATION_ENFORCED,
+)
+check(
+    "빈 문서 -> ENFORCED",
+    load_campus_life_zone_activation(_Db({})) == ACTIVATION_ENFORCED,
+)
+check(
+    "어떤 config 값도 정책을 끄지 못한다 (true / false / 느슨한 값)",
+    all(
+        load_campus_life_zone_activation(_Db({"campusLifeZoneEnforced": value}))
+        == ACTIVATION_ENFORCED
+        and campus_life_zone_enforced_from_config({"campusLifeZoneEnforced": value})
+        is True
+        for value in (True, False, "true", "false", 0, None)
+    ),
 )
 
-unknown_raised = False
+read_failure_enforced = False
 try:
-    load_campus_life_zone_activation(_BrokenDb())
-except CampusLifeZoneActivationUnknown:
-    unknown_raised = True
-check(
-    "조회 실패 -> UNKNOWN (OFF 로 수렴하지 않는다)",
-    unknown_raised,
-)
+    read_failure_enforced = (
+        load_campus_life_zone_activation(_BrokenDb()) == ACTIVATION_ENFORCED
+    )
+except Exception:  # noqa: BLE001 - a raise here is the retired UNKNOWN contract
+    read_failure_enforced = False
+check("조회 실패 -> ENFORCED (UNKNOWN / OFF 로 수렴하지 않는다)", read_failure_enforced)
 
-batch_aborts = False
+batch_enforces = False
 try:
-    load_campus_life_zone_enforced(_BrokenDb())
-except CampusLifeZoneActivationUnknown:
-    batch_aborts = True
-check("배치 기본 동작은 중단이다", batch_aborts)
+    batch_enforces = load_campus_life_zone_enforced(_BrokenDb()) is True
+except Exception:  # noqa: BLE001
+    batch_enforces = False
+check("조회 실패에도 배치는 생활권을 강제한다", batch_enforces)
 check(
-    "읽기 전용 도구만 OFF 를 택할 수 있다",
-    load_campus_life_zone_enforced(_BrokenDb(), on_unknown="off") is False,
+    "읽기 전용 도구도 OFF 를 택할 수 없다",
+    load_campus_life_zone_enforced(_BrokenDb(), on_unknown="off") is True,
 )
 
-print("[container] OFF 상태의 일일 추천")
+off_refused = False
+try:
+    resolve_campus_life_zone_override(False)
+except CampusLifeZoneCannotBeDisabled:
+    off_refused = True
+check(
+    "명시적 OFF 요청(--no_enforce_campus_life_zone)은 거부된다",
+    off_refused
+    and resolve_campus_life_zone_override(None) == ACTIVATION_ENFORCED
+    and resolve_campus_life_zone_override(True) == ACTIVATION_ENFORCED,
+)
+check(
+    "일일 추천 선택기의 코드 기본값이 ENFORCED 다",
+    DailySelectionConfig().campus_life_zone_enforced is True,
+)
+
+# The selector still takes the flag as a parameter (tests / offline audits
+# only; the daily job can only pass True). A document built with False is
+# stamped as not enforced, which the enforced pipeline refuses as an upstream.
+print("[container] 선택기 파라미터 False (테스트/오프라인 감사 전용)")
 off = run(False, ["sinchon"], ["songdo"])
-check("OFF 면 다른 생활권 후보가 남는다", off["topN"] == 1, off["selection"])
+check("False 면 다른 생활권 후보가 남는다", off["topN"] == 1, off["selection"])
 check(
-    "OFF 여도 관측 카운터는 기록된다",
+    "False 여도 관측 카운터는 기록된다",
     off["selection"]["campusLifeZoneObserved"].get("campus_life_zone_mismatch") == 1,
     off["selection"]["campusLifeZoneObserved"],
 )
-check("OFF 는 enforced=False 로 보고된다", off["selection"]["campusLifeZoneEnforced"] is False)
+check(
+    "False 는 enforced=False 로 보고된다 (enforced 로 위장되지 않는다)",
+    off["selection"]["campusLifeZoneEnforced"] is False,
+)
 
 print("[container] ON 상태의 일일 추천")
 on = run(True, ["sinchon"], ["songdo"])
@@ -213,12 +249,15 @@ for module_name in (
 
 import seolleyeon_meeting_common_v1 as meeting_common  # noqa: E402
 
-meeting_unknown = False
+meeting_enforced = False
 try:
-    meeting_common.load_campus_life_zone_enforced(_BrokenDb())
-except CampusLifeZoneActivationUnknown:
-    meeting_unknown = True
-check("미팅 모듈도 같은 activation 판정을 쓴다", meeting_unknown)
+    meeting_enforced = (
+        meeting_common.load_campus_life_zone_enforced(_BrokenDb()) is True
+        and meeting_common.load_campus_life_zone_enforced(_Db(None)) is True
+    )
+except Exception:  # noqa: BLE001
+    meeting_enforced = False
+check("미팅 모듈도 같은 activation 판정을 쓴다 (항상 ENFORCED)", meeting_enforced)
 
 print("[container] RRF 소스 품질 게이트")
 import seolleyeon_rrf_export as rrf  # noqa: E402

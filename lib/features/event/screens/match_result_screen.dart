@@ -10,6 +10,7 @@ import '../../../services/event_match_service.dart';
 import '../../../services/team_meeting_request_service.dart';
 import '../../../shared/utils/error_text.dart';
 import '../models/event_team_route_args.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class MatchResultScreen extends StatefulWidget {
   final EventMatchResultArgs? args;
@@ -904,7 +905,7 @@ class _ProfileImage extends StatelessWidget {
     if (photoUrl == null || photoUrl!.isEmpty) {
       return const _ProfileImageFallback();
     }
-    return Image.network(
+    return SizedNetworkImage(
       photoUrl!,
       fit: BoxFit.cover,
       errorBuilder: (_, __, ___) => const _ProfileImageFallback(),

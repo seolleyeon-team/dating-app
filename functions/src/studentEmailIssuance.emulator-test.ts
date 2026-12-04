@@ -20,6 +20,9 @@ if (!process.env.FIRESTORE_EMULATOR_HOST || !process.env.FIREBASE_AUTH_EMULATOR_
   );
 }
 
+// RES-02: the binding claim consults the sanction identity registry and fails
+// closed without its key (read at call time).
+process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-test-sanction-key-0123456789abcdef";
 // Mail-provider configuration read at call time by the handler.
 process.env.RESEND_API_KEY = "test-resend-key";
 process.env.RESEND_FROM_EMAIL = "noreply@example.test";

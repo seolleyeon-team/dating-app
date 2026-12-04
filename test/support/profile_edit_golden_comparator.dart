@@ -65,6 +65,9 @@ class ProfileEditGoldenComparator extends LocalFileComparator {
 
     final actualPercent = (result.diffPercent * 100).toStringAsFixed(2);
     final allowedPercent = (precisionTolerance * 100).toStringAsFixed(2);
+    // Same failure images the stock comparator writes (test/failures/), so a
+    // failure here can be looked at instead of only read as a percentage.
+    await generateFailureOutput(result, golden, basedir);
     result.dispose();
     throw FlutterError(
       'Profile-edit golden "$filename": actual $actualPercent%, '

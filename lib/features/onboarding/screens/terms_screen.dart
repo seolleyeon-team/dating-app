@@ -12,6 +12,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../../../constants/legal_texts.dart';
+import '../../../models/account_setup_state.dart';
 import '../../../models/terms_gate_failure.dart';
 import '../../../router/route_names.dart';
 import 'terms_detail_sheet.dart';
@@ -359,6 +360,15 @@ class _TermsScreenState extends State<TermsScreen> {
       Navigator.of(
         context,
       ).pushReplacementNamed(RouteNames.studentVerification);
+    } on AccountSetupReadException catch (failure) {
+      // The acceptance was recorded; only the account could not be read to
+      // pick the next step. Submitting again rewrites the same acceptance
+      // record (safe to repeat) and asks the resolver again.
+      if (!mounted) return;
+      await _showErrorDialog(
+        title: '계정 정보를 불러오지 못했어요',
+        message: failure.userMessage,
+      );
     } catch (error) {
       if (!mounted) return;
       await _showErrorDialog(

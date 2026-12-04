@@ -101,11 +101,11 @@ test("operations metadata is server-only and support rooms protect their assignm
   );
   assertContains(
     "support rooms must restrict client updates to preview fields",
-    "function supportRoomMutableOnly()",
+    "function supportRoomMutableOnly(changed)",
   );
   assertContains(
     "support room assignment must be part of the chat update gate",
-    "!isSupportRoomData(resource.data) || supportRoomMutableOnly()",
+    "!isSupportRoomData(resource.data) || supportRoomMutableOnly(changed)",
   );
   assertContains(
     "support messages must be bounded normal text replies",
@@ -291,7 +291,7 @@ test("F8: users create has no email-verified branch (account creation is server-
   // may NOT self-assert student verification.
   assertContains(
     "the only users create branch must be the self-owned, non-self-verifying shell",
-    "allow create: if onboardingAvatarPhotoFieldsAbsent(request.resource.data) && ( ( // Kakao-bridged app session creating its own shell document. // It may not assert student verification for itself. isSelf(kakaoUserId) && doesNotSelfAssertStudentVerification(request.resource.data) && usersDocKakaoIdOk(request.resource.data, kakaoUserId)"
+    "allow create: if onboardingAvatarPhotoFieldsAbsent(request.resource.data) && campusLifeZonesCreateOk(request.resource.data) && ( ( // Kakao-bridged app session creating its own shell document. // It may not assert student verification for itself. isSelf(kakaoUserId) && doesNotSelfAssertStudentVerification(request.resource.data) && usersDocKakaoIdOk(request.resource.data, kakaoUserId)"
   );
   // hasVerifiedYonseiEmail() must survive ONLY in the update branch (legacy
   // hosted page stamping verification onto a server-created doc). Exactly one
@@ -399,12 +399,34 @@ test("chat rooms keep participantIds immutable and message updates scoped", () =
     "seasonMeetingRoomTypes()",
     "seasonMeetingRoomGroupKinds()",
     "data.get('eventType', null) == 'season_meeting'",
-    "!isSeasonMeetingRoomData(request.resource.data)",
-    "seasonMeetingRoomMutableOnly()",
-    "!isSeasonMeetingRoomData(resource.data) && !isSeasonMeetingRoomData(request.resource.data)",
+    // RES-18: the season classifier runs once per side. "A season room before
+    // and after, or neither; a season room accepts only its own key set."
+    "let wasSeasonRoom = isSeasonMeetingRoomData(resource.data);",
+    "wasSeasonRoom == isSeasonMeetingRoomData(request.resource.data) && (!wasSeasonRoom || seasonMeetingRoomMutableOnly(changed));",
+    // RES-18: one update statement; both branches share the changed-key set.
+    "allow update: if isChatRoomParticipant() && chatRoomUpdateAllowed(); allow delete: if false;",
+    "function chatRoomUpdateAllowed() { let changed = request.resource.data.diff(resource.data).affectedKeys(); return onlyOwnUnreadReadStateUpdate(changed) || chatRoomGeneralUpdateAllowed(changed); }",
+    "return changed.hasOnly(['unreadCounts', 'lastReadAt']) &&",
+    // Every condition of the former general statement, in the new order.
+    "function chatRoomGeneralUpdateAllowed(changed) { return !changed.hasAny(unreadModelServerKeys()) &&",
+    "chatRoomClientMutableOnly(changed) &&",
+    "isChatRoomParticipantAfter() && chatRoomParticipantIdsUnchanged() && chatRoomDoesNotPersistPrivateMedia(request.resource.data) && chatRoomActivePromiseHasNoStamp(changed) && chatRoomKindUpdateAllowed(changed) && !hasOneToOneChatBlock(resource.data) && isAdultVerifiedCaller(); }",
+    "resource.data.writable == true && request.resource.data.roomType == resource.data.roomType && request.resource.data.writable == resource.data.writable && request.resource.data.status == resource.data.status && request.resource.data.meetingId == resource.data.meetingId",
+    "function chatRoomClientMutableOnly(changed) { return changed.hasOnly(chatRoomClientMutableKeys()); }",
+    // The account gate of the room rules is unchanged in substance.
+    "function chatAccountDataIsActive(data) { return data.get('loginDisabled', false) != true && data.get('isActive', true) != false && !['banned', 'blocked', 'deleted', 'suspended', 'withdrawn'] .hasAny([data.get('status', 'active')]); }",
+    "function isChatRoomParticipant() {",
+    "return hasActiveChatAccount() && request.auth.uid in resource.data.participantIds;",
   ]) {
     assertContains("chat room update gate includes " + condition, condition);
   }
+  // Exactly one update statement on chat_rooms: a second one would bring the
+  // duplicated participant gate (and the expression budget problem) back.
+  const roomBlock = compactRules.slice(
+    compactRules.indexOf("match /chat_rooms/{roomId} {"),
+    compactRules.indexOf("match /messages/{messageId} {")
+  );
+  assert.equal(roomBlock.split("allow update:").length - 1, 1);
   for (const condition of [
     "match /messages/{messageId} {",
     "allow read: if isExistingChatRoomParticipant(roomId);",
@@ -547,4 +569,76 @@ test("team meeting request service maps function errors to fixed safe messages",
   assert.doesNotMatch(mapper, /error\.message[^;]*\?\?/);
   assert.match(mapper, /case 'invalid-argument':/);
   assert.match(mapper, /case 'already-exists':/);
+});
+
+test("RES-05: likes, asks and the ask read-mark read the caller's account state", () => {
+  assertContains(
+    "the rules mirror of classifyAccountState",
+    "function accountDataIsActive(data) { return !accountStatusIsRestricted(data.get('status', null)) && !accountStatusIsRestricted(data.get('accountStatus', null)) && data.get('isBanned', false) != true && data.get('isSuspended', false) != true && data.get('isWithdrawn', false) != true && data.get('isDeleted', false) != true && data.get('loginDisabled', false) != true && data.get('isActive', true) != false; }"
+  );
+  assertContains(
+    "restricted statuses, normalised like the server classifier",
+    "['banned', 'suspended', 'blocked', 'withdrawn', 'deleting', 'deleted', 'restricted_rejoin', 'disabled', 'inactive'] .hasAny([value.trim().lower()]);"
+  );
+  assertContains(
+    "the state comes from the caller's own users document, never from the token",
+    "function callerAccountIsActive() { return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && accountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data); }"
+  );
+  assertContains(
+    "the isolated review partition is the only exemption",
+    "function callerMayWriteDatingContent() { return isPlayReviewSession() || callerAccountIsActive(); }"
+  );
+  assertContains(
+    "ask creation is gated",
+    "request.resource.data.toUserId != request.auth.uid && // RES-05: a suspended / banned / withdrawn account cannot ask. callerMayWriteDatingContent() && askRecipientPartitionIsValid()"
+  );
+  assertContains(
+    "the ask read-mark is gated",
+    "'status', 'readAt', 'updatedAt' ]) &&"
+  );
+  assertContains(
+    "the ask read-mark is gated (tail)",
+    "callerMayWriteDatingContent(); allow delete: if false; }"
+  );
+  assertContains(
+    "like / super_like creation is gated, nothing else",
+    "(!(request.resource.data.action in ['like', 'super_like']) || callerMayWriteDatingContent()) && interactionPartitionIsValid() &&"
+  );
+  // The server classifier and the rules list must not drift apart.
+  const policy = readFileSync(resolve(__dirname, "../src/accountStatePolicy.ts"), "utf8");
+  for (const status of ["banned", "suspended", "blocked", "withdrawn", "deleting", "deleted", "restricted_rejoin", "disabled", "inactive"]) {
+    assert.ok(policy.includes(`"${status}"`), `accountStatePolicy.ts no longer lists ${status}`);
+  }
+  const serverStatuses = [...policy.matchAll(/new Set\(\[([^\]]*)\]\)/g)]
+    .flatMap((match) => match[1].split(","))
+    .map((value) => value.trim().replace(/"/g, ""))
+    .filter(Boolean)
+    .sort();
+  assert.deepEqual(serverStatuses, ["banned", "blocked", "deleted", "deleting", "disabled", "inactive", "restricted_rejoin", "suspended", "withdrawn"]);
+});
+
+test("RES-02: the sanction identity registry is closed to every client", () => {
+  assertContains(
+    "server-only registry",
+    "match /sanctionIdentityRegistry/{entryId} { allow read, write: if false; }"
+  );
+});
+
+test("zone hardening: onboarding.campusLifeZones is validated whenever it is written", () => {
+  assertContains(
+    "at most two distinct canonical zone ids",
+    "function campusLifeZonesValueOk(zones) { return zones is list && zones.size() <= 2 && zones.hasOnly(['sinchon', 'songdo']) && zones.toSet().size() == zones.size(); }"
+  );
+  assertContains(
+    "an untouched or removed value is not re-validated",
+    "function campusLifeZonesUpdateOk() { return onboardingCampusLifeZones(request.resource.data) == null || onboardingCampusLifeZones(request.resource.data) == onboardingCampusLifeZones(resource.data) || campusLifeZonesValueOk(onboardingCampusLifeZones(request.resource.data)); }"
+  );
+  assertContains(
+    "every users update branch is covered",
+    "'updatedAt' ]) ) ) && // Zone hardening: applies to every branch above. campusLifeZonesUpdateOk();"
+  );
+  assertContains(
+    "the self-created shell is covered",
+    "campusLifeZonesCreateOk(request.resource.data) && ("
+  );
 });

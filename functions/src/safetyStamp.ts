@@ -27,6 +27,13 @@ import * as logger from "firebase-functions/logger";
 import { requireActiveAccount } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
 import { isSingleDocumentId } from "./shared/docId";
+import {
+  SEASON_MATCHES,
+  SEASON_SCHEDULE_LOCK_DOC,
+  SEASON_SERVER_STATE,
+  readScheduleLock,
+  type ScheduleLock,
+} from "./seasonMeetingAuthority";
 
 /**
  * 안전도장 callable 실행 옵션.
@@ -157,6 +164,60 @@ export const SAFETY_STAMP_MEETUP_CLOSE_AFTER_MS = 60 * 60 * 1000;
 export const SAFETY_STAMP_GOODBYE_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const SAFETY_STAMP_CLOCK_SKEW_GRACE_MS = 5 * 60 * 1000;
 
+// ---------------------------------------------------------------------------
+// RES-06 follow-up — a season meeting's ACTIVE schedule while a replacement is
+// pending.
+//
+// A re-request puts the one promise document back to `requested` with the
+// PROPOSED time; the confirmed schedule stays in force on the server lock
+// (seasonMeetingScheduleLock.ts) and is what a no-show report is judged
+// against. B-12 below refuses a stamp on a promise that is not confirmed, so
+// somebody who really arrived at the active time could not check in and could
+// then be reported as a no-show — by the very party that re-requested a
+// minute before the meeting.
+//
+// For a season room only, and only for the promise the server lock was
+// observed on, the ARRIVAL stamp follows the lock: the window is computed from
+// the lock's time and the stamp is recorded for that time. Nothing else
+// changes: the promise status is not advanced, the goodbye stamp still needs a
+// confirmed promise, and an ordinary (1:1 / blind) promise never takes this
+// path — it has no lock. The lock is server-written and unreadable to clients.
+// ---------------------------------------------------------------------------
+const SEASON_ROOM_PREFIX = "season_";
+const SEASON_PENDING_REPLACEMENT_STATUSES = ["requested", "rejected", "cancelled", "canceled"];
+
+export type SafetyStampSchedule =
+  /** The promise itself is confirmed: B-12 on its own dateTime (unchanged). */
+  | { kind: "promise" }
+  /** Season meeting, replacement pending: the server lock's active time. */
+  | { kind: "season_active_lock"; startMs: number }
+  | { kind: "refused"; reason: "terminal" | "not_confirmed" };
+
+export function resolveSafetyStampSchedule(params: {
+  phase: SafetyStampPhase;
+  promiseId: string;
+  promiseStatus: string;
+  isSeasonRoom: boolean;
+  lock: ScheduleLock | null;
+}): SafetyStampSchedule {
+  const { promiseStatus, lock } = params;
+  if (SAFETY_STAMP_OPENABLE_PROMISE_STATUSES.includes(promiseStatus)) {
+    return { kind: "promise" };
+  }
+  if (
+    params.isSeasonRoom &&
+    params.phase === "meetup" &&
+    lock != null &&
+    lock.promiseId === params.promiseId &&
+    SEASON_PENDING_REPLACEMENT_STATUSES.includes(promiseStatus)
+  ) {
+    return { kind: "season_active_lock", startMs: lock.meetupStartAtMs };
+  }
+  return SAFETY_STAMP_TERMINAL_PROMISE_STATUSES.includes(promiseStatus)
+    ? { kind: "refused", reason: "terminal" }
+    : { kind: "refused", reason: "not_confirmed" };
+}
+
 export type SafetyStampWindowDecision =
   | { ok: true }
   | {
@@ -256,10 +317,22 @@ export const submitSafetyStamp = onCall(
     const inProgressMessageRef = roomRef.collection("messages").doc();
     const completedMessageRef = roomRef.collection("messages").doc();
 
+    // RES-06 follow-up: a season room's server-observed schedule (server-only
+    // document). Read for season rooms only; every other room is unchanged.
+    const isSeasonRoom = roomId.startsWith(SEASON_ROOM_PREFIX);
+    const seasonLockRef = isSeasonRoom
+      ? db()
+          .collection(SEASON_MATCHES)
+          .doc(roomId.slice(SEASON_ROOM_PREFIX.length))
+          .collection(SEASON_SERVER_STATE)
+          .doc(SEASON_SCHEDULE_LOCK_DOC)
+      : null;
+
     return db().runTransaction<SafetyStampResult>(async (tx) => {
-      const [roomSnap, promiseSnap] = await Promise.all([
+      const [roomSnap, promiseSnap, seasonLockSnap] = await Promise.all([
         tx.get(roomRef),
         tx.get(promiseRef),
+        seasonLockRef ? tx.get(seasonLockRef) : Promise.resolve(null),
       ]);
 
       if (!roomSnap.exists) {
@@ -292,7 +365,16 @@ export const submitSafetyStamp = onCall(
       }
 
       const promiseStatus = asTrimmed(promise.status).toLowerCase();
-      if (SAFETY_STAMP_TERMINAL_PROMISE_STATUSES.includes(promiseStatus)) {
+      const schedule = resolveSafetyStampSchedule({
+        phase,
+        promiseId,
+        promiseStatus,
+        isSeasonRoom,
+        lock: seasonLockSnap?.exists
+          ? readScheduleLock(seasonLockSnap.data() as Record<string, unknown>)
+          : null,
+      });
+      if (schedule.kind === "refused" && schedule.reason === "terminal") {
         throw new HttpsError(
           "failed-precondition",
           "이미 종료된 약속이에요."
@@ -301,31 +383,52 @@ export const submitSafetyStamp = onCall(
       // B-12: 확정되지 않은 약속(requested)에는 도장을 받지 않는다. 방의
       // activePromise 미러는 참가자가 쓸 수 있으므로, 미러만 맞춰 놓고
       // 수락되지 않은 약속에 도장을 찍는 경로를 닫는다.
-      if (!SAFETY_STAMP_OPENABLE_PROMISE_STATUSES.includes(promiseStatus)) {
+      // (RES-06 follow-up: the one exception is a season meeting whose
+      // confirmed schedule is still in force on the server lock while a
+      // replacement is pending — see resolveSafetyStampSchedule.)
+      if (schedule.kind === "refused") {
         throw new HttpsError(
           "failed-precondition",
           "확정된 약속에서만 안전도장을 사용할 수 있어요."
         );
       }
+      const onActiveLock = schedule.kind === "season_active_lock";
+      // The time this stamp is for: the promise's own dateTime, or the server
+      // lock's active time while a season replacement is pending.
+      const stampDateTime: unknown = onActiveLock
+        ? schedule.startMs
+        : promise.dateTime;
 
       // 활성 약속과 일치하는지 확인한다 (미러를 권한 판단에 쓰지는 않는다).
       const activePromiseRaw = room.activePromise;
-      const activePromise = isRecord(activePromiseRaw)
+      const mirrorPromise = isRecord(activePromiseRaw)
         ? { ...activePromiseRaw }
         : null;
-      if (activePromise == null || asTrimmed(activePromise.promiseId) !== promiseId) {
+      const mirrorMatches =
+        mirrorPromise != null && asTrimmed(mirrorPromise.promiseId) === promiseId;
+      // On the active-lock path the authority is the server lock (it names
+      // this promise); the participant-writable mirror may already point at a
+      // new proposal, or at nothing after a rejection.
+      if (!mirrorMatches && !onActiveLock) {
         throw new HttpsError(
           "failed-precondition",
           "현재 활성 약속과 일치하지 않습니다."
         );
       }
+      const activePromise: Record<string, unknown> = mirrorMatches
+        ? (mirrorPromise as Record<string, unknown>)
+        : {};
 
       // 도장 목록의 source of truth 는 약속 문서다 (방 미러가 아니다).
       const storedStamp = isRecord(promise.safetyStamp)
         ? { ...(promise.safetyStamp as Record<string, unknown>) }
         : {};
       // 약속이 수정돼 시각이 바뀌었다면 이전 도장은 이 약속의 것이 아니다.
-      const carryOver = stampsMatchCurrentPromise(storedStamp, promise.dateTime);
+      // (Active-lock path: stamps recorded for the active time carry over, a
+      // stamp for any other time — or an unmarked legacy one — does not.)
+      const carryOver = onActiveLock
+        ? storedStamp.stampedForDateTimeMs === schedule.startMs
+        : stampsMatchCurrentPromise(storedStamp, promise.dateTime);
       const safetyStamp = carryOver ? storedStamp : {};
       if (!carryOver) {
         logger.info("safety stamps reset: promise was rescheduled", {
@@ -363,7 +466,7 @@ export const submitSafetyStamp = onCall(
       const window = evaluateSafetyStampWindow({
         phase,
         nowMs: Date.now(),
-        promiseDateTime: promise.dateTime,
+        promiseDateTime: stampDateTime,
         meetupCompletedAt:
           safetyStamp.meetupCompletedAt ?? promise.meetupCompletedAt,
       });
@@ -383,7 +486,7 @@ export const submitSafetyStamp = onCall(
         meetupStampedUserIds: [...meetupStamped].sort(),
         goodbyeStampedUserIds: [...goodbyeStamped].sort(),
       };
-      const currentDateTimeMs = promiseDateTimeMs(promise.dateTime);
+      const currentDateTimeMs = promiseDateTimeMs(stampDateTime);
       if (currentDateTimeMs != null) {
         nextSafetyStamp.stampedForDateTimeMs = currentDateTimeMs;
       }
@@ -418,7 +521,19 @@ export const submitSafetyStamp = onCall(
         updatedAt: FieldValue.serverTimestamp(),
       };
 
-      if (phase === "meetup" && phaseCompleted) {
+      if (onActiveLock && phaseCompleted) {
+        // Everybody arrived at the active time while the replacement was
+        // still unanswered. Record that on the stamp (it is tied to
+        // stampedForDateTimeMs, so it only counts for the active schedule);
+        // the promise is NOT advanced to in_progress — it is not confirmed,
+        // and its dateTime is the proposed time.
+        const completedStamp = {
+          ...nextSafetyStamp,
+          meetupCompletedAt: FieldValue.serverTimestamp(),
+        };
+        mirror.safetyStamp = completedStamp;
+        promisePatch.safetyStamp = completedStamp;
+      } else if (phase === "meetup" && phaseCompleted) {
         const completedStamp = {
           ...nextSafetyStamp,
           meetupCompletedAt: FieldValue.serverTimestamp(),
@@ -469,10 +584,13 @@ export const submitSafetyStamp = onCall(
       tx.update(promiseRef, promisePatch);
 
       const roomPatch: Record<string, unknown> = {
-        activePromise: mirror,
+        // The mirror is only rewritten when it is the mirror of THIS promise.
+        ...(mirrorMatches ? { activePromise: mirror } : {}),
         updatedAt: FieldValue.serverTimestamp(),
       };
-      if (phase === "meetup" && phaseCompleted) {
+      if (onActiveLock) {
+        // no status change, so no room preview change either
+      } else if (phase === "meetup" && phaseCompleted) {
         roomPatch.lastMessage = "약속을 진행중입니다";
         roomPatch.lastMessageAt = FieldValue.serverTimestamp();
       } else if (phase === "goodbye" && phaseCompleted) {

@@ -17,6 +17,7 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
 import '../services/onboarding_step_save_guard.dart';
 import '../widgets/onboarding_save_failure.dart';
 
@@ -62,8 +63,12 @@ class ProfileQaScreen extends StatefulWidget {
     this.onBack,
     this.onComplete,
     this.onSkip,
+    @visibleForTesting this.loadProfile,
     @visibleForTesting this.saveProfileQa,
   });
+
+  /// Test seam for the stored user document. Production reads Firestore.
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
 
   /// Test seam for the step save. Production uses [OnboardingSaveHelper].
   final Future<void> Function(List<Map<String, String>> questions)?
@@ -88,21 +93,55 @@ class _ProfileQaScreenState extends State<ProfileQaScreen> {
   bool get _hasAnyAnswer =>
       _questions.any((q) => (q.answer ?? '').trim().isNotEmpty);
 
+  /// The answers this screen loaded or last saved. Leaving with the same
+  /// answers writes nothing, so answers that have not been loaded yet cannot
+  /// be replaced by an empty list.
+  String _baseline = '';
+  late final Future<void> _existingLoad;
+
+  /// What a save would write: the non-empty answers, trimmed.
+  List<Map<String, String>> get _currentAnswers => _questions
+      .where((q) => (q.answer ?? '').trim().isNotEmpty)
+      .map((q) => {'question': q.question, 'answer': q.answer!.trim()})
+      .toList();
+
+  String get _signature => _currentAnswers
+      .map((entry) => '${entry['question']}\u0000${entry['answer']}')
+      .join('\u0001');
+
+  bool get _hasUnsavedChanges => _signature != _baseline;
+
   @override
   void initState() {
     super.initState();
-    _loadExistingProfileQa();
+    _baseline = _signature;
+    _existingLoad = _loadExistingProfileQa();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingProfileQa() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-    final data = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('ProfileQaLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
     final onboarding = data['onboarding'];
     if (onboarding is! Map) return;
     final profileQaRaw = onboarding['profileQa'];
     if (profileQaRaw is! List || profileQaRaw.isEmpty) return;
+    // Answers typed while the read was in flight are newer than the stored
+    // ones.
+    if (_hasUnsavedChanges) return;
     for (final item in profileQaRaw) {
       if (item is! Map) continue;
       final q = item['question']?.toString() ?? '';
@@ -111,28 +150,34 @@ class _ProfileQaScreenState extends State<ProfileQaScreen> {
       final idx = _questions.indexWhere((x) => x.question == q);
       if (idx >= 0) _questions[idx].answer = a.isNotEmpty ? a : null;
     }
-    if (mounted) setState(() {});
+    _baseline = _signature;
+    setState(() {});
   }
 
   Future<OnboardingStepSaveOutcome> _saveCurrentProfileQa() {
-    final answers = _questions
-        .where((q) => (q.answer ?? '').trim().isNotEmpty)
-        .map((q) => {'question': q.question, 'answer': q.answer!.trim()})
-        .toList();
-    return _saveGuard.run(
-      () =>
-          (widget.saveProfileQa ?? OnboardingSaveHelper.saveProfileQa)(answers),
-      tag: 'ProfileQaSave',
-    );
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final answers = _currentAnswers;
+      final signature = _signature;
+      await (widget.saveProfileQa ?? OnboardingSaveHelper.saveProfileQa)(
+        answers,
+      );
+      _baseline = signature;
+    }, tag: 'ProfileQaSave');
   }
 
   Future<void> _handleBack() async {
-    final outcome = await _saveCurrentProfileQa();
-    // A save already running belongs to the tap that started it.
-    if (outcome == OnboardingStepSaveOutcome.alreadyRunning) return;
-    if (!mounted) return;
-    // Saving on the way out is best effort: a failed save must not trap the
-    // user on this step.
+    if (_saveGuard.inFlight) return;
+    // Nothing changed since the load (or the last save): leaving writes
+    // nothing. A failed save keeps the step on screen: the user retries,
+    // keeps editing, or explicitly leaves without saving.
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentProfileQa,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
     if (widget.onBack != null) {
       widget.onBack!();
     } else {

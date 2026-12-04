@@ -4,8 +4,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/terms_acceptance.dart';
 import 'adult_verification_result.dart';
+import 'protected_local_store.dart';
 
 class StorageService {
+  /// RES-14: the personal values below (student e-mail, onboarding draft,
+  /// pending adult-verification result, pending invite token) go through
+  /// this store, which keeps them out of iOS backups. Everything else here is
+  /// a flag or an opaque id and stays in plain preferences.
+  ProtectedLocalStore get _protected => ProtectedLocalStore.instance;
+
   static const String _userIdKey = 'user_id';
 
   /// Canonical appUserId cache (= `users/{docId}` document id).
@@ -82,18 +89,15 @@ class StorageService {
   // ---------------------------------------------------------------------------
 
   Future<void> savePendingStudentEmail(String email) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_pendingStudentEmailKey, email);
+    await _protected.write(_pendingStudentEmailKey, email);
   }
 
-  Future<String?> getPendingStudentEmail() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_pendingStudentEmailKey);
+  Future<String?> getPendingStudentEmail() {
+    return _protected.read(_pendingStudentEmailKey);
   }
 
   Future<void> clearPendingStudentEmail() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_pendingStudentEmailKey);
+    await _protected.delete(_pendingStudentEmailKey);
   }
 
   Future<void> savePendingStudentEmailRequestId(String requestId) async {
@@ -153,13 +157,11 @@ class StorageService {
   }
 
   Future<void> saveStudentEmail(String kakaoUserId, String email) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('$_studentEmailKeyPrefix$kakaoUserId', email);
+    await _protected.write('$_studentEmailKeyPrefix$kakaoUserId', email);
   }
 
-  Future<String?> getStudentEmail(String kakaoUserId) async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('$_studentEmailKeyPrefix$kakaoUserId');
+  Future<String?> getStudentEmail(String kakaoUserId) {
+    return _protected.read('$_studentEmailKeyPrefix$kakaoUserId');
   }
 
   Future<void> setStudentVerified(String kakaoUserId, bool isVerified) async {
@@ -174,7 +176,7 @@ class StorageService {
 
   Future<void> clearStudentVerification(String kakaoUserId) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('$_studentEmailKeyPrefix$kakaoUserId');
+    await _protected.delete('$_studentEmailKeyPrefix$kakaoUserId');
     await prefs.remove('$_studentVerifiedKeyPrefix$kakaoUserId');
     await prefs.remove('$_studentVerificationTokenKeyPrefix$kakaoUserId');
   }
@@ -240,8 +242,7 @@ class StorageService {
   }
 
   Future<Map<String, dynamic>> getOnboardingDraft(String kakaoUserId) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('$_onboardingDraftKeyPrefix$kakaoUserId');
+    final raw = await _protected.read('$_onboardingDraftKeyPrefix$kakaoUserId');
     if (raw == null || raw.trim().isEmpty) return {};
     try {
       final decoded = jsonDecode(raw);
@@ -255,20 +256,18 @@ class StorageService {
     String kakaoUserId,
     Map<String, dynamic> partial,
   ) async {
-    final prefs = await SharedPreferences.getInstance();
     final current = await getOnboardingDraft(kakaoUserId);
     current.addAll(
       _jsonFriendly(partial) as Map<String, dynamic>,
     ); // shallow merge
-    await prefs.setString(
+    await _protected.write(
       '$_onboardingDraftKeyPrefix$kakaoUserId',
       jsonEncode(current),
     );
   }
 
   Future<void> clearOnboardingDraft(String kakaoUserId) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('$_onboardingDraftKeyPrefix$kakaoUserId');
+    await _protected.delete('$_onboardingDraftKeyPrefix$kakaoUserId');
   }
 
   /// Persists the terms-screen selections made BEFORE any account exists
@@ -328,16 +327,14 @@ class StorageService {
   Future<void> savePendingAdultVerificationResult(
     AdultVerificationResult result,
   ) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
+    await _protected.write(
       _pendingAdultVerificationResultKey,
       jsonEncode(result.toJson()),
     );
   }
 
   Future<AdultVerificationResult?> getPendingAdultVerificationResult() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_pendingAdultVerificationResultKey);
+    final raw = await _protected.read(_pendingAdultVerificationResultKey);
     if (raw == null || raw.trim().isEmpty) return null;
     try {
       final decoded = jsonDecode(raw);
@@ -350,8 +347,7 @@ class StorageService {
   }
 
   Future<void> clearPendingAdultVerificationResult() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_pendingAdultVerificationResultKey);
+    await _protected.delete(_pendingAdultVerificationResultKey);
   }
 
   Future<void> savePendingRejoinRestrictionNotice() async {
@@ -370,18 +366,16 @@ class StorageService {
   }
 
   Future<void> savePendingFriendInviteToken(String token) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_pendingFriendInviteTokenKey, token);
+    await _protected.write(_pendingFriendInviteTokenKey, token);
   }
 
-  Future<String?> getPendingFriendInviteToken() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_pendingFriendInviteTokenKey);
+  Future<String?> getPendingFriendInviteToken() {
+    return _protected.read(_pendingFriendInviteTokenKey);
   }
 
   Future<void> clearPendingFriendInviteToken() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_pendingFriendInviteTokenKey);
+    await _protected.delete(_pendingFriendInviteTokenKey);
     await prefs.remove(_pendingInvitePurposeKey);
   }
 
@@ -400,6 +394,7 @@ class StorageService {
   Future<void> clearAll() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    await _protected.deleteAll();
   }
 
   /// Clears local preferences scoped to an app user on logout.

@@ -17,6 +17,7 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
 import '../services/onboarding_step_save_guard.dart';
 import '../widgets/onboarding_save_failure.dart';
 
@@ -66,8 +67,12 @@ class LifestyleScreen extends StatefulWidget {
     this.totalSteps = 9,
     this.onBack,
     this.onNext,
+    @visibleForTesting this.loadProfile,
     @visibleForTesting this.saveLifestyle,
   });
+
+  /// Test seam for the stored user document. Production reads Firestore.
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
 
   /// Test seam for the step save. Production uses [OnboardingSaveHelper].
   final Future<void> Function({
@@ -91,17 +96,48 @@ class _LifestyleScreenState extends State<LifestyleScreen> {
   final UserService _userService = UserService();
   final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
 
+  /// The selection this screen loaded or last saved. Leaving with the same
+  /// selection writes nothing, so a lifestyle that has not been loaded yet
+  /// cannot be replaced by empty values.
+  late String _baseline;
+  late final Future<void> _existingLoad;
+
+  String get _signature => [
+    _drinking?.name,
+    _smoking?.name,
+    _exercise?.name,
+    _religion?.name,
+  ].join('|');
+
+  bool get _hasUnsavedChanges => _signature != _baseline;
+
   @override
   void initState() {
     super.initState();
-    _loadExistingLifestyle();
+    _baseline = _signature;
+    _existingLoad = _loadExistingLifestyle();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingLifestyle() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-    final data = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('LifestyleLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
+    // A selection made while the read was in flight is newer than the stored
+    // one.
+    if (_hasUnsavedChanges) return;
     final onboarding = data['onboarding'];
     if (onboarding is! Map) return;
     final lifestyle = onboarding['lifestyle'];
@@ -136,32 +172,36 @@ class _LifestyleScreenState extends State<LifestyleScreen> {
         _religion = Religion.values.firstWhere((v) => v.name == r);
       } catch (_) {}
     }
-    if (mounted) setState(() {});
+    _baseline = _signature;
+    setState(() {});
   }
 
   Future<OnboardingStepSaveOutcome> _saveCurrentLifestyle() {
-    final drinking = _drinking?.name;
-    final smoking = _smoking?.name;
-    final exercise = _exercise?.name;
-    final religion = _religion?.name;
-    return _saveGuard.run(
-      () => (widget.saveLifestyle ?? OnboardingSaveHelper.saveLifestyle)(
-        drinking: drinking,
-        smoking: smoking,
-        exercise: exercise,
-        religion: religion,
-      ),
-      tag: 'LifestyleSave',
-    );
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final signature = _signature;
+      await (widget.saveLifestyle ?? OnboardingSaveHelper.saveLifestyle)(
+        drinking: _drinking?.name,
+        smoking: _smoking?.name,
+        exercise: _exercise?.name,
+        religion: _religion?.name,
+      );
+      _baseline = signature;
+    }, tag: 'LifestyleSave');
   }
 
   Future<void> _handleBack() async {
-    final outcome = await _saveCurrentLifestyle();
-    // A save already running belongs to the tap that started it.
-    if (outcome == OnboardingStepSaveOutcome.alreadyRunning) return;
-    if (!mounted) return;
-    // Saving on the way out is best effort: a failed save must not trap the
-    // user on this step.
+    if (_saveGuard.inFlight) return;
+    // Nothing changed since the load (or the last save): leaving writes
+    // nothing. A failed save keeps the step on screen: the user retries,
+    // keeps editing, or explicitly leaves without saving.
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentLifestyle,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
     if (widget.onBack != null) {
       widget.onBack!();
     } else {

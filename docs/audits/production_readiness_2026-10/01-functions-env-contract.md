@@ -124,3 +124,24 @@ contains this change:
 
 The sections above describe the 31-key contract as it was deployed; they are
 left unchanged as the record of that state.
+
+## 2026-11-23 — sanction identity registry (manifest 32 → 33 plain keys, 5 → 6 secrets, not deployed)
+
+`functions/src/sanctionIdentityRegistry.ts` (B-11 / RES-02) needs:
+
+- plain key `SANCTION_IDENTITY_RETENTION_DAYS` — how long a registry entry is
+  kept after the account's deletion. Required, no default: the owner has not
+  decided the number, and the code refuses to pick one. Missing → the deletion
+  of a sanctioned account fails closed (`sanction_registry_unavailable`); an
+  ordinary deletion is unaffected.
+- secret `SANCTION_IDENTITY_HMAC_KEY` — the HMAC key (`v<N>:<key>`; rotation
+  as `v2:<key>,v1:<key>`, newest first). It does not exist in Secret Manager
+  (checked 2026-12-02). Bound by the verification callables, the deletion
+  path, `restoreCommunityAccount`, `liftDeletedAccountSanction` and
+  `purgeAccountDeletionRetention`; none of them deploys without it.
+
+Deploy preconditions now: `KAKAO_APP_ID` (owner value), the retention value,
+the secret. Each guarded deploy declares `--allow-add-key KAKAO_APP_ID
+--allow-add-key SANCTION_IDENTITY_RETENTION_DAYS`. The dotenv file is no
+longer part of the upload archive (`firebase.json` `functions.ignore`, RES-13);
+the wrapper and the CLI still read it locally.

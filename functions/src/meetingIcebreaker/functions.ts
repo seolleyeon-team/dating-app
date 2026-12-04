@@ -40,9 +40,12 @@ import {
   MEETING_ICEBREAKER_TASK_OPTIONS,
 } from "./runtime";
 import {
+  reconcileOverdueMeetingIcebreakerPrompts,
+  type MeetingIcebreakerReconcileSummary,
+} from "./reconcile";
+import {
   activateMeetingIcebreakerPrompts,
   enqueueMeetingIcebreakerPromptTask,
-  loadOverduePromptParticipants,
   reschedulePrompt,
   setMeetingIcebreakerOptOut,
   stopMeetingIcebreakerPrompts,
@@ -405,7 +408,13 @@ export const dispatchMeetingIcebreakerPrompt = onTaskDispatched(
 // 3) 유실된 예약 복구 + 최대 지속 시간 종료
 // =============================================================================
 export const meetingIcebreakerReconcileTick = onSchedule(
-  { schedule: "every 5 minutes", ...MEETING_ICEBREAKER_SCHEDULE_OPTIONS },
+  {
+    schedule: "every 5 minutes",
+    ...MEETING_ICEBREAKER_SCHEDULE_OPTIONS,
+    // RES-09: the run pages through the whole overdue set with a 200 s time
+    // budget (reconcile.ts); the default 60 s cut a full window off.
+    timeoutSeconds: 300,
+  },
   async () => {
     const policy = await loadMeetingIcebreakerPolicy();
     if (!areIcebreakerNotificationsEnabled(policy)) {
@@ -413,61 +422,21 @@ export const meetingIcebreakerReconcileTick = onSchedule(
       return;
     }
 
-    const nowMs = Date.now();
-    let overdue: { sessionId: string; uid: string; nextPromptAtMs: number }[];
+    let summary: MeetingIcebreakerReconcileSummary;
     try {
-      overdue = await loadOverduePromptParticipants({ nowMs, policy });
+      summary = await reconcileOverdueMeetingIcebreakerPrompts({
+        nowMs: Date.now(),
+        policy,
+      });
     } catch (error) {
       logger.error("meetingIcebreaker reconcile query failed", { error });
       return;
     }
 
-    let expired = 0;
-    let rescheduled = 0;
-    for (const item of overdue) {
-      try {
-        const participant = await loadPromptParticipant(
-          item.sessionId,
-          item.uid
-        );
-        if (participant == null || !participant.isActive) continue;
-
-        const expiresAtMs =
-          participant.expiresAtMs ??
-          computeExpiresAtMs(participant.startedAtMs ?? nowMs, policy);
-        if (nowMs >= expiresAtMs) {
-          await stopMeetingIcebreakerPrompts({
-            sessionId: item.sessionId,
-            uid: item.uid,
-            reason: "max_duration_reached",
-          });
-          expired += 1;
-          continue;
-        }
-
-        // 예약이 유실됐으므로 지금 기준으로 즉시 실행되는 task를 다시 만든다.
-        // 밀린 알림을 몰아 보내지 않도록 dispatch 쪽에서 1건만 발송한다.
-        const ok = await reschedulePrompt({
-          sessionId: item.sessionId,
-          uid: item.uid,
-          nextPromptAtMs: nowMs,
-          policy,
-          nowMs,
-        });
-        if (ok) rescheduled += 1;
-      } catch (error) {
-        logger.error("meetingIcebreaker reconcile item failed", {
-          sessionId: item.sessionId,
-          error,
-        });
-      }
-    }
-
-    if (overdue.length > 0) {
+    if (summary.scanned > 0) {
       logger.info("meetingIcebreaker reconcile finished", {
-        candidates: overdue.length,
-        rescheduled,
-        expired,
+        candidates: summary.scanned,
+        ...summary,
       });
     }
   }

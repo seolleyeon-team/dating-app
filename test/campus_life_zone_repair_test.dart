@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:seolleyeon/constants/academic_grade_options.dart';
@@ -136,30 +138,42 @@ Future<void> _submit(WidgetTester tester) async {
 
 void main() {
   group('생활권 rollout activation 판정', () {
-    test('config 문서가 없거나 비어 있으면 OFF 다', () {
-      expect(CampusLifeZoneRepairService.enforcedFromConfig(null), isFalse);
+    // AUD-26: 같은 생활권 매칭은 확정 정책이다. 이 두 테스트는 이전에
+    // "문서가 없으면 OFF", "정확히 true 일 때만 ON" 을 고정하고 있었고,
+    // 운영에는 그 문서가 없어서 정책이 꺼진 채였다. 계약이 뒤집혔다.
+    test('config 문서가 없거나 비어 있어도 강제한다', () {
+      expect(CampusLifeZoneRepairService.enforcedFromConfig(null), isTrue);
       expect(
         CampusLifeZoneRepairService.enforcedFromConfig(<String, dynamic>{}),
-        isFalse,
+        isTrue,
       );
     });
 
-    test('정확히 boolean true 일 때만 ON 이다', () {
-      expect(
-        CampusLifeZoneRepairService.enforcedFromConfig(<String, dynamic>{
-          'campusLifeZoneEnforced': true,
-        }),
-        isTrue,
-      );
-      for (final loose in <dynamic>[false, 'true', 1, 'ON']) {
+    test('config 값으로는 정책을 끌 수 없다', () {
+      for (final value in <dynamic>[true, false, 'true', 'false', 0, 1, null]) {
         expect(
           CampusLifeZoneRepairService.enforcedFromConfig(<String, dynamic>{
-            'campusLifeZoneEnforced': loose,
+            'campusLifeZoneEnforced': value,
           }),
-          isFalse,
-          reason: '느슨한 값으로 정책이 켜지면 안 된다',
+          isTrue,
+          reason: '$value 로 정책이 꺼지면 안 된다',
         );
       }
+    });
+
+    test('서비스는 조회 없이 항상 enforced 를 돌려준다', () async {
+      CampusLifeZoneRepairService.resetEnforcedObservedForTest();
+      final source = File(
+        'lib/services/campus_life_zone_repair_service.dart',
+      ).readAsStringSync();
+      final body = source.substring(
+        source.indexOf('Future<CampusLifeZoneActivation> loadActivation()'),
+      );
+      final loader = body.substring(0, body.indexOf('  }\n'));
+      expect(loader, contains('return CampusLifeZoneActivation.enforced;'));
+      expect(loader, isNot(contains('CampusLifeZoneActivation.off')));
+      expect(loader, isNot(contains('CampusLifeZoneActivation.unknown')));
+      expect(loader, isNot(contains('.get()')));
     });
 
     test('config 위치가 서버와 같은 곳을 가리킨다', () {

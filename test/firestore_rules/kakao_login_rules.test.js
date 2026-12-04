@@ -347,6 +347,12 @@ describe("허용 목록 우회 방지 — 새 필드 주입 (affectedKeys 회귀
         text: "hi",
         status: "sent",
       });
+      // RES-05: the read-mark reads the recipient's own account state, so the
+      // recipient needs the users document every real account has.
+      await setDoc(doc(c.firestore(), "users", "u2"), {
+        status: "active",
+        isActive: true,
+      });
     });
     // 읽음 상태는 수신자(toUserId)만 바꿀 수 있다.
     const db = testEnv.authenticatedContext("u2").firestore();

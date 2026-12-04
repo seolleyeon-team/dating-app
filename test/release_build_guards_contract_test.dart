@@ -185,6 +185,45 @@ void main() {
       }
     });
 
+    test('no build script passes a debug switch to a release build', () {
+      // RES-17: two scripts used to build a store-signed release bundle with
+      // these defines. A release binary ignores them, so such a script only
+      // produces an ordinary build under a misleading name. The one script
+      // that still passes them must build profile mode.
+      final scripts = Directory('scripts').listSync().whereType<File>().where(
+        (file) => file.path.endsWith('.sh') || file.path.endsWith('.ps1'),
+      );
+      expect(scripts, isNotEmpty);
+      final withSwitches = <String>[];
+      for (final file in scripts) {
+        final source = file.readAsStringSync();
+        if (!forbidden.any(source.contains)) continue;
+        withSwitches.add(file.uri.pathSegments.last);
+        // A build command with its backslash-continued lines.
+        final buildCommands = RegExp(
+          r'flutter\s+build\s+\w+.*(?:\\\r?\n.*)*',
+        ).allMatches(source).map((match) => match.group(0)!).toList();
+        expect(buildCommands, isNotEmpty, reason: file.path);
+        for (final command in buildCommands) {
+          expect(command, contains('--profile'), reason: file.path);
+          expect(command, isNot(contains('--release')), reason: file.path);
+        }
+      }
+      expect(withSwitches, [
+        'build_android_app_check_debug_provider_profile.sh',
+      ]);
+      expect(
+        File('scripts/build_android_app_check_diagnostic.sh').existsSync(),
+        isFalse,
+      );
+      expect(
+        File(
+          'scripts/build_android_app_check_debug_provider_diagnostic.sh',
+        ).existsSync(),
+        isFalse,
+      );
+    });
+
     test('Gradle and the store release script do not inject them', () {
       for (final path in [
         'android/app/build.gradle.kts',

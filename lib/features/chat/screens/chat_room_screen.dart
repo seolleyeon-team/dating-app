@@ -14,6 +14,7 @@ import '../services/message_page_merger.dart';
 import '../services/promise_place_service.dart';
 import '../utils/expired_safety_stamp_cancel_gate.dart';
 import '../utils/safety_stamp_availability.dart';
+import '../utils/safety_stamp_season_pending.dart';
 import '../widgets/chat_report_block_flow.dart';
 import '../widgets/promise_place_picker_sheet.dart';
 import 'safety_stamp_screen.dart';
@@ -261,6 +262,12 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   final ExpiredSafetyStampCancelGate _expiredPromiseCancelGate =
       ExpiredSafetyStampCancelGate();
   DateTime _currentNow = DateTime.now();
+  // Season rooms only: confirmed schedules seen while this screen is open,
+  // and the room's promise documents (the arrival stamp while a schedule
+  // replacement is pending, see safety_stamp_season_pending.dart).
+  final SeasonConfirmedScheduleMemory _seasonScheduleMemory =
+      SeasonConfirmedScheduleMemory();
+  Stream<QuerySnapshot<Map<String, dynamic>>>? _seasonPromisesStream;
   Timer? _safetyStampTimer;
   String? _lastMessageSnapshotSignature;
 
@@ -353,6 +360,50 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           partnerId: widget.partnerId,
           partnerName: widget.partnerName.isEmpty ? '상대방' : widget.partnerName,
           myName: _currentUserName.isEmpty ? '나' : _currentUserName,
+          promiseTime: availability.promiseTime,
+        ),
+      ),
+    );
+  }
+
+  /// Season room, schedule replacement pending: the previously confirmed
+  /// schedule is still in force on the server, so the arrival stamp is
+  /// offered and the server decides (the client cannot read the lock).
+  void _openSeasonPendingArrivalStamp(SeasonPendingArrivalStamp pending) {
+    if (!pending.canOpen) {
+      showCupertinoDialog<void>(
+        context: context,
+        builder: (context) => CupertinoAlertDialog(
+          title: const Text('안전도장을 열 수 없어요'),
+          content: Text(pending.message),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('확인'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    Navigator.of(context).push(
+      CupertinoPageRoute<void>(
+        builder: (_) => SafetyStampScreen(
+          roomId: _roomId,
+          promiseId: pending.promiseId,
+          currentUserId: _currentUserId ?? '',
+          partnerId: widget.partnerId,
+          partnerName: widget.partnerName.isEmpty ? '상대방' : widget.partnerName,
+          myName: _currentUserName.isEmpty ? '나' : _currentUserName,
+          promiseTime: pending.activeTime,
+          pendingSeasonReplacement: true,
+          onSubmitRefused: (reason) {
+            // Nothing (left) to stamp for this promise: stop offering it.
+            if (reason == 'too_late' || reason == 'no_active_schedule') {
+              _seasonScheduleMemory.markClosed(pending.promiseId);
+            }
+          },
         ),
       ),
     );
@@ -614,6 +665,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
       PushNotificationService.instance.setOpenedChatRoom(_roomId);
       _roomStream = _chatService.roomStream(_roomId).asBroadcastStream();
+      if (isSeasonMeetingRoomId(_roomId)) {
+        _seasonPromisesStream = _chatService.promisesStream(_roomId);
+      }
       _liveMessagesStream = _chatService.latestMessagesStream(_roomId);
 
       if (!mounted) return;
@@ -1487,6 +1541,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     ? Map<String, dynamic>.from(activePromiseRaw)
                     : null;
                 _cancelExpiredPromiseIfNeeded(activePromise);
+                _seasonScheduleMemory.observeMirror(activePromise);
                 final safetyStampPhase = activePromise == null
                     ? null
                     : deriveSafetyStampPhase(activePromise);
@@ -1526,6 +1581,37 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       helperText: safetyStampAvailability.message,
                       onTap: () => _openSafetyStampScreen(activePromise),
                     ),
+                    if (!shouldShowSafetyStampButton &&
+                        _seasonPromisesStream != null)
+                      StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                        stream: _seasonPromisesStream,
+                        builder: (context, promisesSnapshot) {
+                          final pending = evaluateSeasonPendingArrivalStamp(
+                            roomId: _roomId,
+                            activePromise: activePromise,
+                            promises:
+                                promisesSnapshot.data?.docs.map(
+                                  (doc) => <String, dynamic>{
+                                    ...doc.data(),
+                                    'promiseId': doc.id,
+                                  },
+                                ) ??
+                                const <Map<String, dynamic>>[],
+                            memory: _seasonScheduleMemory,
+                            now: _currentNow,
+                          );
+                          return _SafetyStampEntryButton(
+                            isVisible: pending != null,
+                            isEnabled: pending?.canOpen ?? false,
+                            helperText: pending?.message ?? '',
+                            onTap: () {
+                              if (pending != null) {
+                                _openSeasonPendingArrivalStamp(pending);
+                              }
+                            },
+                          );
+                        },
+                      ),
                     if (shouldShowActivePromiseBanner)
                       _ActivePromiseBanner(activePromise: activePromise),
                   ],

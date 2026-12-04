@@ -26,19 +26,26 @@ from typing import Any, Iterable, Mapping, Optional, Sequence, Set, Tuple
 CAMPUS_LIFE_ZONE_FIELD = "campusLifeZones"
 
 # -----------------------------------------------------------------------------
-# rollout activation
+# enforcement state (AUD-26, owner decision 2026-11)
 #
-# 최종 정책(생활권이 다르면 추천 불가, 값이 없으면 fail-closed)은 고정이다.
-# 이 플래그는 "그 정책을 지금 production 추천 경로에서 강제할 것인가"만
-# 결정한다. missing 사용자만 허용하거나 cross-zone 을 일부 허용하는 완화
-# 모드가 아니다.
+# Same-zone is a HARD ELIGIBILITY CONSTRAINT of every matching path. It is not
+# a rollout that can be switched on later, and there is no switch that turns it
+# off:
 #
-#   OFF -> 기존 추천 정책 그대로 (생활권 조건 미적용)
-#   ON  -> 기존 추천 정책 + 생활권 hard eligibility
+#   config document missing            -> enforced
+#   field missing / malformed / False  -> enforced
+#   config read failed                 -> enforced
+#   CLI ``--no_enforce_campus_life_zone`` / ``--allow_missing_campus_zone``
+#                                      -> refused (the job stops)
 #
-# authoritative 위치는 Firestore `recommendationConfig/current` 문서다
-# (blindMeetingConfig/current 와 같은 관례). 서버 전용 write 이며,
-# 문서나 필드가 없으면 OFF 로 본다 — 롤아웃 준비 단계의 안전한 기본값이다.
+# History: this used to be a rollout flag (`recommendationConfig/current
+# .campusLifeZoneEnforced`, missing document = OFF). Production never had that
+# document, so the constraint was dormant in every pipeline. The document is
+# still read, but only for the policy version (provenance).
+#
+# ``ACTIVATION_OFF`` / ``ACTIVATION_UNKNOWN`` stay as names because stored
+# documents and audit tools still carry / compare those strings; nothing in
+# this module returns them any more.
 # -----------------------------------------------------------------------------
 
 RECOMMENDATION_CONFIG_COLLECTION = "recommendationConfig"
@@ -46,47 +53,47 @@ RECOMMENDATION_CONFIG_DOC = "current"
 CAMPUS_LIFE_ZONE_ENFORCED_FIELD = "campusLifeZoneEnforced"
 CAMPUS_LIFE_ZONE_POLICY_VERSION_FIELD = "campusLifeZonePolicyVersion"
 
-# activation 은 3-state 다. "명시적으로 꺼져 있다" 와 "지금 상태를 모른다" 를
-# 같은 False 로 뭉개면, 최종 활성화 이후의 일시적 config 조회 실패가 조용히
-# cross-zone 추천을 다시 허용한다 (fail-open).
-#
-#   ACTIVATION_OFF      : 문서를 읽었고 활성화되지 않았다 (문서 없음 포함).
-#   ACTIVATION_ENFORCED : 문서를 읽었고 boolean true 였다.
-#   ACTIVATION_UNKNOWN  : 조회 자체가 실패했다. 어느 쪽으로도 단정하지 않는다.
 ACTIVATION_OFF = "off"
 ACTIVATION_ENFORCED = "enforced"
 ACTIVATION_UNKNOWN = "unknown"
 
 
 class CampusLifeZoneActivationUnknown(RuntimeError):
-    """activation 상태를 확인하지 못했다.
+    """Kept for callers that still catch it. No longer raised by this module:
 
-    배치 파이프라인은 이 상태에서 추천을 새로 쓰지 않는다. 한 번 실패하는
-    것이, 활성화된 정책을 모른 채 cross-zone 추천을 저장하는 것보다 안전하다.
+    an unreadable config document does not make the state unknown, because the
+    state does not depend on the document.
     """
+
+
+class CampusLifeZoneCannotBeDisabled(ValueError):
+    """An operator asked a pipeline to run without the same-zone constraint."""
 
 
 def campus_life_zone_activation_from_config(config: Any) -> str:
-    """config 문서 내용만으로 activation 상태를 정한다 (읽기는 성공한 상태).
+    """Enforcement state for a config document that was read successfully.
 
-    정확히 boolean ``True`` 일 때만 ENFORCED 다. ``"true"``/``1`` 같은 느슨한
-    값으로 정책이 켜지지 않는다. 문서·필드가 없으면 OFF (롤아웃 준비 단계).
+    Always ENFORCED: no document content (missing, empty, ``False``,
+    malformed) can disable the constraint.
     """
-    if not isinstance(config, Mapping):
-        return ACTIVATION_OFF
-    if config.get(CAMPUS_LIFE_ZONE_ENFORCED_FIELD) is True:
-        return ACTIVATION_ENFORCED
-    return ACTIVATION_OFF
+    return ACTIVATION_ENFORCED
 
 
 def campus_life_zone_enforced_from_config(config: Any) -> bool:
-    """config 문서 내용으로 활성화 여부만 본다 (읽기는 성공한 상태).
-
-    조회 실패와 명시적 OFF 를 구분해야 하는 곳은
-    [campus_life_zone_activation_from_config] / [load_campus_life_zone_activation]
-    을 쓴다.
-    """
+    """Boolean form of [campus_life_zone_activation_from_config]. Always True."""
     return campus_life_zone_activation_from_config(config) == ACTIVATION_ENFORCED
+
+
+def campus_life_zone_disable_request_ignored(config: Any) -> bool:
+    """True when the document carries a value the retired flag read as "off".
+
+    The value is ignored; this only makes the ignored request observable.
+    """
+    if not isinstance(config, Mapping):
+        return False
+    if CAMPUS_LIFE_ZONE_ENFORCED_FIELD not in config:
+        return False
+    return config.get(CAMPUS_LIFE_ZONE_ENFORCED_FIELD) is not True
 
 
 def campus_life_zone_policy_version_from_config(config: Any) -> int:
@@ -103,7 +110,12 @@ def campus_life_zone_policy_version_from_config(config: Any) -> int:
 
 
 def load_campus_life_zone_activation_with_version(db: Any) -> Tuple[str, int]:
-    """activation 상태와 정책 버전을 한 번의 read 로 읽는다."""
+    """Enforcement state and policy version (one read).
+
+    The state is ENFORCED on every path. A failed read only loses the policy
+    version (0): an outage must never be what lets two zones meet, and it is
+    no reason to stop a batch either, since the batch enforces regardless.
+    """
     try:
         snap = (
             db.collection(RECOMMENDATION_CONFIG_COLLECTION)
@@ -111,8 +123,8 @@ def load_campus_life_zone_activation_with_version(db: Any) -> Tuple[str, int]:
             .get()
         )
         data = snap.to_dict() or {}
-    except Exception as error:
-        raise CampusLifeZoneActivationUnknown(str(error)) from error
+    except Exception:
+        return ACTIVATION_ENFORCED, 0
     return (
         campus_life_zone_activation_from_config(data),
         campus_life_zone_policy_version_from_config(data),
@@ -120,30 +132,34 @@ def load_campus_life_zone_activation_with_version(db: Any) -> Tuple[str, int]:
 
 
 def load_campus_life_zone_activation(db: Any) -> str:
-    """Firestore 에서 activation 상태를 읽는다. 조회 실패는 UNKNOWN.
-
-    문서가 없는 것은 실패가 아니라 "아직 활성화한 적 없음" 이므로 OFF 다.
-    """
+    """Enforcement state. Always ENFORCED (missing / unreadable included)."""
     state, _version = load_campus_life_zone_activation_with_version(db)
     return state
 
 
 def load_campus_life_zone_enforced(db: Any, *, on_unknown: str = "raise") -> bool:
-    """activation 상태를 boolean 으로 읽는다.
+    """Boolean form. Always True.
 
-    Args:
-        on_unknown: 조회 실패 시 동작.
-            ``"raise"`` (기본) — [CampusLifeZoneActivationUnknown] 을 올린다.
-            결과를 저장하는 경로(배치)는 반드시 이 기본값을 쓴다.
-            ``"off"`` — OFF 로 간주한다. 결과를 쓰지 않는 진단 도구 전용.
+    ``on_unknown`` is kept for the rollout-era call sites; there is no unknown
+    state any more and ``"off"`` cannot disable the constraint.
     """
-    try:
-        state = load_campus_life_zone_activation(db)
-    except CampusLifeZoneActivationUnknown:
-        if on_unknown == "off":
-            return False
-        raise
-    return state == ACTIVATION_ENFORCED
+    return load_campus_life_zone_activation(db) == ACTIVATION_ENFORCED
+
+
+def resolve_campus_life_zone_override(override: Optional[bool]) -> str:
+    """State for a pipeline's ``--enforce/--no_enforce_campus_life_zone`` flag.
+
+    ``None`` / ``True`` -> ENFORCED. ``False`` is refused: a pipeline that was
+    asked to run without the constraint stops instead of silently enforcing
+    (the operator would otherwise believe it was off) or silently disabling.
+    """
+    if override is False:
+        raise CampusLifeZoneCannotBeDisabled(
+            "the same campus life zone constraint cannot be disabled "
+            "(--no_enforce_campus_life_zone is not supported, AUD-26)"
+        )
+    return ACTIVATION_ENFORCED
+
 
 __all__ = [
     "ACTIVATION_ENFORCED",
@@ -154,6 +170,9 @@ __all__ = [
     "CAMPUS_LIFE_ZONE_POLICY_VERSION_FIELD",
     "CANONICAL_CAMPUS_LIFE_ZONES",
     "CampusLifeZoneActivationUnknown",
+    "CampusLifeZoneCannotBeDisabled",
+    "campus_life_zone_disable_request_ignored",
+    "resolve_campus_life_zone_override",
     "RECOMMENDATION_CONFIG_COLLECTION",
     "RECOMMENDATION_CONFIG_DOC",
     "campus_life_zone_activation_from_config",
@@ -313,9 +332,14 @@ def campus_zone_compatibility(
     left = normalize_campus_life_zones(list(left_zones))
     right = normalize_campus_life_zones(list(right_zones))
     if not left or not right:
-        # 기본은 fail-closed. 운영 토글은 있지만 켜지 않는 것이 기본값이다.
+        # AUD-26: a group whose zone cannot be determined is matched with
+        # nobody. ``allow_missing_campus_zone`` used to waive this; it is kept
+        # in the signature for the call sites and refused when set.
         if allow_missing_campus_zone:
-            return True, None
+            raise CampusLifeZoneCannotBeDisabled(
+                "allow_missing_campus_zone is not supported: a missing campus "
+                "life zone is never compatible (AUD-26)"
+            )
         return False, "missing_campus_life_zones"
     if left & right:
         return True, None

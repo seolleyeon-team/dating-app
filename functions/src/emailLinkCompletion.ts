@@ -5,6 +5,7 @@ import * as logger from "firebase-functions/logger";
 
 import { assertActiveAccountState } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
+import { SANCTION_IDENTITY_HMAC_KEY } from "./sanctionIdentityRegistry";
 import {
   claimStudentEmailBinding,
   studentEmailBindingClaimError,
@@ -141,7 +142,9 @@ export function createCompleteStudentEmailLinkFunction(
   db: Firestore,
   auth: Auth
 ) {
-  return onCall(withAppCheck(), async (request) => {
+  // RES-02: claimStudentEmailBinding consults the sanction registry.
+  const options = withAppCheck({ secrets: [SANCTION_IDENTITY_HMAC_KEY] });
+  return onCall(options, async (request) => {
     const authUid = asNonEmptyString(request.auth?.uid);
     if (!authUid) {
       throw new HttpsError("unauthenticated", "이메일 인증 세션이 필요해요.");

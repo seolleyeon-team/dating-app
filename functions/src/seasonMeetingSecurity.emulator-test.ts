@@ -228,9 +228,76 @@ test("NS6 reporter == accused is refused", async () => {
   await expectCode(call(noShowFn, s.left[1], { meetingId: s.matchId, accusedUid: s.left[1] }), "failed-precondition", "NS6");
 });
 
-test("NS7 an unconfirmed schedule (requested promise) is refused", async () => {
-  const s = await seedMeeting({ promiseStatus: "requested" });
-  await expectCode(call(noShowFn, s.left[1], { meetingId: s.matchId, accusedUid: s.right[2] }), "failed-precondition", "NS7");
+// RES-06 (owner decision): NS7 used to seed a requested promise NEXT TO a
+// server lock and expect a refusal. That combination is now "a replacement is
+// pending and the confirmed schedule is still in force" (RQ1-RQ3 below). A
+// promise that was never confirmed has no lock, and is still refused.
+test("NS7 an unconfirmed schedule (requested promise, never observed) is refused", async () => {
+  const s = await seedMeeting({ promiseStatus: "requested", observedAtMs: null });
+  await assert.rejects(
+    call(noShowFn, s.left[1], { meetingId: s.matchId, accusedUid: s.right[2] }),
+    (e: { code?: string; message?: string }) => e.code === "failed-precondition" && /schedule_unconfirmed/.test(e.message ?? ""),
+  );
+});
+
+test("RQ1 [RES-06] a no-show report during a re-request is judged against the active schedule", async () => {
+  // Confirmed for one hour ago (observed two days earlier), then re-requested
+  // for a time three days ahead: the promise now carries the proposed time.
+  const s = await seedMeeting({ promiseStatus: "requested", dateTimeOverride: Timestamp.fromMillis(Date.now() + 3 * DAY) });
+  const result = (await call(noShowFn, s.left[1], { meetingId: s.matchId, accusedUid: s.right[2] })) as Record<string, unknown>;
+  assert.equal(result.status, "no_show_reported");
+});
+
+test("RQ2 [RES-06] the grace period and server clock still apply during a re-request", async () => {
+  const early = await seedMeeting({ promiseStatus: "requested", meetupStartAtMs: Date.now() - 5 * MIN });
+  await assert.rejects(
+    call(noShowFn, early.left[1], { meetingId: early.matchId, accusedUid: early.right[2] }),
+    (e: { code?: string; message?: string }) => e.code === "failed-precondition" && /before_grace/.test(e.message ?? ""),
+  );
+  // a client-supplied time does not move the decision
+  await assert.rejects(
+    call(noShowFn, early.left[1], { meetingId: early.matchId, accusedUid: early.right[2], meetupStartAtMs: Date.now() - DAY, graceMs: 0 }),
+    (e: { code?: string }) => e.code === "failed-precondition" || e.code === "invalid-argument",
+  );
+  // a schedule the server only saw AFTER it started supports nothing, re-request or not
+  const late = await seedMeeting({ promiseStatus: "requested", meetupStartAtMs: Date.now() - HOUR, observedAtMs: Date.now() - 30 * MIN });
+  await assert.rejects(
+    call(noShowFn, late.left[1], { meetingId: late.matchId, accusedUid: late.right[2] }),
+    (e: { code?: string; message?: string }) => e.code === "failed-precondition" && /schedule_fixed_after_start/.test(e.message ?? ""),
+  );
+  // a participant who checked in for the active time cannot be accused
+  const checkedIn = await seedMeeting({ promiseStatus: "requested" });
+  const promise = (await db.collection("chat_rooms").doc(checkedIn.roomId).collection("promises").doc(checkedIn.promiseId).get()).data() ?? {};
+  await db.collection("chat_rooms").doc(checkedIn.roomId).collection("promises").doc(checkedIn.promiseId).set({
+    safetyStamp: { ...(promise.safetyStamp as Record<string, unknown>), meetupStampedUserIds: [checkedIn.right[2]] },
+  }, { merge: true });
+  await assert.rejects(
+    call(noShowFn, checkedIn.left[1], { meetingId: checkedIn.matchId, accusedUid: checkedIn.right[2] }),
+    (e: { code?: string; message?: string }) => e.code === "failed-precondition" && /accused_checked_in/.test(e.message ?? ""),
+  );
+});
+
+test("RQ3 [RES-06] cancelling during a re-request uses the window of the active schedule", async () => {
+  // re-requested on the day (the defect: this used to read after_match_before_schedule)
+  const today = await seedMeeting({ promiseStatus: "requested", meetupStartAtMs: Date.now() - 5 * MIN, dateTimeOverride: Timestamp.fromMillis(Date.now() + 5 * DAY) });
+  await call(cancelFn, today.leftLeader, { meetingId: today.matchId });
+  assert.equal((await auditsOf(today.matchId))[0].get("window"), "day_of_meetup");
+
+  // rejected / withdrawn replacement: the old schedule is still what counts
+  for (const promiseStatus of ["rejected", "cancelled"]) {
+    const kept = await seedMeeting({ promiseStatus, meetupStartAtMs: Date.now() - 5 * MIN });
+    await call(cancelFn, kept.rightLeader, { meetingId: kept.matchId });
+    assert.equal((await auditsOf(kept.matchId))[0].get("window"), "day_of_meetup", promiseStatus);
+  }
+
+  const ahead = await seedMeeting({ promiseStatus: "requested", meetupStartAtMs: Date.now() + 3 * DAY, dateTimeOverride: Timestamp.fromMillis(Date.now() + HOUR) });
+  await call(cancelFn, ahead.leftLeader, { meetingId: ahead.matchId });
+  assert.equal((await auditsOf(ahead.matchId))[0].get("window"), "after_schedule_before_meetup");
+
+  // never confirmed (no lock): unchanged
+  const never = await seedMeeting({ promiseStatus: "requested", observedAtMs: null });
+  await call(cancelFn, never.leftLeader, { meetingId: never.matchId });
+  assert.equal((await auditsOf(never.matchId))[0].get("window"), "after_match_before_schedule");
 });
 
 test("NS8 a schedule the server never observed is refused (no fallback to the client)", async () => {

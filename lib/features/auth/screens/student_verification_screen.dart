@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../../models/account_setup_state.dart';
 import '../../../models/terms_gate_failure.dart';
 import '../../../providers/auth_provider.dart';
 import '../../../router/route_names.dart';
@@ -168,7 +169,17 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
     await _handlePendingInviteAfterVerification();
     if (!mounted) return;
 
-    final route = await _setupFlow.resolveNextRoute();
+    final String route;
+    try {
+      route = await _setupFlow.resolveNextRoute();
+    } on AccountSetupReadException catch (failure) {
+      // The verification itself succeeded; only the account could not be
+      // read. Stay here (the check button and an app resume retry) instead
+      // of reporting a failed verification or routing on a guess.
+      if (!mounted) return;
+      setState(() => _statusMessage = failure.userMessage);
+      return;
+    }
     if (route != RouteNames.main) {
       await _storageService.saveStudentVerificationWelcome(appUserId);
     }

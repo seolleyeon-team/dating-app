@@ -20,7 +20,9 @@ import '../widgets/pending_team_invite_card.dart';
 import '../widgets/team_invite_response_sheet.dart';
 import 'package:flutter/material.dart';
 import '../../../core/constants/app_colors.dart';
+import '../../../shared/utils/keyed_stream.dart';
 import '../../../shared/widgets/seolleyeon_bottom_navigation_bar.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 /// 시즌 미팅은 다음 이벤트 공개 전까지 이벤트 탭에서 잠가 둔다.
 /// 공개 준비가 끝나면 이 값만 true로 바꿔 기존 화면을 다시 노출한다.
@@ -32,7 +34,16 @@ const bool kSeasonMeetingReleased = false;
 class EventScreen extends StatefulWidget {
   final Function(int index)? onNavTap;
 
-  const EventScreen({super.key, this.onNavTap});
+  // Test seams; production code passes neither.
+  final StorageService? storageService;
+  final EventTeamService? eventTeamService;
+
+  const EventScreen({
+    super.key,
+    this.onNavTap,
+    this.storageService,
+    this.eventTeamService,
+  });
 
   @override
   State<EventScreen> createState() => _EventScreenState();
@@ -40,9 +51,15 @@ class EventScreen extends StatefulWidget {
 
 class _EventScreenState extends State<EventScreen> {
   int _selectedTabIndex = 0;
-  final StorageService _storageService = StorageService();
-  final EventTeamService _eventTeamService = EventTeamService();
+  late final StorageService _storageService =
+      widget.storageService ?? StorageService();
+  late final EventTeamService _eventTeamService =
+      widget.eventTeamService ?? EventTeamService();
   String? _currentUserId;
+
+  // The tab switch, the dismiss button and the unread badge all rebuild this
+  // screen; the pending-invite query follows the user id only.
+  final _pendingInvitesStream = KeyedStream<String, List<EventTeamInviteDoc>>();
 
   /// "나중에 보기" 눌렀을 때 세션 내 일시 dismiss
   String? _dismissedInviteId;
@@ -89,8 +106,11 @@ class _EventScreenState extends State<EventScreen> {
               // Pending 팀 초대 배너 — 이벤트 탭 전체(세그먼트 무관)에서 표시
               if (_currentUserId != null && _currentUserId!.isNotEmpty)
                 StreamBuilder<List<EventTeamInviteDoc>>(
-                  stream: _eventTeamService.watchPendingInvitesForUser(
+                  stream: _pendingInvitesStream.of(
                     _currentUserId!,
+                    () => _eventTeamService.watchPendingInvitesForUser(
+                      _currentUserId!,
+                    ),
                   ),
                   builder: (context, invSnap) {
                     if (invSnap.hasError) {
@@ -994,7 +1014,7 @@ class _VenueCard extends StatelessWidget {
                   width: 88,
                   height: 88,
                   color: const Color(0xFFE2E8F0),
-                  child: Image.network(
+                  child: SizedNetworkImage(
                     imageUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => const Center(

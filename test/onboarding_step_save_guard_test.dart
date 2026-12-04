@@ -234,9 +234,13 @@ void main() {
       expect(host.pushed, isEmpty);
     });
 
-    testWidgets('back still leaves the step when the save fails', (
-      tester,
-    ) async {
+    // Contract change (RES-22): back used to leave the step even when the
+    // save had failed, which silently dropped what the user entered. A
+    // failed save now keeps the step until the user explicitly leaves
+    // without saving. The full contract is in
+    // onboarding_step_exit_contract_test.dart.
+    testWidgets('back keeps the step when the save fails, until the user '
+        'chooses to leave without saving', (tester) async {
       final host = _Host();
       await host.open(
         tester,
@@ -246,10 +250,19 @@ void main() {
       );
       expect(find.text('root page'), findsNothing);
 
+      // Back saves only a change (baseline tracking): select a keyword.
+      await tester.tap(find.text(keyword));
+      await tester.pump();
       await tester.binding.handlePopRoute();
       await _settle(tester);
 
       expect(tester.takeException(), isNull);
+      expect(find.text('저장하지 못했어요'), findsOneWidget);
+      expect(find.text('root page'), findsNothing);
+
+      await tester.tap(find.text('저장하지 않고 나가기'));
+      await _settle(tester);
+
       expect(find.text('root page'), findsOneWidget);
     });
   });

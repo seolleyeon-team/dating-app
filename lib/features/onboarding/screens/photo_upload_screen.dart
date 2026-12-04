@@ -23,6 +23,7 @@ import '../services/avatar_upload_submission_guard.dart';
 import '../widgets/avatar_generation_error_banner.dart';
 import '../widgets/avatar_generation_messages.dart';
 import '../widgets/avatar_generation_models.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 class _AppColors {
   static const Color primary = Color(0xFFEF3976);
@@ -1251,47 +1252,57 @@ class _PhotoSlot extends StatelessWidget {
         onTap: isLocked ? null : onAdd,
         child: Stack(
           children: [
-            Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: Colors.black.withValues(alpha: 0.05)),
-                image: isQueuedSourcePhoto
-                    ? null
-                    : DecorationImage(
-                        image: NetworkImage(photoUrl!),
-                        fit: BoxFit.cover,
-                      ),
-                boxShadow: [
-                  BoxShadow(
+            // The slot's size is only known at layout: the photo is decoded
+            // at that size, not at the source resolution.
+            LayoutBuilder(
+              builder: (context, slot) => Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
                     color: Colors.black.withValues(alpha: 0.05),
-                    blurRadius: 4,
-                    offset: const Offset(0, 2),
                   ),
-                ],
-              ),
-              child: isQueuedSourcePhoto
-                  ? const Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.check_circle_rounded,
-                            color: _AppColors.primary,
-                            size: 32,
+                  image: isQueuedSourcePhoto
+                      ? null
+                      : DecorationImage(
+                          image: sizedNetworkImageProvider(
+                            context,
+                            photoUrl!,
+                            box: slot.biggest,
                           ),
-                          SizedBox(height: 10),
-                          Text(
-                            'Avatar pending',
-                            style: TextStyle(
-                              fontFamily: 'Pretendard',
-                              fontSize: 13,
-                              color: _AppColors.textSub,
+                          fit: BoxFit.cover,
+                        ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.05),
+                      blurRadius: 4,
+                      offset: const Offset(0, 2),
+                    ),
+                  ],
+                ),
+                child: isQueuedSourcePhoto
+                    ? const Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.check_circle_rounded,
+                              color: _AppColors.primary,
+                              size: 32,
                             ),
-                          ),
-                        ],
-                      ),
-                    )
-                  : null,
+                            SizedBox(height: 10),
+                            Text(
+                              'Avatar pending',
+                              style: TextStyle(
+                                fontFamily: 'Pretendard',
+                                fontSize: 13,
+                                color: _AppColors.textSub,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    : null,
+              ),
             ),
             if (!isLocked && !isDisabled)
               Positioned(

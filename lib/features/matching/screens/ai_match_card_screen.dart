@@ -13,6 +13,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import '../../../router/route_names.dart';
 import '../../../shared/widgets/seol_swipe_deck.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -240,7 +241,7 @@ class _MainCard extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 // 프로필 이미지
-                Image.network(
+                SizedNetworkImage(
                   profile.imageUrl,
                   fit: BoxFit.cover,
                   errorBuilder: (_, __, ___) =>

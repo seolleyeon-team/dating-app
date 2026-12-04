@@ -10,6 +10,7 @@ import { readPersistedCampusLifeZones } from "../campusLifeZones";
 import { createHash } from "crypto";
 import {
   DocumentSnapshot,
+  FieldPath,
   FieldValue,
   getFirestore,
   Timestamp,
@@ -32,6 +33,7 @@ import {
   BlindMeetingApplicationEditState,
 } from "./editPolicy";
 import { Candidate } from "./matching";
+import { BLIND_MEETING_MATCHING_TICK_LIMITS } from "./runtime";
 import {
   BlindMeetingPolicy,
   DEFAULT_POLICY,
@@ -434,7 +436,7 @@ export function buildCandidate(params: {
     // 생활권은 온보딩에서 계산되어 users/{uid}.onboarding 에 저장된 값을
     // 그대로 읽는다 (grade/department 로 재계산하지 않는다).
     // users 문서는 위에서 이미 읽었으므로 추가 read 비용이 없다.
-    campusLifeZones: readPersistedCampusLifeZones(onboarding.campusLifeZones),
+    campusLifeZones: blindMeetingCampusLifeZones(user),
     // 날짜 전용 필드를 우선 읽고, 없으면 legacy 슬롯에서 날짜만 복원한다.
     availableDateKeys: readDateKeys(
       dna.availableDateKeys,
@@ -448,43 +450,127 @@ export function buildCandidate(params: {
   };
 }
 
+/** A waiting application: open and still applied / waitlisted. */
+function readWaitingApplication(
+  docId: string,
+  raw: FirebaseFirestore.DocumentData | undefined
+): ApplicationDoc | null {
+  if (raw?.open !== true) return null;
+  const application = readApplicationDoc(docId, raw);
+  if (application == null) return null;
+  if (application.status !== "applied" && application.status !== "waitlisted") {
+    return null;
+  }
+  return application;
+}
+
 /**
- * 특정 날짜에 신청한 활성 지원자 목록.
+ * RES-08: a capped load can cut a friend party in two, and a party is only
+ * ever matched as its complete declared roster. The members a capped page
+ * missed are read by id (at most two per party) and added when they are still
+ * waiting and `accept` holds (the same date filter the page applied).
+ */
+async function completePartyApplications(
+  applications: ApplicationDoc[],
+  accept: (application: ApplicationDoc) => boolean
+): Promise<ApplicationDoc[]> {
+  const present = new Set(applications.map((application) => application.userId));
+  const missing = new Set<string>();
+  for (const application of applications) {
+    for (const memberId of application.partyMemberIds) {
+      if (!present.has(memberId)) missing.add(memberId);
+    }
+  }
+  if (missing.size === 0) return applications;
+  const ids = [...missing];
+  const result = [...applications];
+  for (let i = 0; i < ids.length; i += 300) {
+    const snaps = await db().getAll(
+      ...ids
+        .slice(i, i + 300)
+        .map((id) => db().collection(BLIND_MEETING_COLLECTIONS.applications).doc(id))
+    );
+    for (const snap of snaps) {
+      const application = readWaitingApplication(snap.id, snap.data());
+      if (application != null && accept(application)) result.push(application);
+    }
+  }
+  return result;
+}
+
+export type OpenApplicationsPage = {
+  applications: ApplicationDoc[];
+  /** The date has more waiting applications than the cap. */
+  truncated: boolean;
+  /** Where the next page of this date starts (null when nothing was cut). */
+  lastUserId: string | null;
+};
+
+/**
+ * 특정 날짜에 신청한 활성 지원자 목록 (RES-08: 상한 있는 한 페이지).
  *
  * 신규 문서는 `requestedDateKeys`로 색인되고, legacy 문서(`requestedSlotIds`만
  * 가진 문서)는 별도 쿼리로 모아 날짜로 정규화한 뒤 합친다.
+ *
+ * The page is ordered by document id (the order the composite index
+ * `requestedDateKeys CONTAINS, open` already has) and holds at most `limit`
+ * applications. When a date has more, `startAfterUserId` (the previous page's
+ * `lastUserId`) moves the window on by half its size; a window that runs off
+ * the end is topped up from the beginning, so every waiting application is in
+ * some run's pool and neighbouring pools overlap.
  */
-export async function loadOpenApplications(
-  dateKey: string
-): Promise<ApplicationDoc[]> {
-  if (!isValidDateKey(dateKey)) return [];
-
-  const byDate = await db()
+export async function loadOpenApplicationsPage(
+  dateKey: string,
+  options: {
+    limit?: number;
+    startAfterUserId?: string | null;
+    /** The policy the caller already loaded (saves one read per date). */
+    policy?: BlindMeetingPolicy;
+  } = {}
+): Promise<OpenApplicationsPage> {
+  if (!isValidDateKey(dateKey)) {
+    return { applications: [], truncated: false, lastUserId: null };
+  }
+  const limit = Math.max(
+    1,
+    Math.floor(options.limit ?? BLIND_MEETING_MATCHING_TICK_LIMITS.maxApplicationsPerDate)
+  );
+  const startAfter = options.startAfterUserId ?? null;
+  const base = db()
     .collection(BLIND_MEETING_COLLECTIONS.applications)
     .where("requestedDateKeys", "array-contains", dateKey)
     .where("open", "==", true)
-    .get();
+    .orderBy(FieldPath.documentId());
+
+  let docs = (
+    await (startAfter ? base.startAfter(startAfter) : base).limit(limit).get()
+  ).docs;
+  if (startAfter && docs.length < limit) {
+    const head = (await base.limit(limit - docs.length).get()).docs.filter(
+      (doc) => doc.id <= startAfter
+    );
+    docs = [...docs, ...head];
+  }
+  const truncated = docs.length >= limit;
+  // The window advances by half its size, so consecutive pools overlap:
+  // applicants who sit next to a pool boundary still meet each other.
+  const lastUserId = truncated
+    ? docs[Math.max(0, Math.floor(limit / 2) - 1)].id
+    : null;
 
   const byId = new Map<string, ApplicationDoc>();
-  const collect = (docId: string, raw: unknown) => {
-    const application = readApplicationDoc(docId, raw);
+  const collect = (docId: string, raw: FirebaseFirestore.DocumentData | undefined) => {
+    const application = readWaitingApplication(docId, raw);
     if (application == null) return;
+    // legacy 슬롯에서 복원한 날짜가 실제로 이 날짜를 포함하는지 확인한다.
     if (!application.requestedDateKeys.includes(dateKey)) return;
-    if (
-      application.status !== "applied" &&
-      application.status !== "waitlisted"
-    ) {
-      return;
-    }
     byId.set(docId, application);
   };
 
-  for (const doc of byDate.docs) collect(doc.id, doc.data());
+  for (const doc of docs) collect(doc.id, doc.data());
 
-  // legacy 호환: 날짜 필드가 없는 기존 신청도 매칭 대상에 남긴다.
-  // 이 쿼리는 날짜마다 한 번 더 컬렉션을 읽으므로 읽기 비용이 2배가 된다.
-  // 날짜 전용 backfill이 끝나면 policy.legacySlotCompatEnabled를 0으로 내린다.
-  const policy = await loadPolicy();
+  // LEGACY_READ_ONLY_COMPATIBILITY
+  const policy = options.policy ?? (await loadPolicy());
   if (policy.legacySlotCompatEnabled > 0) {
     const legacy = await db()
       .collection(BLIND_MEETING_COLLECTIONS.applications)
@@ -494,6 +580,7 @@ export async function loadOpenApplications(
         legacySlotIdsForDate(dateKey)
       )
       .where("open", "==", true)
+      .limit(limit)
       .get();
     for (const doc of legacy.docs) {
       if (byId.has(doc.id)) continue;
@@ -501,53 +588,111 @@ export async function loadOpenApplications(
     }
   }
 
-  return [...byId.values()].sort((a, b) => a.userId.localeCompare(b.userId));
+  let applications = [...byId.values()];
+  if (truncated) {
+    applications = await completePartyApplications(applications, (application) =>
+      application.requestedDateKeys.includes(dateKey)
+    );
+  }
+  return {
+    applications: applications.sort((a, b) => a.userId.localeCompare(b.userId)),
+    truncated,
+    lastUserId,
+  };
+}
+
+export async function loadOpenApplications(
+  dateKey: string
+): Promise<ApplicationDoc[]> {
+  return (await loadOpenApplicationsPage(dateKey)).applications;
 }
 
 /**
- * 자동 대타 충원 전용 활성 신청서 전체 조회.
- *
- * 일반 3:3 생성은 날짜별 pool을 사용하지만, 대타는 새 참가자를 포함한
- * 전체 인원의 미래 공통 날짜를 다시 계산해야 하므로 여기서 먼저 모두 읽는다.
- * 반환값은 신청 시각 순으로 결정적이다.
+ * The applications of `applications` that are still waiting for `dateKey`,
+ * re-read by id (bounded by the page that was loaded, not by the collection).
  */
-export async function loadAllOpenApplications(): Promise<ApplicationDoc[]> {
-  const snap = await db()
-    .collection(BLIND_MEETING_COLLECTIONS.applications)
-    .where("open", "==", true)
-    .get();
+export async function reloadWaitingApplications(
+  dateKey: string,
+  applications: ApplicationDoc[]
+): Promise<ApplicationDoc[]> {
   const result: ApplicationDoc[] = [];
-  for (const doc of snap.docs) {
-    const application = readApplicationDoc(doc.id, doc.data());
-    if (
-      application != null &&
-      (application.status === "applied" || application.status === "waitlisted")
-    ) {
-      result.push(application);
+  for (let i = 0; i < applications.length; i += 300) {
+    const snaps = await db().getAll(
+      ...applications
+        .slice(i, i + 300)
+        .map((application) =>
+          db().collection(BLIND_MEETING_COLLECTIONS.applications).doc(application.userId)
+        )
+    );
+    for (const snap of snaps) {
+      const application = readWaitingApplication(snap.id, snap.data());
+      if (application != null && application.requestedDateKeys.includes(dateKey)) {
+        result.push(application);
+      }
     }
   }
-  return result.sort(
-    (a, b) => a.appliedAtMs - b.appliedAtMs || a.userId.localeCompare(b.userId)
-  );
+  return result.sort((a, b) => a.userId.localeCompare(b.userId));
 }
 
-/** 대기 중인 모든 날짜 key 수집 */
-export async function loadOpenDateKeys(): Promise<string[]> {
-  const snap = await db()
-    .collection(BLIND_MEETING_COLLECTIONS.applications)
-    .where("open", "==", true)
-    .get();
-  const dates = new Set<string>();
-  for (const doc of snap.docs) {
-    const raw = doc.data();
-    for (const dateKey of readDateKeys(
-      raw?.requestedDateKeys,
-      raw?.requestedSlotIds
-    )) {
-      dates.add(dateKey);
+/**
+ * 자동 대타 충원 전용 활성 신청서 조회 (RES-08).
+ *
+ * A replacement has to share at least one future date with the members who
+ * stay, so only the applications that requested one of `dateKeys` can fill a
+ * seat. Before this the fill read EVERY open application (and five documents
+ * per applicant) for every meeting with an open search. One
+ * `array-contains-any` query per 30 dates on the existing index
+ * (`requestedDateKeys CONTAINS, open`), at most `limit` applications each;
+ * friend parties cut by the cap are completed by id. 반환값은 신청 시각 순으로
+ * 결정적이다.
+ */
+export async function loadOpenApplicationsForDates(
+  dateKeys: string[],
+  limit: number = BLIND_MEETING_MATCHING_TICK_LIMITS.maxReplacementCandidates
+): Promise<ApplicationDoc[]> {
+  const wanted = [...new Set(dateKeys.filter((key) => isValidDateKey(key)))].sort();
+  if (wanted.length === 0) return [];
+  const cap = Math.max(1, Math.floor(limit));
+  const sharesDate = (application: ApplicationDoc) =>
+    application.requestedDateKeys.some((key) => wanted.includes(key));
+  const byId = new Map<string, ApplicationDoc>();
+  let truncated = false;
+  const collect = (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
+    if (docs.length >= cap) truncated = true;
+    for (const doc of docs) {
+      const application = readWaitingApplication(doc.id, doc.data());
+      if (application != null && sharesDate(application)) byId.set(doc.id, application);
+    }
+  };
+  for (let i = 0; i < wanted.length; i += 30) {
+    const snap = await db()
+      .collection(BLIND_MEETING_COLLECTIONS.applications)
+      .where("requestedDateKeys", "array-contains-any", wanted.slice(i, i + 30))
+      .where("open", "==", true)
+      .limit(cap)
+      .get();
+    collect(snap.docs);
+  }
+  // LEGACY_READ_ONLY_COMPATIBILITY: slot-only documents, one query per date.
+  const policy = await loadPolicy();
+  if (policy.legacySlotCompatEnabled > 0) {
+    for (const dateKey of wanted) {
+      const legacy = await db()
+        .collection(BLIND_MEETING_COLLECTIONS.applications)
+        .where("requestedSlotIds", "array-contains-any", legacySlotIdsForDate(dateKey))
+        .where("open", "==", true)
+        .limit(cap)
+        .get();
+      collect(legacy.docs);
     }
   }
-  return [...dates].sort();
+  let applications = [...byId.values()];
+  if (truncated) {
+    applications = await completePartyApplications(applications, sharesDate);
+  }
+  return applications.sort(
+    (a, b) => a.appliedAtMs - b.appliedAtMs || a.userId.localeCompare(b.userId)
+  );
 }
 
 // -----------------------------------------------------------------------------
@@ -870,6 +1015,13 @@ export type ParticipantDoc = {
   attendance24h: string;
   attendance3h: string;
   isReplacement: boolean;
+  /**
+   * RES-08: a settlement (settleCancellation) that started and has not
+   * recorded its completion yet — "no_show" or "cancelled", null otherwise.
+   */
+  settlementPending: "no_show" | "cancelled" | null;
+  /** The settlement of this seat has been counted in the member's statistics. */
+  settlementCounted: boolean;
 };
 
 export function readParticipantDoc(
@@ -891,6 +1043,11 @@ export function readParticipantDoc(
     attendance24h: asStr(raw.attendanceConfirmation24h, "pending"),
     attendance3h: asStr(raw.attendanceConfirmation3h, "pending"),
     isReplacement: raw.isReplacement === true,
+    settlementPending:
+      raw.settlementPending === "no_show" || raw.settlementPending === "cancelled"
+        ? raw.settlementPending
+        : null,
+    settlementCounted: typeof raw.settlementStatsCounter === "string",
   };
 }
 
@@ -1026,6 +1183,116 @@ export async function setApplication(
 
 export const BLIND_MEETING_HEART_COST = 30;
 
+// -----------------------------------------------------------------------------
+// FND-ZONE-4 — apply-time campus life zone (생활권) gate
+//
+// The zone constraint is always enforced by the matcher (checkGroupConstraints:
+// campusLifeZoneMissing / campusLifeZoneMismatch), so an applicant without a
+// usable zone — or a friend party one of whose members has none, or whose
+// members share none — can never be matched. Before this gate such an
+// applicant paid 30H and waited forever. The refusal happens inside the paying
+// transaction, before any write.
+// -----------------------------------------------------------------------------
+
+/**
+ * Zones the matcher sees for a `users/{uid}` document. buildCandidate uses the
+ * same function, so the gate and the matcher cannot disagree about who has a
+ * usable zone.
+ */
+export function blindMeetingCampusLifeZones(user: unknown): string[] {
+  if (!isRecord(user)) return [];
+  const onboarding = isRecord(user.onboarding) ? user.onboarding : {};
+  return readPersistedCampusLifeZones(onboarding.campusLifeZones);
+}
+
+/**
+ * The applicant has no usable zone. The word "생활권" is what the client's
+ * zone repair prompt keys on (see CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE).
+ */
+export const BLIND_MEETING_ZONE_REQUIRED_MESSAGE =
+  "생활권 정보가 필요해요. 프로필에서 학년·학과 정보를 먼저 등록해주세요.";
+
+/** A friend-party member (not the caller) has no usable zone. */
+export const BLIND_MEETING_PARTY_ZONE_REQUIRED_MESSAGE =
+  "팀원 중 생활권 정보가 없는 친구가 있어요. 친구가 학년·학과 정보를 등록한 뒤 다시 시도해주세요.";
+
+/**
+ * Every member has a zone but the party shares none. Nothing to repair, so it
+ * avoids the word the repair prompt keys on (as CAMPUS_LIFE_ZONE_MISMATCH_MESSAGE).
+ */
+export const BLIND_MEETING_PARTY_ZONE_MISMATCH_MESSAGE =
+  "팀원들이 함께 만날 수 있는 캠퍼스가 달라 팀 신청을 진행할 수 없어요.";
+
+/**
+ * Pure verdict: the refusal message, or null when the applicant (and the
+ * friend party, when there is one) can be matched as far as zones go.
+ * `partyMembers` holds the OTHER members' users documents (undefined / null
+ * for a missing document: fail closed).
+ */
+export function blindMeetingZoneRefusal(params: {
+  applicant: unknown;
+  partyMembers: unknown[];
+}): string | null {
+  const own = blindMeetingCampusLifeZones(params.applicant);
+  if (own.length === 0) return BLIND_MEETING_ZONE_REQUIRED_MESSAGE;
+  let shared = own;
+  for (const member of params.partyMembers) {
+    const zones = new Set(blindMeetingCampusLifeZones(member));
+    if (zones.size === 0) return BLIND_MEETING_PARTY_ZONE_REQUIRED_MESSAGE;
+    shared = shared.filter((zone) => zones.has(zone));
+  }
+  return shared.length === 0 ? BLIND_MEETING_PARTY_ZONE_MISMATCH_MESSAGE : null;
+}
+
+/**
+ * Transaction read step of the gate: re-reads the other party members' users
+ * documents and throws the `failed-precondition` before the caller charges.
+ * Must run before the first write of the transaction.
+ */
+async function assertBlindMeetingZonesInTx(
+  tx: FirebaseFirestore.Transaction,
+  params: { userId: string; userData: unknown; partyMemberIds: string[] }
+): Promise<void> {
+  const firestore = db();
+  const otherIds = [...new Set(params.partyMemberIds)].filter(
+    (id) => id.length > 0 && id !== params.userId
+  );
+  const otherSnaps =
+    otherIds.length > 0
+      ? await tx.getAll(
+          ...otherIds.map((id) => firestore.collection("users").doc(id))
+        )
+      : [];
+  const refusal = blindMeetingZoneRefusal({
+    applicant: params.userData,
+    partyMembers: otherSnaps.map((snap) => snap.data() ?? null),
+  });
+  if (refusal != null) throw new HttpsError("failed-precondition", refusal);
+}
+
+/**
+ * Accepted members of the caller's active friend party, read inside the
+ * paying transaction (empty when the caller is not in one).
+ */
+async function readActivePartyMemberIdsInTx(
+  tx: FirebaseFirestore.Transaction,
+  userId: string
+): Promise<string[]> {
+  const firestore = db();
+  const membershipSnap = await tx.get(
+    firestore.collection(BLIND_MEETING_COLLECTIONS.partyMemberships).doc(userId)
+  );
+  const partyId = asTrimmedOrNull(membershipSnap.data()?.partyId);
+  if (!partyId || membershipSnap.data()?.active !== true) return [];
+  const partySnap = await tx.get(
+    firestore.collection(BLIND_MEETING_COLLECTIONS.parties).doc(partyId)
+  );
+  const party = partySnap.data() ?? {};
+  if (!partySnap.exists || party.status === "cancelled") return [];
+  const accepted = asStrArray(party.acceptedUserIds);
+  return accepted.includes(userId) ? accepted : [];
+}
+
 function heartBalanceFromSnapshot(snapshot: DocumentSnapshot): number {
   const raw = snapshot.get("heartBalance");
   return typeof raw === "number" && Number.isFinite(raw) && raw >= 0
@@ -1080,6 +1347,13 @@ export async function startPaidBlindMeetingDna(userId: string): Promise<{
         "프로필의 음주·흡연 정보를 먼저 등록해주세요."
       );
     }
+    // FND-ZONE-4: a zone-less applicant (or party) is never matched; refuse
+    // before the 30H charge below.
+    await assertBlindMeetingZonesInTx(tx, {
+      userId,
+      userData,
+      partyMemberIds: await readActivePartyMemberIdsInTx(tx, userId),
+    });
 
     const existingApplication =
       (applicationSnap.data() ?? {}) as Record<string, unknown>;
@@ -1274,6 +1548,13 @@ export async function createPaidBlindMeetingApplication(params: {
     if (!userSnap.exists) {
       throw new HttpsError("not-found", "사용자 정보를 찾을 수 없어요.");
     }
+    // FND-ZONE-4: refuse before the charge and before the application is
+    // written. The party roster is the one the application records.
+    await assertBlindMeetingZonesInTx(tx, {
+      userId: params.userId,
+      userData: userSnap.data(),
+      partyMemberIds: params.partyId ? params.partyMemberIds ?? [] : [],
+    });
 
     const existing = (applicationSnap.data() ?? {}) as Record<string, unknown>;
     const existingMeetingId = asTrimmedOrNull(existing.meetingId);
@@ -1660,17 +1941,77 @@ export async function readHeartRefundContext(
 }
 
 /**
+ * readHeartRefundContext for several members at once (friend-party
+ * cancellation / dissolution): the same decision (decideHeartRefund), the same
+ * deterministic ledger ids, but every document is read with ONE tx.getAll
+ * instead of parallel tx.get calls (lock-order safety when two transactions
+ * touch the same members). `firestore` is the handle the caller's transaction
+ * belongs to (the account-deletion cleanup passes its own).
+ */
+export async function readHeartRefundContexts(
+  tx: FirebaseFirestore.Transaction,
+  entries: Array<{ userId: string; applicationRaw: Record<string, unknown> }>,
+  firestore: FirebaseFirestore.Firestore = db()
+): Promise<HeartRefundContext[]> {
+  if (entries.length === 0) return [];
+  const chargeCounts = entries.map((entry) =>
+    Math.max(0, Math.floor(asNum(entry.applicationRaw.heartChargeCount, 0)))
+  );
+  const refs: FirebaseFirestore.DocumentReference[] = [];
+  const indexOf: Array<{ user: number; spend: number; refund: number }> = [];
+  entries.forEach((entry, i) => {
+    const user = refs.push(firestore.collection("users").doc(entry.userId)) - 1;
+    let spend = -1;
+    let refund = -1;
+    if (chargeCounts[i] > 0) {
+      spend =
+        refs.push(
+          firestore
+            .collection("heartTransactions")
+            .doc(blindMeetingHeartSpendId(entry.userId, chargeCounts[i]))
+        ) - 1;
+      refund =
+        refs.push(
+          firestore
+            .collection("heartTransactions")
+            .doc(blindMeetingHeartRefundId(entry.userId, chargeCounts[i]))
+        ) - 1;
+    }
+    indexOf.push({ user, spend, refund });
+  });
+  const snaps = await tx.getAll(...refs);
+  return entries.map((entry, i) => {
+    const at = indexOf[i];
+    const userSnap = snaps[at.user];
+    return {
+      userId: entry.userId,
+      decision: decideHeartRefund({
+        applicationRaw: entry.applicationRaw,
+        spendExists: at.spend >= 0 && snaps[at.spend].exists,
+        refundExists: at.refund >= 0 && snaps[at.refund].exists,
+      }),
+      heartBalanceBefore: heartBalanceFromSnapshot(userSnap),
+      userExists: userSnap.exists,
+      spendId:
+        chargeCounts[i] > 0
+          ? blindMeetingHeartSpendId(entry.userId, chargeCounts[i])
+          : null,
+    };
+  });
+}
+
+/**
  * 트랜잭션 write 단계. 환불 대상이면 잔액 증가 + 환불 ledger 를 쓰고 환불액을
  * 돌려준다. 대상이 아니면 아무것도 쓰지 않고 0 을 돌려준다.
  */
 export function applyHeartRefund(
   tx: FirebaseFirestore.Transaction,
-  ctx: HeartRefundContext
+  ctx: HeartRefundContext,
+  firestore: FirebaseFirestore.Firestore = db()
 ): { refunded: number; heartBalance: number } {
   if (!ctx.decision.applicable || !ctx.userExists) {
     return { refunded: 0, heartBalance: ctx.heartBalanceBefore };
   }
-  const firestore = db();
   const heartBalance = ctx.heartBalanceBefore + ctx.decision.amount;
   tx.set(
     firestore.collection("users").doc(ctx.userId),
@@ -2409,18 +2750,73 @@ export async function recordNoShow(
   userId: string,
   meetingId: string
 ): Promise<void> {
-  await db()
+  const ref = db()
     .collection(BLIND_MEETING_COLLECTIONS.stats)
     .doc(userId)
     .collection("noShows")
-    .doc(meetingId)
-    .set(
+    .doc(meetingId);
+  // RES-08: one record per meeting, written once. A repeated settlement (an
+  // overlapping tick, a resumed one) must not move `occurredAt` forward and
+  // stretch the sanction look-back.
+  await db().runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (snap.exists) return;
+    tx.create(ref, { meetingId, occurredAt: FieldValue.serverTimestamp() });
+  });
+}
+
+/**
+ * RES-08 — the statistics side of a settlement, exactly once per
+ * (meeting, participant).
+ *
+ * settleCancellation is a sequence of separate writes, and its last step was
+ * an unconditional FieldValue.increment: a second call for the same seat (two
+ * overlapping lifecycle runs that both read the participant as `confirmed`, a
+ * retried run) counted the no-show / early cancellation twice. The counter
+ * now moves in the transaction that records, on the participant document,
+ * that this settlement has been counted; the claim also closes the
+ * `settlementPending` marker the settlement opened.
+ */
+export async function claimSettlementStats(params: {
+  meetingId: string;
+  userId: string;
+  counter: "noShowCount" | "earlyCancellationCount";
+}): Promise<boolean> {
+  const participantRef = db()
+    .collection(BLIND_MEETING_COLLECTIONS.meetings)
+    .doc(params.meetingId)
+    .collection(BLIND_MEETING_COLLECTIONS.participants)
+    .doc(params.userId);
+  const statsRef = db().collection(BLIND_MEETING_COLLECTIONS.stats).doc(params.userId);
+  return db().runTransaction(async (tx) => {
+    const snap = await tx.get(participantRef);
+    if (!snap.exists) return false;
+    const counted = typeof snap.data()?.settlementStatsCounter === "string";
+    tx.set(
+      participantRef,
       {
-        meetingId,
-        occurredAt: FieldValue.serverTimestamp(),
+        settlementPending: FieldValue.delete(),
+        ...(counted
+          ? {}
+          : {
+              settlementStatsCounter: params.counter,
+              settlementStatsAppliedAt: FieldValue.serverTimestamp(),
+            }),
+        updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
+    if (counted) return false;
+    tx.set(
+      statsRef,
+      {
+        [params.counter]: FieldValue.increment(1),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return true;
+  });
 }
 
 export type SafetyFlags = {

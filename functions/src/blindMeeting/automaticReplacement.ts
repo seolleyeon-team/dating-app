@@ -2,20 +2,26 @@
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { createHash } from "node:crypto";
 import { HttpsError } from "firebase-functions/v2/https";
-import * as logger from "firebase-functions/logger";
 
 import { loadCampusLifeZoneEnforced } from "../campusLifeZoneActivation";
 import { Candidate, checkGroupConstraints, groupCommonDateKeys } from "./matching";
 import { normalizeLegacyMeetingStatus } from "./legacyDepositStatus";
 import { notifyBlindMeeting } from "./notifications";
+import { BLIND_MEETING_MATCHING_TICK_LIMITS } from "./runtime";
 import { planSeatRelease } from "./seatRelease";
+import {
+  TickCheckpoints,
+  UNLIMITED_TICK_BUDGET,
+  runPagedStep,
+  type TickBudget,
+} from "./tickRuntime";
 import {
   ApplicationDoc,
   appendSystemMessage,
   buildPublicProfile,
   db,
-  loadAllOpenApplications,
   loadCandidate,
+  loadOpenApplicationsForDates,
   loadMeeting,
   loadPolicy,
 } from "./store";
@@ -171,7 +177,7 @@ function replacementSearchIsStale(data: Record<string, unknown> | undefined): bo
 
 /** Finds FIFO eligible replacement units and commits every selected member atomically. */
 export async function fillBlindMeetingVacancies(meetingId: string): Promise<number> {
-  const [meeting, policy, applications] = await Promise.all([loadMeeting(meetingId), loadPolicy(), loadAllOpenApplications()]);
+  const [meeting, policy] = await Promise.all([loadMeeting(meetingId), loadPolicy()]);
   if (!meeting.raw.replacementSearchActive || replacementSearchIsStale(meeting.raw)) return 0;
   const participantSnap = await db().collection(BLIND_MEETING_COLLECTIONS.meetings).doc(meetingId).collection(BLIND_MEETING_COLLECTIONS.participants).get();
   const openSeatDocs = participantSnap.docs
@@ -194,6 +200,14 @@ export async function fillBlindMeetingVacancies(meetingId: string): Promise<numb
     if (gender == null) return 0;
     vacancies.push({ userId: doc.id, team: doc.data()?.team === "teamB" ? "teamB" : "teamA", gender });
   }
+  // RES-08: a replacement has to share a future date with every member who
+  // stays, so only applications that requested one of those dates are read
+  // (existing index, capped) — not every open application in the system, and
+  // not five documents for each of them. No such date: nobody can fill.
+  const stayingDates = futureCommonDates([...roster.values()].filter((member) => !openSeatIds.has(member.userId)));
+  if (stayingDates.length === 0) return 0;
+  const applications = await loadOpenApplicationsForDates(stayingDates, BLIND_MEETING_MATCHING_TICK_LIMITS.maxReplacementCandidates);
+  if (applications.length === 0) return 0;
   const candidateRows = await Promise.all(applications.map(async (app) => [app.userId, await loadCandidate(app.userId, policy, Date.now(), app.appliedAtMs, app.partyId, app.partyMemberIds)] as const));
   const candidateMap = new Map(candidateRows.filter((row): row is readonly [string, Candidate] => row[1] != null));
   const enforced = await loadCampusLifeZoneEnforced(db(), { unknownAs: "enforced" });
@@ -246,8 +260,14 @@ export async function fillBlindMeetingVacancies(meetingId: string): Promise<numb
     const nextIds = asStrArray(data.participantIds).map((uid) => selections.get(uid)?.userId ?? uid);
     const nextA = asStrArray(data.teamAUserIds).map((uid) => selections.get(uid)?.userId ?? uid);
     const nextB = asStrArray(data.teamBUserIds).map((uid) => selections.get(uid)?.userId ?? uid);
-    const info = { ...((roomSnap.data()?.participantInfo as Record<string, unknown>) ?? {}) };
-    selections.forEach((candidate, departedUid) => delete info[departedUid]);
+    // RES-21: only the entries that change are written. A departed member's
+    // entry is removed with the delete sentinel (merging a map that merely
+    // lacks the key removes nothing); the keys are field NAMES under
+    // set({merge:true}), never paths. Normally the seat release already
+    // removed it; this also clears an entry left by a room written before the
+    // fix. The other members' entries are not touched.
+    const info: Record<string, unknown> = {};
+    selections.forEach((candidate, departedUid) => { info[departedUid] = FieldValue.delete(); });
     profiles.forEach((profile) => { info[profile.userId] = { nickname: profile.nickname, avatarUrl: "", avatarSeed: profile.avatarSeed }; });
     const oldDate = String(data.slotId ?? "").split("#")[0];
     const reschedule = oldDate.length > 0 && !commonDates.includes(oldDate);
@@ -300,11 +320,28 @@ export async function fillBlindMeetingVacancies(meetingId: string): Promise<numb
   return selections.size;
 }
 
-/** Re-runs matching until the configured deadline, then cancels and refunds remaining members 30H. */
-export async function processBlindMeetingReplacementSearches(): Promise<void> {
-  const snap = await db().collection(BLIND_MEETING_COLLECTIONS.meetings).where("replacementSearchActive", "==", true).get();
-  for (const doc of snap.docs) {
-    try {
+/**
+ * Re-runs matching until the configured deadline, then cancels and refunds remaining members 30H.
+ *
+ * RES-08: the open searches are paged (per-run cap, time budget, cursor)
+ * instead of read with one unbounded query. Meetings are handled one at a
+ * time on purpose: fills for different meetings draw on the same waiting
+ * applicants, and the order keeps the outcome deterministic. A meeting that
+ * throws is logged and does not stop the others (or the matching step after
+ * this); it is met again on the next run.
+ */
+export async function processBlindMeetingReplacementSearches(
+  options: { budget?: TickBudget; checkpoints?: TickCheckpoints } = {}
+): Promise<void> {
+  await runPagedStep({
+    step: "replacementSearches",
+    query: db().collection(BLIND_MEETING_COLLECTIONS.meetings).where("replacementSearchActive", "==", true),
+    pageSize: 25,
+    maxDocs: BLIND_MEETING_MATCHING_TICK_LIMITS.maxReplacementSearches,
+    concurrency: 1,
+    budget: options.budget ?? UNLIMITED_TICK_BUDGET,
+    checkpoints: options.checkpoints ?? TickCheckpoints.inMemory(),
+    handle: async (doc) => {
       // A meeting cancelled through another path (cancelMeeting: schedule
       // window expired, five-person vote rejected, ops rematch) keeps the flag;
       // left open it would defer ordinary matching in the matching tick forever.
@@ -312,7 +349,7 @@ export async function processBlindMeetingReplacementSearches(): Promise<void> {
       // keeps it too.
       if (replacementSearchIsStale(doc.data())) {
         await closeStaleReplacementSearch(doc.id);
-        continue;
+        return;
       }
       const deadline = doc.data()?.replacementSearchDeadlineAt;
       if (deadline instanceof Timestamp && deadline.toMillis() <= Date.now()) {
@@ -320,11 +357,8 @@ export async function processBlindMeetingReplacementSearches(): Promise<void> {
       } else {
         await fillBlindMeetingVacancies(doc.id);
       }
-    } catch (error) {
-      // One meeting must not stop the others (or the matching step after this).
-      logger.error("blindMeeting replacement search failed for one meeting", { meetingId: doc.id, error });
-    }
-  }
+    },
+  });
 }
 
 async function closeStaleReplacementSearch(meetingId: string): Promise<void> {

@@ -12,6 +12,9 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
+import '../services/onboarding_step_save_guard.dart';
+import '../widgets/onboarding_save_failure.dart';
 
 // =============================================================================
 // 색상 상수
@@ -41,7 +44,14 @@ class SelfIntroductionScreen extends StatefulWidget {
     this.totalSteps = 9,
     this.onBack,
     this.onNext,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveSelfIntroduction,
   });
+
+  /// Test seams. Production reads the user document through [UserService] and
+  /// saves through [OnboardingSaveHelper].
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
+  final Future<void> Function(String introduction)? saveSelfIntroduction;
 
   @override
   State<SelfIntroductionScreen> createState() => _SelfIntroductionScreenState();
@@ -54,15 +64,23 @@ class _SelfIntroductionScreenState extends State<SelfIntroductionScreen> {
   final StorageService _storageService = StorageService();
 
   int _charCount = 0;
-  bool _isSavingOnExit = false;
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
+
+  /// The introduction this screen loaded or last saved. Leaving with the same
+  /// text writes nothing, so an introduction that has not been loaded yet
+  /// cannot be replaced by an empty one.
+  String _baselineIntroduction = '';
+  late final Future<void> _existingLoad;
 
   static const int _maxLength = maxSelfIntroductionLength;
   bool get _hasIntroduction => _controller.text.trim().isNotEmpty;
+  bool get _hasUnsavedChanges =>
+      _controller.text.trim() != _baselineIntroduction;
 
   @override
   void initState() {
     super.initState();
-    _loadExistingSelfIntroduction();
+    _existingLoad = _loadExistingSelfIntroduction();
     _controller.addListener(() {
       setState(() {
         _charCount = _controller.text.length;
@@ -70,40 +88,79 @@ class _SelfIntroductionScreenState extends State<SelfIntroductionScreen> {
     });
   }
 
-  Future<void> _loadExistingSelfIntroduction() async {
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
     final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
+  }
 
-    final data = await _userService.getUserProfile(kakaoUserId);
+  Future<void> _loadExistingSelfIntroduction() async {
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('SelfIntroductionLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
 
     final onboarding = data['onboarding'];
     if (onboarding is! Map) return;
 
     final intro = onboarding['selfIntroduction']?.toString() ?? '';
+    // Text typed while the read was in flight is newer than the stored one.
+    if (_hasUnsavedChanges) return;
+    _baselineIntroduction = intro.trim();
     _controller.text = intro;
     _charCount = intro.length;
   }
 
-  Future<void> _saveCurrentSelfIntroduction() async {
-    if (_isSavingOnExit) return;
-    _isSavingOnExit = true;
-
-    try {
-      await OnboardingSaveHelper.saveSelfIntroduction(_controller.text.trim());
-    } finally {
-      _isSavingOnExit = false;
-    }
+  Future<OnboardingStepSaveOutcome> _saveCurrentSelfIntroduction() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      // The controller is gone with the screen; nothing left to read.
+      if (!mounted) return;
+      final introduction = _controller.text.trim();
+      await (widget.saveSelfIntroduction ??
+          OnboardingSaveHelper.saveSelfIntroduction)(introduction);
+      _baselineIntroduction = introduction;
+    }, tag: 'SelfIntroductionSave');
   }
 
   Future<void> _handleBack() async {
-    await _saveCurrentSelfIntroduction();
-    if (!mounted) return;
+    if (_saveGuard.inFlight) return;
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentSelfIntroduction,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
 
     if (widget.onBack != null) {
       widget.onBack!();
     } else {
       Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _onNextPressed() async {
+    final outcome = await _saveCurrentSelfIntroduction();
+    if (!mounted) return;
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        if (widget.onNext != null) {
+          widget.onNext!.call(_controller.text);
+        } else {
+          Navigator.of(context).pushNamed(RouteNames.onboardingProfileQa);
+        }
     }
   }
 
@@ -217,15 +274,7 @@ class _SelfIntroductionScreenState extends State<SelfIntroductionScreen> {
                     label: _hasIntroduction ? '다음' : '그냥 넘어갈게요',
                     onNext: () async {
                       HapticFeedback.mediumImpact();
-                      final navigator = Navigator.of(context);
-                      await _saveCurrentSelfIntroduction();
-                      if (!mounted) return;
-
-                      if (widget.onNext != null) {
-                        widget.onNext!.call(_controller.text);
-                      } else {
-                        navigator.pushNamed(RouteNames.onboardingProfileQa);
-                      }
+                      await _onNextPressed();
                     },
                   ),
                 ),

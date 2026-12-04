@@ -69,7 +69,25 @@ def test_resolve_helper_prefers_explicit_override():
     from seolleyeon_rec_common_v3 import resolve_campus_life_zone_activation
 
     assert resolve_campus_life_zone_activation(True, "proj") == ("enforced", 0)
-    assert resolve_campus_life_zone_activation(False, "proj") == ("off", 0)
+    # AUD-26: an explicit "off" used to be honoured ("off", 0). Same-zone is a
+    # hard constraint now: the export refuses to run without it.
+    from campus_life_zone_policy import CampusLifeZoneCannotBeDisabled
+
+    with pytest.raises(CampusLifeZoneCannotBeDisabled):
+        resolve_campus_life_zone_activation(False, "proj")
+
+
+def test_no_export_can_be_switched_off_by_flag():
+    """AUD-26: every `--no_enforce_campus_life_zone` path goes through the
+    refusing helper; no export maps the flag to the retired OFF state."""
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1] / "lib" / "ai_recommend_model"
+    for path in sorted(root.glob("seolleyeon_*.py")):
+        src = path.read_text(encoding="utf-8")
+        assert "else ACTIVATION_OFF" not in src, path.name
+        if "--allow_missing_campus_zone" in src:
+            assert "CampusLifeZoneCannotBeDisabled" in src, path.name
 
 
 def test_resolve_helper_propagates_unknown(monkeypatch):
