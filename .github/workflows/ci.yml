@@ -466,6 +466,16 @@ jobs:
       - run: dart format --output=none --set-exit-if-changed lib test
       - run: flutter analyze
       - run: flutter test
+      # Golden diagnosis only: when a golden comparison fails, keep what this
+      # runner actually rendered (master / test / diff images). It changes
+      # nothing about pass or fail.
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-golden-failures
+          path: test/failures/
+          if-no-files-found: ignore
+          retention-days: 14
 
   android-debug:
     name: Android debug APK smoke build

@@ -260,8 +260,13 @@ See §4a.
 
 ## 5. Verification on the final tree
 
-Local, 2026-12-02, Windows 11, JDK 21, Node 24, Flutter 3.47.2. GitHub CI has
-not run for this branch (it is not pushed).
+Local, 2026-12-02, Windows 11, JDK 21, Node 24, Flutter 3.47.2.
+
+GitHub CI (added 2026-12-04; PR #160, head `58f3a4cf`, run of 2026-12-02):
+12 of 13 jobs green. The red job is "Flutter analyze/test": format and analyze
+clean, 1,705 tests passed, 11 failed — the same 11 golden comparisons as the
+local run (3 `heart_cost`, 1 `profile_edit_mbti_selector`, 7 `requested_ui`).
+Their analysis is in `09-safety-lifecycle-production-rollout.md`.
 
 | Check | Result |
 |---|---|
