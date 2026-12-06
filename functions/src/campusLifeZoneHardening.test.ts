@@ -52,64 +52,89 @@ const asDb = (stub: Stub) => stub as any;
 describe("activation read failure semantics", () => {
   beforeEach(() => resetCampusLifeZoneActivationCache());
 
-  it("문서가 없으면 명시적 OFF 다 (장애가 아니다)", async () => {
+  // AUD-26: the policy these tests pinned ("missing document = explicit OFF",
+  // "cold start + failed read = unknown") is reversed. Every state below is
+  // ENFORCED.
+  it("a missing config document is ENFORCED", async () => {
     const activation = await loadCampusLifeZoneActivation(asDb(okDb(null)));
-    assert.equal(activation.state, "off");
+    assert.equal(activation.state, "enforced");
     assert.equal(activation.staleFallback, false);
   });
 
-  it("boolean true 일 때만 ENFORCED 다", async () => {
-    assert.equal(
-      (await loadCampusLifeZoneActivation(asDb(okDb({ campusLifeZoneEnforced: true }))))
-        .state,
-      "enforced"
-    );
-    resetCampusLifeZoneActivationCache();
-    assert.equal(
-      (
-        await loadCampusLifeZoneActivation(
-          asDb(okDb({ campusLifeZoneEnforced: "true" }))
-        )
-      ).state,
-      "off"
-    );
+  it("a malformed or false field is ENFORCED", async () => {
+    for (const value of [true, false, "true", "false", 0, null, ["x"]]) {
+      resetCampusLifeZoneActivationCache();
+      assert.equal(
+        (
+          await loadCampusLifeZoneActivation(
+            asDb(okDb({ campusLifeZoneEnforced: value }))
+          )
+        ).state,
+        "enforced",
+        `campusLifeZoneEnforced=${JSON.stringify(value)}`
+      );
+    }
   });
 
-  it("cold start + 조회 실패 = unknown (어느 쪽으로도 가정하지 않는다)", async () => {
+  it("cold start + unreadable config is ENFORCED (never unknown, never off)", async () => {
     const activation = await loadCampusLifeZoneActivation(asDb(failingDb()));
-    assert.equal(activation.state, "unknown");
-    assert.equal(activation.staleFallback, false);
+    assert.equal(activation.state, "enforced");
+    assert.equal(activation.staleFallback, true);
+    assert.equal(activation.policyVersion, 0);
   });
 
-  it("last-known ON + 조회 실패 -> ON 을 유지한다", async () => {
+  it("a failed read after a good one stays ENFORCED and keeps the policy version", async () => {
     let now = 1_000_000;
     const first = await loadCampusLifeZoneActivation(
-      asDb(okDb({ campusLifeZoneEnforced: true })),
+      asDb(okDb({ campusLifeZoneEnforced: true, campusLifeZonePolicyVersion: 3 })),
       { now }
     );
     assert.equal(first.state, "enforced");
+    assert.equal(first.policyVersion, 3);
 
-    // TTL 만료 후 조회 실패
     now += 60_000;
     const second = await loadCampusLifeZoneActivation(asDb(failingDb()), { now });
-    assert.equal(second.state, "enforced", "장애가 정책을 끄면 안 된다");
+    assert.equal(second.state, "enforced");
     assert.equal(second.staleFallback, true);
+    assert.equal(second.policyVersion, 3);
   });
 
-  it("last-known OFF + 조회 실패 -> OFF 를 유지한다", async () => {
+  it("a failed read after an empty document stays ENFORCED", async () => {
     let now = 2_000_000;
     assert.equal(
       (await loadCampusLifeZoneActivation(asDb(okDb({})), { now })).state,
-      "off"
+      "enforced"
     );
     now += 60_000;
     const second = await loadCampusLifeZoneActivation(asDb(failingDb()), { now });
-    assert.equal(
-      second.state,
-      "off",
-      "준비 단계에서 장애가 정책을 갑자기 켜서도 안 된다"
-    );
+    assert.equal(second.state, "enforced");
     assert.equal(second.staleFallback, true);
+  });
+
+  it("a failed read is not cached: the next call reads again", async () => {
+    let reads = 0;
+    let fail = true;
+    const flaky: Stub = {
+      collection: () => ({
+        doc: () => ({
+          get: async () => {
+            reads += 1;
+            if (fail) throw new Error("deadline exceeded");
+            return { data: () => ({ campusLifeZonePolicyVersion: 7 }) };
+          },
+        }),
+      }),
+    };
+    const now = 2_500_000;
+    assert.equal(
+      (await loadCampusLifeZoneActivation(asDb(flaky), { now })).staleFallback,
+      true
+    );
+    fail = false;
+    const next = await loadCampusLifeZoneActivation(asDb(flaky), { now: now + 1 });
+    assert.equal(reads, 2);
+    assert.equal(next.state, "enforced");
+    assert.equal(next.policyVersion, 7);
   });
 
   it("TTL 안에서는 재조회하지 않는다", async () => {
@@ -130,7 +155,7 @@ describe("activation read failure semantics", () => {
     assert.equal(reads, 1);
   });
 
-  it("boolean helper 는 unknown 처리를 호출부가 정하게 한다", async () => {
+  it("the boolean helper is true whatever the caller passes for unknownAs", async () => {
     resetCampusLifeZoneActivationCache();
     assert.equal(
       await loadCampusLifeZoneEnforced(asDb(failingDb()), { unknownAs: "enforced" }),
@@ -139,7 +164,17 @@ describe("activation read failure semantics", () => {
     resetCampusLifeZoneActivationCache();
     assert.equal(
       await loadCampusLifeZoneEnforced(asDb(failingDb()), { unknownAs: "off" }),
-      false
+      true,
+      "a rollout-era caller asking for off-on-unknown must still be enforced"
+    );
+    resetCampusLifeZoneActivationCache();
+    assert.equal(await loadCampusLifeZoneEnforced(asDb(okDb(null))), true);
+    resetCampusLifeZoneActivationCache();
+    assert.equal(
+      await loadCampusLifeZoneEnforced(
+        asDb(okDb({ campusLifeZoneEnforced: false }))
+      ),
+      true
     );
   });
 

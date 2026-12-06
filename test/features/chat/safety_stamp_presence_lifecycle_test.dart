@@ -106,11 +106,18 @@ class _FakeTransport implements SafetyStampBleTransport {
     required String legacyServiceUuid,
     required Set<String> partnerNames,
     required Duration timeout,
+    Set<String> otherPartnerServiceUuids = const <String>{},
   }) {
     late final StreamController<int> controller;
     StreamSubscription<void>? airSubscription;
     void report() {
-      if (controller.isClosed || !_air.isOnAir(partnerServiceUuid)) return;
+      if (controller.isClosed ||
+          !{
+            partnerServiceUuid,
+            ...otherPartnerServiceUuids,
+          }.any(_air.isOnAir)) {
+        return;
+      }
       for (final sample in rssiSamples ?? [measuredRssi]) {
         controller.add(sample);
       }

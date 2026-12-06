@@ -41,8 +41,11 @@ type Fake = {
 
 function deps(fake: Fake): DeletedAccountAvatarPurgeDeps {
   return {
-    async listPrivateMediaOwnerUids(limit) {
-      return fake.uids.slice(0, limit);
+    async listPrivateMediaOwnerUids(limit, startAfter) {
+      // RES-07: the listing is one page after a cursor (fake.uids is the
+      // collection in document-id order).
+      const start = startAfter ? fake.uids.indexOf(startAfter) + 1 : 0;
+      return fake.uids.slice(start, start + limit);
     },
     async authUserExists(uid) {
       return fake.auth.has(uid);
@@ -89,6 +92,8 @@ test("3: nothing listed (private doc missing) is a safe no-op", async () => {
   const summary = await purgeAvatarPrivateMediaForDeletedAccounts(deps(fake));
   assert.deepEqual({ ...summary, candidates: [] }, {
     scanned: 0, authPresent: 0, authMissing: 0, unclassifiedIdentity: 0, alreadyCompleted: 0, purged: 0, deferred: 0, errors: 0, dryRun: false, candidates: [], unclassified: [],
+    // RES-07 scan bookkeeping: nothing retried, no page read, end of the collection reached.
+    retried: 0, pages: 0, exhausted: true,
   });
 });
 

@@ -7,6 +7,7 @@ import 'package:flutter_ble_peripheral/flutter_ble_peripheral.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../models/safety_stamp_verification.dart';
+import '../utils/safety_stamp_background_window.dart';
 import 'safety_stamp_ble_transport.dart';
 
 /// Keeps this device discoverable for the safety-stamp proximity check.
@@ -27,12 +28,45 @@ import 'safety_stamp_ble_transport.dart';
 /// There is one radio, so this is process-wide state: a new screen (and its
 /// new service instance) takes over the same presence instead of fighting a
 /// stale one.
+///
+/// RES-15 - iOS background (owner decision). The iOS app declares the
+/// `bluetooth-peripheral` background mode, so an advertisement that is on
+/// air when the app leaves the foreground is no longer stopped by the system.
+/// It is therefore limited here: on iOS the advertisement may stay on air in
+/// the background only inside [SafetyStampBackgroundWindow] (ten minutes
+/// before to ten minutes after the promise time), and it is never STARTED
+/// from the background outside that window.
+///
+/// What this cannot promise - iOS limits, not ours:
+///  * A suspended app runs no code. The stop at the end of the window is a
+///    timer while the process still runs plus a re-check on every lifecycle
+///    callback; if iOS suspends the app inside the window and never runs it
+///    again, the system may keep the advertisement until it terminates the
+///    app or the user comes back (the plugin uses no state restoration, so a
+///    terminated app advertises nothing).
+///  * A background advertisement carries no local name and its service UUID
+///    moves to the "overflow area": only an iOS device that is scanning for
+///    exactly that UUID in the foreground finds it. An Android scanner may
+///    not see it at all.
+/// So the background advertisement is an aid for the partner's foreground
+/// attempt and nothing more: it never submits a stamp, attendance never
+/// depends on it, and nobody is marked absent because it did not work. The
+/// foreground attempt and its manual retry are the stamp path.
+///
+/// Android is deliberately left as it was: there is no foreground service,
+/// the advertisement is not stopped on backgrounding, and it stays bounded by
+/// [holdDuration] (the OS may reclaim it earlier).
 class SafetyStampPresence with WidgetsBindingObserver {
-  SafetyStampPresence._();
+  SafetyStampPresence._() : _now = DateTime.now, _platformOverride = null;
 
-  /// A second, independent presence. Tests use one per simulated device.
+  /// A second, independent presence. Tests use one per simulated device,
+  /// with their own clock and platform.
   @visibleForTesting
-  SafetyStampPresence.detached();
+  SafetyStampPresence.detached({
+    DateTime Function()? now,
+    TargetPlatform? platform,
+  }) : _now = now ?? DateTime.now,
+       _platformOverride = platform;
 
   static final SafetyStampPresence instance = SafetyStampPresence._();
 
@@ -40,34 +74,74 @@ class SafetyStampPresence with WidgetsBindingObserver {
   /// opened, attempt started or finished).
   static const Duration holdDuration = Duration(minutes: 10);
 
+  // The window timer fires just after the window end, so the re-check it
+  // runs sees an instant that is outside the window.
+  static const Duration _windowEndSlack = Duration(seconds: 1);
+
+  final DateTime Function() _now;
+  final TargetPlatform? _platformOverride;
+
   SafetyStampBleTransport? _transport;
   String? _serviceUuid;
   String? _localName;
+  DateTime? _promiseTime;
+  DateTime? _holdDeadline;
   Timer? _expiry;
+  Timer? _backgroundWindowEnd;
   bool _observing = false;
+  bool _inBackground = false;
 
   /// The advertised service UUID while a presence is held, else null.
   @visibleForTesting
   String? get heldServiceUuid => _serviceUuid;
 
+  /// The promise instant the background window is computed from.
+  @visibleForTesting
+  DateTime? get heldPromiseTime => _promiseTime;
+
   bool get isHeld => _serviceUuid != null;
+
+  /// RES-15 applies to iOS only (see the class comment for Android).
+  bool get _limitsBackgroundToWindow =>
+      (_platformOverride ?? defaultTargetPlatform) == TargetPlatform.iOS;
+
+  bool get _backgroundAdvertisingAllowed =>
+      !_limitsBackgroundToWindow ||
+      SafetyStampBackgroundWindow.contains(_promiseTime, _now());
+
+  bool _holdExpired(DateTime now) {
+    final deadline = _holdDeadline;
+    return deadline != null && !now.isBefore(deadline);
+  }
 
   /// Starts (or keeps) advertising [serviceUuid] and (re)starts the hold
   /// timer. Returns whether the platform reports the advertisement running.
+  ///
+  /// [promiseTime] is the server-stored promise time the stamp is for. It
+  /// only decides whether the advertisement may stay on air in the iOS
+  /// background; without it nothing stays on air there.
   Future<bool> hold({
     required SafetyStampBleTransport transport,
     required String serviceUuid,
     required String localName,
+    DateTime? promiseTime,
     Duration duration = holdDuration,
   }) async {
     final sameIdentity = _serviceUuid == serviceUuid;
     _transport = transport;
     _serviceUuid = serviceUuid;
     _localName = localName;
+    // The same promise held again without a time keeps the time it had.
+    if (promiseTime != null || !sameIdentity) _promiseTime = promiseTime;
     _restartExpiry(duration);
     _startObserving();
 
     try {
+      if (_inBackground && !_backgroundAdvertisingAllowed) {
+        // RES-15: nothing is started from the background outside the window.
+        await release();
+        return false;
+      }
       if (sameIdentity && await transport.isAdvertising()) return true;
       final advertising = await transport.startAdvertising(
         serviceUuid: serviceUuid,
@@ -90,17 +164,37 @@ class SafetyStampPresence with WidgetsBindingObserver {
     _restartExpiry(duration);
   }
 
+  /// The promise time of the held presence became known or changed (the
+  /// room snapshot arrived, the promise was rescheduled). Ignored when
+  /// another identity is held.
+  void updateSchedule({
+    required String serviceUuid,
+    required DateTime? promiseTime,
+  }) {
+    if (_serviceUuid != serviceUuid) return;
+    _promiseTime = promiseTime;
+    if (_inBackground) unawaited(enforceBackgroundPolicy());
+  }
+
   /// Stops advertising now: the phase is complete for both sides, or the
   /// hold expired.
   Future<void> release() async {
     final transport = _transport;
     _expiry?.cancel();
     _expiry = null;
+    _backgroundWindowEnd?.cancel();
+    _backgroundWindowEnd = null;
     _transport = null;
     _serviceUuid = null;
     _localName = null;
+    _promiseTime = null;
+    _holdDeadline = null;
     _stopObserving();
     if (transport == null) return;
+    await _stopRadio(transport);
+  }
+
+  Future<void> _stopRadio(SafetyStampBleTransport transport) async {
     try {
       await transport.stopAdvertising();
     } catch (_) {
@@ -110,8 +204,25 @@ class SafetyStampPresence with WidgetsBindingObserver {
 
   void _restartExpiry(Duration duration) {
     _expiry?.cancel();
+    // The deadline is also kept as a wall-clock instant: a timer does not
+    // run while iOS has the app suspended, so every lifecycle callback
+    // re-checks it.
+    _holdDeadline = _now().add(duration);
     _expiry = Timer(duration, () {
       _expiry = null;
+      if (_inBackground && _limitsBackgroundToWindow) {
+        // iOS background: the window end governs, by the clock as it is now
+        // (the timer counted elapsed time; the device clock may have been
+        // corrected since it was set).
+        final now = _now();
+        if (SafetyStampBackgroundWindow.contains(_promiseTime, now)) {
+          _restartExpiry(
+            SafetyStampBackgroundWindow.remaining(_promiseTime, now) +
+                _windowEndSlack,
+          );
+          return;
+        }
+      }
       unawaited(release());
     });
   }
@@ -119,7 +230,9 @@ class SafetyStampPresence with WidgetsBindingObserver {
   void _startObserving() {
     if (_observing) return;
     _observing = true;
-    WidgetsBinding.instance.addObserver(this);
+    final binding = WidgetsBinding.instance;
+    _inBackground = _isBackgroundState(binding.lifecycleState);
+    binding.addObserver(this);
   }
 
   void _stopObserving() {
@@ -128,23 +241,90 @@ class SafetyStampPresence with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
   }
 
+  static bool _isBackgroundState(AppLifecycleState? state) =>
+      state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
+
   /// The OS may stop an advertisement while the app is in the background
-  /// (iOS suspends it, Android may reclaim it). The presence is not dropped
-  /// on backgrounding - the partner may be stamping right now - and it is
-  /// put back on air when the app returns, if the hold is still running.
+  /// (Android may reclaim it, iOS may too). On Android the presence is not
+  /// dropped on backgrounding - the partner may be stamping right now. On
+  /// iOS it stays on air only inside the background window (RES-15). Either
+  /// way it is put back on air when the app returns, if the hold is still
+  /// running.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(reassert());
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _inBackground = false;
+        _backgroundWindowEnd?.cancel();
+        _backgroundWindowEnd = null;
+        unawaited(reassert());
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+        _inBackground = true;
+        unawaited(enforceBackgroundPolicy());
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.detached:
+        // `inactive` alone is still on screen. While in the background every
+        // callback is a chance to re-check the clock (timers are not
+        // guaranteed there).
+        if (_inBackground) unawaited(enforceBackgroundPolicy());
     }
   }
 
+  /// RES-15: applies the iOS background window to the held presence.
+  ///
+  /// Outside the window (or with an unknown promise time) the radio is
+  /// stopped; the hold itself survives until its own deadline so that a
+  /// return to the foreground can put the advertisement back. Inside the
+  /// window the advertisement stays and is arranged to stop at the window
+  /// end. No-op on Android and in the foreground.
+  @visibleForTesting
+  Future<void> enforceBackgroundPolicy() async {
+    _backgroundWindowEnd?.cancel();
+    _backgroundWindowEnd = null;
+    final transport = _transport;
+    if (transport == null || !_inBackground) return;
+    if (!_limitsBackgroundToWindow) return;
+
+    final now = _now();
+    if (!SafetyStampBackgroundWindow.contains(_promiseTime, now)) {
+      if (_holdExpired(now)) {
+        await release();
+      } else {
+        await _stopRadio(transport);
+      }
+      return;
+    }
+
+    // Inside the window: stay discoverable until it ends, even if the idle
+    // hold would have ended earlier, and re-check when it ends. The re-check
+    // reads the clock again, so a changed device clock is followed.
+    final remaining = SafetyStampBackgroundWindow.remaining(_promiseTime, now);
+    final deadline = _holdDeadline;
+    if (deadline == null || deadline.isBefore(now.add(remaining))) {
+      _restartExpiry(remaining + _windowEndSlack);
+    }
+    _backgroundWindowEnd = Timer(remaining + _windowEndSlack, () {
+      _backgroundWindowEnd = null;
+      unawaited(enforceBackgroundPolicy());
+    });
+  }
+
+  /// Puts a dropped advertisement back on air (the app returned to the
+  /// foreground). Never prompts: it only restarts when Bluetooth is already
+  /// permitted and on, and never after the hold ended.
   @visibleForTesting
   Future<void> reassert() async {
     final transport = _transport;
     final serviceUuid = _serviceUuid;
     final localName = _localName;
     if (transport == null || serviceUuid == null || localName == null) return;
+    // The hold timer may not have run while the app was suspended.
+    if (_holdExpired(_now())) {
+      await release();
+      return;
+    }
+    if (_inBackground && !_backgroundAdvertisingAllowed) return;
     try {
       if (await transport.isAdvertising()) return;
       if (!await transport.hasPermission()) return;
@@ -202,10 +382,14 @@ class SafetyStampVerificationService {
   /// attempt can succeed before the local user has tapped. A later
   /// [verifyNearbyAndCaptureLocation] does the prompting.
   ///
+  /// [promiseTime] is the server-stored time the stamp is for; it bounds the
+  /// iOS background advertisement (RES-15) and nothing else.
+  ///
   /// Returns whether the device is advertising.
   Future<bool> startPresence({
     required String promiseId,
     required String currentUserId,
+    DateTime? promiseTime,
   }) async {
     if (kIsWeb || promiseId.isEmpty || currentUserId.isEmpty) return false;
     try {
@@ -222,10 +406,28 @@ class SafetyStampVerificationService {
           promiseId: promiseId,
           userId: currentUserId,
         ),
+        promiseTime: promiseTime,
       );
     } catch (_) {
       return false;
     }
+  }
+
+  /// Tells the presence the promise time it is held for (it arrived with the
+  /// room snapshot, or the promise was rescheduled).
+  void updatePresenceSchedule({
+    required String promiseId,
+    required String currentUserId,
+    required DateTime? promiseTime,
+  }) {
+    if (kIsWeb || promiseId.isEmpty || currentUserId.isEmpty) return;
+    _presence.updateSchedule(
+      serviceUuid: _buildAdvertisedServiceUuid(
+        promiseId: promiseId,
+        userId: currentUserId,
+      ),
+      promiseTime: promiseTime,
+    );
   }
 
   /// The stamp phase is complete for BOTH sides (or the promise is gone):
@@ -237,6 +439,8 @@ class SafetyStampVerificationService {
     required String currentUserId,
     required String partnerUserId,
     bool preferGpsOnly = false,
+    DateTime? promiseTime,
+    Set<String> otherParticipantIds = const <String>{},
   }) async {
     if (kIsWeb || preferGpsOnly) {
       final location = await _captureLocation();
@@ -270,15 +474,28 @@ class SafetyStampVerificationService {
       promiseId: promiseId,
       userId: currentUserId,
     );
+    // A group room (3:3 season meeting) has no single partner: any other
+    // participant of the meeting who is nearby confirms the arrival.
+    final otherPartnerIds = otherParticipantIds
+        .where(
+          (id) => id.isNotEmpty && id != currentUserId && id != partnerUserId,
+        )
+        .toSet();
+    final otherPartnerServiceUuids = <String>{
+      for (final id in otherPartnerIds)
+        _buildAdvertisedServiceUuid(promiseId: promiseId, userId: id),
+    };
     final partnerAliases = <String>{
-      _buildAdvertisedAlias(promiseId: promiseId, userId: partnerUserId),
-      // A recently built iOS app can still be paired with an older Android
-      // build that is broadcasting the previous 26-byte identifier.
-      _buildAdvertisedAlias(
-        promiseId: promiseId,
-        userId: partnerUserId,
-        maxLength: _legacyAdvertisedNameLength,
-      ),
+      for (final id in <String>{partnerUserId, ...otherPartnerIds}) ...[
+        _buildAdvertisedAlias(promiseId: promiseId, userId: id),
+        // A recently built iOS app can still be paired with an older Android
+        // build that is broadcasting the previous 26-byte identifier.
+        _buildAdvertisedAlias(
+          promiseId: promiseId,
+          userId: id,
+          maxLength: _legacyAdvertisedNameLength,
+        ),
+      ],
     };
 
     StreamSubscription<int>? scanSubscription;
@@ -288,6 +505,7 @@ class SafetyStampVerificationService {
         transport: _transport,
         serviceUuid: localServiceUuid,
         localName: localAlias,
+        promiseTime: promiseTime,
       );
       if (!isAdvertising) {
         return SafetyStampVerificationResult.failure(
@@ -306,6 +524,7 @@ class SafetyStampVerificationService {
             legacyServiceUuid: _legacyServiceUuid,
             partnerNames: partnerAliases,
             timeout: _scanTimeout,
+            otherPartnerServiceUuids: otherPartnerServiceUuids,
           )
           .listen(
             (rssi) {

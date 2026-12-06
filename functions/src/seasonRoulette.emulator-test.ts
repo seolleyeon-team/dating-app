@@ -29,22 +29,22 @@ import {
 } from "./index";
 import { seasonMeetingChatRoomId, SEASON_MEETING_EVENT_TYPE } from "./seasonMeetingChat";
 import {
-  CAMPUS_LIFE_ZONE_ENFORCED_FIELD,
   RECOMMENDATION_CONFIG_COLLECTION,
   RECOMMENDATION_CONFIG_DOC,
 } from "./campusLifeZoneActivation";
 
 const db = getFirestore();
 
-// 생활권 hard eligibility 는 rollout 플래그(recommendationConfig/current)가 켜져
-// 있을 때만 강제된다. 플래그 없이 돌리면 아래 생활권 E2E 는 "미적용" 경로를
-// 검증하게 된다. activation 은 프로세스 안에서 30초 캐시되므로, 어떤 spin 보다도
-// 먼저 켜 둔다.
+// AUD-26: the campus life zone hard eligibility is always enforced. This
+// suite used to switch it on through recommendationConfig/current before the
+// first spin; that flag no longer exists as a switch, so the suite now runs in
+// the production state (no config document) and the zone tests below still
+// have to hold. Config variants: seasonRouletteZone.emulator-test.ts.
 before(async () => {
   await db
     .collection(RECOMMENDATION_CONFIG_COLLECTION)
     .doc(RECOMMENDATION_CONFIG_DOC)
-    .set({ [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: true }, { merge: true });
+    .delete();
 });
 
 function kstCompactDateKey(): string {

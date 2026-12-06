@@ -17,6 +17,7 @@ import '../features/blind_meeting/presentation/blind_meeting_route_args.dart';
 import '../features/chat/models/safety_stamp_follow_up_args.dart';
 import '../shared/layouts/main_scaffold_args.dart';
 import '../shared/utils/privacy_log_utils.dart';
+import '../models/account_setup_state.dart';
 import 'account_setup_flow.dart';
 import 'navigation_service.dart';
 import 'storage_service.dart';
@@ -108,6 +109,35 @@ class PushNotificationService with WidgetsBindingObserver {
   int _setupRetryAttempt = 0;
   PushPlatformHooks? _hooks;
 
+  /// A notification tap whose setup gate could not be resolved because the
+  /// users document could not be read. It is neither honoured nor dropped:
+  /// it is delivered once the gate can be resolved (a bounded number of
+  /// timed retries, then only an app resume or the next tap).
+  Map<String, String>? _pendingOpenData;
+  Timer? _pendingOpenRetryTimer;
+  int _pendingOpenRetryAttempt = 0;
+
+  /// Delays between automatic retries of a held notification tap. The list
+  /// length is the budget, so a broken backend cannot make this loop.
+  @visibleForTesting
+  static const List<Duration> pendingOpenRetryDelays = [
+    Duration(seconds: 3),
+    Duration(seconds: 10),
+    Duration(seconds: 30),
+  ];
+
+  /// Test seam for the setup-ladder route of a notification tap.
+  @visibleForTesting
+  Future<String> Function()? setupRouteResolverForTest;
+
+  @visibleForTesting
+  bool get hasPendingOpen => _pendingOpenData != null;
+
+  @visibleForTesting
+  Future<void> openNotificationDataForTest(Map<String, String> data) {
+    return _navigateFromDataGuarded(data);
+  }
+
   /// Delays between automatic set-up retries. The list length is the budget;
   /// after it is spent only an app resume retries.
   @visibleForTesting
@@ -171,6 +201,8 @@ class PushNotificationService with WidgetsBindingObserver {
     _setupRetryTimer?.cancel();
     _setupRetryTimer = null;
     _setupRetryAttempt = 0;
+    _clearPendingOpen();
+    setupRouteResolverForTest = null;
     _initialized = false;
     _initializing = false;
     _handledOpenKeys.clear();
@@ -453,6 +485,7 @@ class PushNotificationService with WidgetsBindingObserver {
     _isAppForeground = foreground;
     if (foreground) {
       unawaited(_recoverOnResume());
+      unawaited(_retryPendingOpen());
     }
     unawaited(_syncDeliveryContext());
   }
@@ -899,12 +932,35 @@ class PushNotificationService with WidgetsBindingObserver {
     unawaited(_navigateFromDataGuarded(data));
   }
 
-  Future<void> _navigateFromDataGuarded(Map<String, String> data) async {
+  Future<void> _navigateFromDataGuarded(
+    Map<String, String> data, {
+    bool isRetry = false,
+  }) async {
     if (NavigationService.navigatorKey.currentState == null) return;
+    if (!isRetry) {
+      // A new tap replaces a held one: the user's latest intent wins.
+      _clearPendingOpen();
+    }
 
-    final gateRoute = await _resolveSetupGateRoute();
+    final String? gateRoute;
+    try {
+      gateRoute = await _resolveSetupGateRoute();
+    } on AccountSetupReadException catch (e) {
+      // The gate state is unknown because the account could not be read.
+      // Do not move the user anywhere and do not lose the link. Only the
+      // read's outcome name is logged, never the exception itself.
+      final readOutcome = e.read.name;
+      debugPrint('[PUSH] setup gate unreadable ($readOutcome); tap held');
+      _holdPendingOpen(data);
+      return;
+    }
     final nav = NavigationService.navigatorKey.currentState;
     if (nav == null) return;
+    if (isRetry) {
+      // Superseded by a newer tap while this retry was resolving.
+      if (!identical(_pendingOpenData, data)) return;
+      _clearPendingOpen();
+    }
 
     if (gateRoute != null) {
       nav.pushNamedAndRemoveUntil(gateRoute, (route) => false);
@@ -914,15 +970,52 @@ class PushNotificationService with WidgetsBindingObserver {
     _routeNotificationTarget(nav, data);
   }
 
+  void _holdPendingOpen(Map<String, String> data) {
+    _pendingOpenData = data;
+    _pendingOpenRetryTimer?.cancel();
+    _pendingOpenRetryTimer = null;
+    if (_pendingOpenRetryAttempt >= pendingOpenRetryDelays.length) {
+      // Budget spent: the link stays held for an app resume or the next tap.
+      return;
+    }
+    final delay = pendingOpenRetryDelays[_pendingOpenRetryAttempt];
+    _pendingOpenRetryAttempt += 1;
+    _pendingOpenRetryTimer = Timer(delay, () {
+      _pendingOpenRetryTimer = null;
+      unawaited(_retryPendingOpen());
+    });
+  }
+
+  Future<void> _retryPendingOpen() async {
+    final data = _pendingOpenData;
+    if (data == null) return;
+    _pendingOpenRetryTimer?.cancel();
+    _pendingOpenRetryTimer = null;
+    await _navigateFromDataGuarded(data, isRetry: true);
+  }
+
+  void _clearPendingOpen() {
+    _pendingOpenData = null;
+    _pendingOpenRetryTimer?.cancel();
+    _pendingOpenRetryTimer = null;
+    _pendingOpenRetryAttempt = 0;
+  }
+
   /// Returns the prerequisite route when the setup ladder is incomplete, and
   /// `null` when the account is `complete` (so in-app deep-link targets keep
-  /// working). On an unexpected failure it returns the terms route: the
-  /// ladder itself already fails closed internally, so reaching here means
-  /// the gate state is unknown and a deep link must not be honoured.
+  /// working). An unreadable users document is rethrown as
+  /// [AccountSetupReadException] so the tap is held instead of routed. On any
+  /// other unexpected failure it returns the terms route: the gate state is
+  /// unknown and a deep link must not be honoured.
   Future<String?> _resolveSetupGateRoute() async {
     try {
-      final route = await AccountSetupFlow().resolveNextRoute();
+      final resolver = setupRouteResolverForTest;
+      final route = resolver != null
+          ? await resolver()
+          : await AccountSetupFlow().resolveNextRoute();
       return route == RouteNames.main ? null : route;
+    } on AccountSetupReadException {
+      rethrow;
     } catch (e) {
       debugPrint(
         '[PUSH] setup gate resolve failed: ${PrivacyLogUtils.errorSummary(e)}',

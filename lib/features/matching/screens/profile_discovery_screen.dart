@@ -14,6 +14,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import '../../../router/route_names.dart';
 import '../services/ai_preference_performance_trace.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -644,7 +645,7 @@ class _ProfileCard extends StatelessWidget {
         fit: StackFit.expand,
         children: [
           // 이미지
-          Image.network(
+          SizedNetworkImage(
             profile.imageUrl,
             fit: BoxFit.cover,
             errorBuilder: (_, __, ___) => Container(color: _AppColors.gray200),

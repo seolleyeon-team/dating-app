@@ -4,7 +4,12 @@
  * 파티는 최종 teamA/teamB와 다르다. 친구끼리 함께 신청하기 위한 원자적
  * 단위이며, 서버가 잠근 roster는 한 미팅의 같은 편으로만 이동한다.
  */
-import { FieldValue, Timestamp } from "firebase-admin/firestore";
+import {
+  FieldValue,
+  Timestamp,
+  type Firestore,
+  type Transaction,
+} from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
@@ -30,7 +35,7 @@ import {
   cancelledApplicationRefundFields,
   db,
   isApplicationCancellableRaw,
-  readHeartRefundContext,
+  readHeartRefundContexts,
 } from "./store";
 import { notifyBlindMeetingParty } from "./notifications";
 
@@ -671,10 +676,179 @@ export type PartyCancellationSummary = {
 };
 
 /**
+ * A member whose account no longer exists or is locked for deletion
+ * (avatarCleanup lockAccountForDeletion writes status "deleting").
+ */
+function isWithdrawnAccountSnapshot(
+  snap: FirebaseFirestore.DocumentSnapshot
+): boolean {
+  if (!snap.exists) return true;
+  const status = snap.data()?.status;
+  return status === "deleting" || status === "deleted";
+}
+
+/**
+ * The one transaction body that ends a friend party before it is matched:
+ * the manual cancel (cancelBlindMeetingParty) and the automatic dissolution
+ * after a member's account deletion (RES-10) both run it, so the remaining
+ * members get exactly what a manual cancel gives them — open application
+ * cancelled, the hearts spent on it returned once (deterministic ledger id,
+ * decideHeartRefund), membership released.
+ *
+ * The caller has read and parsed the party document in `tx`. Reads here: one
+ * tx.getAll for the members' application / membership (/ users) documents and
+ * one for the refund ledger; every read precedes the first write.
+ *
+ * `withdrawnUserIds`: members who left through account deletion. They are
+ * never refunded (the deletion contract: the application is closed without a
+ * refund) and a still-open application of theirs is closed here without one.
+ * With `detectWithdrawn` the members' users documents are read as well and a
+ * missing / deletion-locked account joins that set. `requireWithdrawn` turns
+ * the call into "dissolve only when a member is gone": with nobody withdrawn
+ * nothing is written and null is returned.
+ */
+async function cancelPartyInTransaction(
+  tx: Transaction,
+  firestore: Firestore,
+  party: BlindMeetingPartyDoc,
+  params: {
+    partyPatch: Record<string, unknown>;
+    withdrawnUserIds: ReadonlySet<string>;
+    detectWithdrawn: boolean;
+    requireWithdrawn: boolean;
+  }
+): Promise<{
+  summary: PartyCancellationSummary[];
+  withdrawnUserIds: string[];
+} | null> {
+  const memberIds = party.acceptedUserIds;
+  const count = memberIds.length;
+  const applicationRefs = memberIds.map((id) =>
+    firestore.collection(BLIND_MEETING_COLLECTIONS.applications).doc(id)
+  );
+  const membershipRefs = memberIds.map((id) =>
+    firestore.collection(BLIND_MEETING_COLLECTIONS.partyMemberships).doc(id)
+  );
+  const userRefs = params.detectWithdrawn
+    ? memberIds.map((id) => firestore.collection("users").doc(id))
+    : [];
+  const snaps = await tx.getAll(
+    ...applicationRefs,
+    ...membershipRefs,
+    ...userRefs
+  );
+  const applicationSnaps = snaps.slice(0, count);
+  const membershipSnaps = snaps.slice(count, count * 2);
+  const userSnaps = snaps.slice(count * 2);
+
+  const withdrawn = new Set(
+    memberIds.filter((id) => params.withdrawnUserIds.has(id))
+  );
+  userSnaps.forEach((snap, i) => {
+    if (isWithdrawnAccountSnapshot(snap)) withdrawn.add(memberIds[i]);
+  });
+  if (params.requireWithdrawn && withdrawn.size === 0) return null;
+
+  // 개별 취소와 같은 게이트: applied/waitlisted ∧ meetingId 없음일 때만.
+  // 매칭 후 cancelled/no_show 로 정산된 멤버(meetingId 는 이미 null)는
+  // 건드리지도 환불하지도 않는다.
+  const cancellable = applicationSnaps.map(
+    (snap) =>
+      snap.exists &&
+      isApplicationCancellableRaw(
+        (snap.data() ?? {}) as Record<string, unknown>
+      )
+  );
+  const refundIndexes = memberIds
+    .map((id, i) => (cancellable[i] && !withdrawn.has(id) ? i : -1))
+    .filter((i) => i >= 0);
+  const refundContexts = await readHeartRefundContexts(
+    tx,
+    refundIndexes.map((i) => ({
+      userId: memberIds[i],
+      applicationRaw: (applicationSnaps[i].data() ?? {}) as Record<
+        string,
+        unknown
+      >,
+    })),
+    firestore
+  );
+  const contextByIndex = new Map(
+    refundIndexes.map((i, at) => [i, refundContexts[at]])
+  );
+
+  tx.set(
+    firestore.collection(BLIND_MEETING_COLLECTIONS.parties).doc(party.partyId),
+    {
+      status: "cancelled",
+      meetingId: null,
+      updatedAt: FieldValue.serverTimestamp(),
+      cancelledAt: FieldValue.serverTimestamp(),
+      ...params.partyPatch,
+    },
+    { merge: true }
+  );
+  const summary: PartyCancellationSummary[] = [];
+  for (let i = 0; i < count; i++) {
+    const memberId = memberIds[i];
+    // Only a membership that exists and still points at this party is
+    // released: a deleted account's membership document must not come back.
+    if (
+      membershipSnaps[i].exists &&
+      membershipSnaps[i].data()?.partyId === party.partyId
+    ) {
+      tx.set(membershipRefs[i], {
+        active: false,
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+    }
+    const ctx = contextByIndex.get(i);
+    if (cancellable[i]) {
+      const refund: { refunded: number; heartBalance: number | null } =
+        ctx != null
+          ? applyHeartRefund(tx, ctx, firestore)
+          : { refunded: 0, heartBalance: null };
+      tx.set(applicationRefs[i], {
+        open: false,
+        status: "cancelled",
+        serverStatus: "cancelled",
+        stage: "cancelled",
+        meetingId: null,
+        dnaApplicationCompleted: false,
+        cancelledAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+        ...(ctx != null
+          ? cancelledApplicationRefundFields(ctx, refund.refunded)
+          : {}),
+      }, { merge: true });
+      summary.push({
+        userId: memberId,
+        applicationCancelled: true,
+        heartRefunded: refund.refunded,
+        heartBalance: refund.heartBalance,
+      });
+    } else {
+      summary.push({
+        userId: memberId,
+        applicationCancelled: false,
+        heartRefunded: 0,
+        heartBalance: null,
+      });
+    }
+  }
+  tx.delete(
+    firestore
+      .collection(BLIND_MEETING_COLLECTIONS.partyMatching)
+      .doc(party.partyId)
+  );
+  return { summary, withdrawnUserIds: [...withdrawn] };
+}
+
+/**
  * 친구 팀 신청 취소 (매칭 전 전용).
  *
  * 팀원 전원의 열린 신청서를 cancelled 로 옮기고, 각자 신청에 쓴 하트를
- * 같은 트랜잭션에서 정확히 한 번 돌려준다 (store.readHeartRefundContext /
+ * 같은 트랜잭션에서 정확히 한 번 돌려준다 (store.readHeartRefundContexts /
  * applyHeartRefund 의 deterministic ledger id 로 중복 환불을 막는다).
  * 이미 매칭된 팀은 취소할 수 없다 (CANNOT_CANCEL_ALREADY_MATCHED).
  */
@@ -697,78 +871,84 @@ export async function cancelBlindMeetingParty(
         { code: CANCEL_ALREADY_MATCHED_CODE, meetingId: party.meetingId }
       );
     }
-    const applicationRefs = party.acceptedUserIds.map((id) =>
-      firestore.collection(BLIND_MEETING_COLLECTIONS.applications).doc(id)
-    );
-    const applicationSnaps = await Promise.all(applicationRefs.map((ref) => tx.get(ref)));
+    const result = await cancelPartyInTransaction(tx, firestore, party, {
+      partyPatch: { cancelledByUserId: userId },
+      withdrawnUserIds: new Set(),
+      detectWithdrawn: false,
+      requireWithdrawn: false,
+    });
+    return result?.summary ?? [];
+  });
+}
 
-    // read 단계: 취소 대상 신청서의 환불 컨텍스트를 write 전에 모두 읽는다.
-    // 개별 취소와 같은 게이트: applied/waitlisted ∧ meetingId 없음일 때만.
-    // 매칭 후 cancelled/no_show 로 정산된 멤버(meetingId 는 이미 null)는
-    // 건드리지도 환불하지도 않는다.
-    const cancellable = applicationSnaps.map(
-      (snap) =>
-        snap.exists &&
-        isApplicationCancellableRaw(
-          (snap.data() ?? {}) as Record<string, unknown>
-        )
-    );
-    const refundContexts = await Promise.all(
-      party.acceptedUserIds.map((memberId, i) =>
-        cancellable[i]
-          ? readHeartRefundContext(
-              tx,
-              memberId,
-              (applicationSnaps[i].data() ?? {}) as Record<string, unknown>
-            )
-          : Promise.resolve(null)
-      )
-    );
-
-    tx.set(pRef, {
-      status: "cancelled",
-      meetingId: null,
-      updatedAt: FieldValue.serverTimestamp(),
-      cancelledAt: FieldValue.serverTimestamp(),
-      cancelledByUserId: userId,
-    }, { merge: true });
-    const summary: PartyCancellationSummary[] = [];
-    for (let i = 0; i < party.acceptedUserIds.length; i++) {
-      const memberId = party.acceptedUserIds[i];
-      tx.set(membershipRef(memberId), {
-        active: false,
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-      const ctx = refundContexts[i];
-      if (cancellable[i] && ctx != null) {
-        const { refunded, heartBalance } = applyHeartRefund(tx, ctx);
-        tx.set(applicationRefs[i], {
-          open: false,
-          status: "cancelled",
-          serverStatus: "cancelled",
-          stage: "cancelled",
-          meetingId: null,
-          dnaApplicationCompleted: false,
-          cancelledAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-          ...cancelledApplicationRefundFields(ctx, refunded),
-        }, { merge: true });
-        summary.push({
-          userId: memberId,
-          applicationCancelled: true,
-          heartRefunded: refunded,
-          heartBalance,
-        });
-      } else {
-        summary.push({
-          userId: memberId,
-          applicationCancelled: false,
-          heartRefunded: 0,
-          heartBalance: null,
-        });
-      }
+export type PartyDissolutionResult =
+  | {
+      outcome: "dissolved";
+      summary: PartyCancellationSummary[];
+      withdrawnUserIds: string[];
     }
-    tx.delete(firestore.collection(BLIND_MEETING_COLLECTIONS.partyMatching).doc(partyId));
-    return summary;
+  | {
+      /**
+       * not_found: no such party (or an unreadable document).
+       * already_cancelled: dissolved / cancelled before (idempotent no-op).
+       * matched: bound to a meeting — the seat release owns that side.
+       * holds: every declared member still has an account.
+       */
+      outcome: "not_found" | "already_cancelled" | "matched" | "holds";
+    };
+
+/**
+ * RES-10 — a friend party that can no longer hold is dissolved and the
+ * remaining members are refunded.
+ *
+ * What "cannot hold" means in this model: a party roster only ever grows
+ * (invite accepted while `forming`) and is then frozen (`locked` / `ready`);
+ * there is no member-removal transition, and both the matcher's claim and the
+ * replacement fill take a party only as its complete declared roster. So a
+ * party that is not yet matched and has lost any declared member — leader or
+ * not, in `forming`, `locked` or `ready` — can never be matched again, and the
+ * only thing a remaining member could do was cancel it by hand. This does that
+ * cancel for them, in the same transaction shape (cancelPartyInTransaction).
+ *
+ * A `matched` party is left alone: its members hold seats in a meeting, the
+ * deleted member's seat is released by the seat-release transaction
+ * (seatRelease.ts) and the meeting's replacement lifecycle (NEW-19) decides
+ * what the remaining members get. If that meeting is later cancelled and the
+ * party is handed back to `ready` (orchestrator.cancelMeeting), the same check
+ * runs again there.
+ *
+ * `withdrawnUserId` is the account being deleted (the deletion cleanup calls
+ * this before the users document is removed). Members whose users document is
+ * missing or deletion-locked are detected as withdrawn too, so several
+ * members deleted at once resolve to one dissolution and none of them is
+ * refunded. Idempotent: a second run finds the party `cancelled`; a
+ * concurrent manual cancel or replacement fill serialises on the party and
+ * application documents, and the refund ledger id is deterministic.
+ */
+export async function dissolveBlindMeetingPartyForWithdrawnMembers(
+  firestore: Firestore,
+  params: { partyId: string; withdrawnUserId?: string }
+): Promise<PartyDissolutionResult> {
+  const pRef = firestore
+    .collection(BLIND_MEETING_COLLECTIONS.parties)
+    .doc(params.partyId);
+  return firestore.runTransaction(async (tx) => {
+    const partySnap = await tx.get(pRef);
+    const party = readParty(params.partyId, partySnap.data());
+    if (!party) return { outcome: "not_found" as const };
+    if (party.status === "cancelled") {
+      return { outcome: "already_cancelled" as const };
+    }
+    if (party.status === "matched") return { outcome: "matched" as const };
+    const result = await cancelPartyInTransaction(tx, firestore, party, {
+      partyPatch: { cancelReason: "member_account_deleted" },
+      withdrawnUserIds: new Set(
+        params.withdrawnUserId ? [params.withdrawnUserId] : []
+      ),
+      detectWithdrawn: true,
+      requireWithdrawn: true,
+    });
+    if (result == null) return { outcome: "holds" as const };
+    return { outcome: "dissolved" as const, ...result };
   });
 }

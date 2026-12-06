@@ -39,6 +39,7 @@ from campus_life_zone_policy import (
     ACTIVATION_ENFORCED,
     ACTIVATION_OFF,
     load_campus_life_zone_activation_with_version,
+    resolve_campus_life_zone_override,
 )
 
 
@@ -357,8 +358,9 @@ def main() -> int:
             load_campus_life_zone_activation_with_version(db)
         )
     else:
-        campus_zone_state = (
-            ACTIVATION_ENFORCED if args.enforce_campus_life_zone else ACTIVATION_OFF
+        # AUD-26: an explicit "off" is refused, never honoured.
+        campus_zone_state = resolve_campus_life_zone_override(
+            args.enforce_campus_life_zone
         )
         campus_zone_policy_version = 0
     print(

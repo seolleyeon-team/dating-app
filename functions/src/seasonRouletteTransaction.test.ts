@@ -65,6 +65,30 @@ describe("seasonRouletteTransaction source scan", () => {
     );
   });
 
+  it("RES-21 / AUD-26: the commit re-applies pair eligibility on documents read in the transaction", () => {
+    const txBody = sliceSpinTransaction(readCompiled("index.js"));
+    // The candidate was selected on documents read before the transaction.
+    // Shared members, member availability, data partition and the campus life
+    // zone must be decided again on what the transaction itself reads
+    // (behaviour: seasonRouletteZone.emulator-test.ts).
+    assert.match(txBody, /evaluateTeamPairAtCommit\)?\(/, "commit-time pair verdict is missing");
+    assert.match(txBody, /sharesAnyMember\(/, "shared-member re-check is missing");
+    const verdictAt = txBody.search(/evaluateTeamPairAtCommit\)?\(/);
+    const firstWrite = txBody.indexOf("tx.set(");
+    assert.ok(verdictAt >= 0 && verdictAt < firstWrite, "the verdict must precede every write");
+    // members' own documents: one batched read per team, never a query
+    assert.ok((txBody.match(/tx\.getAll\(/g) ?? []).length >= 2, "both teams' users are re-read with getAll");
+    assert.doesNotMatch(txBody, /\.where\(/, "no query inside the roulette transaction (range locks)");
+    // and nothing in the callable can switch the zone constraint off
+    const spinStart = readCompiled("index.js").indexOf("exports.spinSeasonMeetingRoulette = (0,");
+    const spinSource = readCompiled("index.js").slice(spinStart, spinStart + 40000);
+    assert.doesNotMatch(
+      spinSource.slice(0, spinSource.indexOf("viewerGroupId: requestingTeamSetupId")),
+      /campusLifeZoneEnforced|loadCampusLifeZoneActivation/,
+      "the roulette must not consult a rollout flag for the zone constraint"
+    );
+  });
+
   it("seasonMeetingOperations no longer writes seasonPhase literals directly", () => {
     const source = readCompiled("seasonMeetingOperations.js");
     // phase 전이는 transitionMatchSeasonPhase 헬퍼(FSM 검증 포함)만 수행한다.

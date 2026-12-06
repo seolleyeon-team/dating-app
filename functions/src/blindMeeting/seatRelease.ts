@@ -100,11 +100,10 @@ export async function planSeatRelease(
   const memberIds = asStrArray(room.participantIds).filter(
     (uid) => uid !== params.userId
   );
-  const info = { ...((room.participantInfo as Record<string, unknown>) ?? {}) };
+  const info = (room.participantInfo as Record<string, unknown>) ?? {};
   const nickname = (info[params.userId] as Record<string, unknown> | undefined)
     ?.nickname;
   const leaveMessage = `${typeof nickname === "string" && nickname.trim().length > 0 ? nickname.trim() : "참가자 한 분"}님이 나갔습니다. 설레연이 곧 대타를 구해서 초대할게요.`;
-  delete info[params.userId];
 
   // A search that is still open keeps its deadline: every seat opened during
   // it shares the one window. A deadline left behind by an earlier, already
@@ -147,7 +146,13 @@ export async function planSeatRelease(
         roomRef,
         {
           participantIds: memberIds,
-          participantInfo: info,
+          // RES-21: the member's display snapshot leaves the room with the
+          // member. Merging a copy of the map without the key (what this did
+          // before) never removes a field; the delete sentinel under the
+          // nested key does, and the key is a field NAME here, never a path
+          // (the P1-5 dotted-key defect). The other entries are not written.
+          // The client renders a sender without an entry as "참여자".
+          participantInfo: { [params.userId]: FieldValue.delete() },
           lastMessage: leaveMessage,
           lastMessageAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),

@@ -40,9 +40,13 @@ class DailySelectionConfig:
     require_same_university: bool = True
     reciprocal: bool = True
     exclude_same_gender: bool = True
-    # rollout activation. OFF 면 기존 추천 정책만 적용한다 (생활권 미강제).
-    # 최종 정책 자체를 완화하는 것이 아니라 활성화 시점만 제어한다.
-    campus_life_zone_enforced: bool = False
+    # AUD-26: same campus life zone is a hard eligibility constraint, so the
+    # default is ENFORCED (it used to be a rollout flag defaulting to off).
+    # The daily job always passes True (campus_life_zone_policy can only say
+    # "enforced"); False remains constructible for tests and offline audits
+    # only, and a document built that way is stamped "off" and is refused as
+    # an upstream source by the enforced pipeline.
+    campus_life_zone_enforced: bool = True
 
 
 def _stable_tie(actor_uid: str, date_key: str, candidate_uid: str) -> str:

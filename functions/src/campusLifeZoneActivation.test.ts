@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import {
   CAMPUS_LIFE_ZONE_ENFORCED_FIELD,
   RECOMMENDATION_CONFIG_COLLECTION,
   RECOMMENDATION_CONFIG_DOC,
+  campusLifeZoneActivationFromConfig,
+  campusLifeZoneDisableRequestIgnored,
   campusLifeZoneEnforcedFromConfig,
 } from "./campusLifeZoneActivation";
 import {
@@ -67,48 +71,78 @@ function zonedTeam(
   );
 }
 
-describe("campus life zone rollout activation", () => {
-  it("config 문서가 없거나 비어 있으면 OFF 로 본다", () => {
-    assert.equal(campusLifeZoneEnforcedFromConfig(null), false);
-    assert.equal(campusLifeZoneEnforcedFromConfig(undefined), false);
-    assert.equal(campusLifeZoneEnforcedFromConfig({}), false);
+// AUD-26 (owner decision): same-zone is a hard eligibility constraint with no
+// production switch. These tests used to pin "missing document = explicit OFF";
+// that policy is reversed, and they now pin the opposite.
+describe("campus life zone enforcement has no off state (AUD-26)", () => {
+  it("a missing or empty config document is ENFORCED", () => {
+    assert.equal(campusLifeZoneEnforcedFromConfig(null), true);
+    assert.equal(campusLifeZoneEnforcedFromConfig(undefined), true);
+    assert.equal(campusLifeZoneEnforcedFromConfig({}), true);
+    assert.equal(campusLifeZoneActivationFromConfig(null), "enforced");
+    assert.equal(campusLifeZoneActivationFromConfig({}), "enforced");
   });
 
-  it("정확히 boolean true 일 때만 ON 이다", () => {
+  it("no config value can disable the constraint", () => {
+    for (const value of [true, false, "true", "false", 1, 0, null, [], {}]) {
+      assert.equal(
+        campusLifeZoneEnforcedFromConfig({
+          [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: value,
+        }),
+        true,
+        `campusLifeZoneEnforced=${JSON.stringify(value)} must stay enforced`
+      );
+    }
+  });
+
+  it("an ignored disable request is detectable (for the warning log)", () => {
+    assert.equal(campusLifeZoneDisableRequestIgnored(null), false);
+    assert.equal(campusLifeZoneDisableRequestIgnored({}), false);
     assert.equal(
-      campusLifeZoneEnforcedFromConfig({
+      campusLifeZoneDisableRequestIgnored({
         [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: true,
       }),
-      true
-    );
-    assert.equal(
-      campusLifeZoneEnforcedFromConfig({
-        [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: false,
-      }),
       false
     );
-    // 느슨한 값은 활성화로 보지 않는다 (오탈자로 켜지면 안 된다).
-    assert.equal(
-      campusLifeZoneEnforcedFromConfig({
-        [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: "true",
-      }),
-      false
-    );
-    assert.equal(
-      campusLifeZoneEnforcedFromConfig({
-        [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: 1,
-      }),
-      false
-    );
+    for (const value of [false, "false", 0, null, "true"]) {
+      assert.equal(
+        campusLifeZoneDisableRequestIgnored({
+          [CAMPUS_LIFE_ZONE_ENFORCED_FIELD]: value,
+        }),
+        true
+      );
+    }
   });
 
   it("config 위치가 기존 관례를 따른다", () => {
     assert.equal(RECOMMENDATION_CONFIG_COLLECTION, "recommendationConfig");
     assert.equal(RECOMMENDATION_CONFIG_DOC, "current");
   });
+
+  it("no server caller hard-codes the constraint off", () => {
+    // The pure matcher keeps a `campusLifeZoneEnforced` parameter (exercised
+    // by the matrix below). Every production caller must take its value from
+    // the loader, which can only say "enforced".
+    for (const file of [
+      "blindMeeting/orchestrator.js",
+      "blindMeeting/automaticReplacement.js",
+      "recommendationRefresh.js",
+      "index.js",
+      "teamMeetingRequest.js",
+    ]) {
+      const source = readFileSync(resolve(__dirname, file), "utf8");
+      assert.doesNotMatch(
+        source,
+        /campusLifeZoneEnforced\s*[:=]\s*false|enforceCampusZone\s*[:=]\s*false|unknownAs:\s*["']off["']/,
+        `${file} must not switch the campus life zone constraint off`
+      );
+    }
+  });
 });
 
-describe("blind meeting activation matrix", () => {
+// The pure matcher's parameter. `false` is reachable only from tests: see
+// "no server caller hard-codes the constraint off" above.
+describe("blind meeting matcher: campusLifeZoneEnforced parameter", () => {
   const sinchonTeam = () => zonedTeam("s", ["sinchon"]);
   const songdoTeam = () => zonedTeam("o", ["songdo"], "female");
 

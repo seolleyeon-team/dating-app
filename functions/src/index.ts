@@ -12,7 +12,7 @@
  *   8) autoCompleteExpiredGoodbyeSafetyStamps — 헤어짐 도장 24시간 초과 약속 자동 완료 + 후속 알림
  *   9) schedulePromiseReminderTask — 약속 확정 시 정확한 1시간 전 리마인더 예약
  *   10) dispatchPromiseReminder — 예약된 약속 1시간 전 푸시 실행
- *   11) sendUpcomingPromiseReminderPushes — 기존 15분 리마인더(비활성화)
+ *   11) (삭제됨) sendUpcomingPromiseReminderPushes — no-op 스케줄 제거
  *   12) sendDailyUnreadChatDigests — 매일 오후 1시 unread chat digest 푸시 + 인앱 알림
  */
 
@@ -25,7 +25,15 @@ import {
 import { onCall, onRequest, HttpsError } from "firebase-functions/v2/https";
 import { onMessagePublished } from "firebase-functions/v2/pubsub";
 import { withAppCheck } from "./appCheckPolicy";
-import { loadCampusLifeZoneActivation } from "./campusLifeZoneActivation";
+import {
+  CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE,
+  campusLifeZonesOverlap,
+  evaluateTeamPairAtCommit,
+  intersectCampusLifeZones,
+  meetingGroupCampusLifeZones,
+  userCampusLifeZones,
+  usersShareCampusLifeZone,
+} from "./campusLifeZoneEligibility";
 import { readPersistedCampusLifeZones } from "./campusLifeZones";
 import "./secureSharp";
 
@@ -48,10 +56,11 @@ import { createHash, randomBytes, randomUUID } from "crypto";
 import { GoogleAuth } from "google-auth-library";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import {
-  buildReminderScheduledForMs,
   buildUpcomingPromiseReminderTitle,
   PROMISE_REMINDER_QUEUE_PATH,
-  shouldSchedulePromiseReminderTransition,
+  runPromiseReminderTask,
+  schedulePromiseReminderForWrite,
+  type PromiseReminderEnqueue,
   type PromiseReminderTaskPayload,
 } from "./promiseReminder";
 import { isSingleDocumentId } from "./shared/docId";
@@ -159,6 +168,7 @@ import {
   claimStudentEmailBinding,
   studentEmailBindingClaimError,
 } from "./studentEmailBinding";
+import { SANCTION_IDENTITY_HMAC_KEY } from "./sanctionIdentityRegistry";
 import { createAccountDeletionRetentionPurgeSchedule } from "./accountDeletionRetentionPurge";
 import {
   createCommunityModerationCallables,
@@ -540,40 +550,9 @@ function buildEventTeamMemberSnapshot(
   };
 }
 
-/**
- * 그룹 전원이 함께 만날 수 있는 공통 생활권 (교집합).
- *
- * 다수결/대표자 기준이 아니다. 한 명이라도 생활권 정보가 없으면 빈 배열
- * (fail-closed). regionId 정책과는 완전히 독립된 별도 축이다.
- */
-function sharedCampusLifeZones(zoneLists: string[][]): string[] {
-  if (zoneLists.length === 0) return [] as string[];
-  let shared: string[] | null = null;
-  for (const zones of zoneLists) {
-    const normalized = zones
-      .map((zone) => zone.trim())
-      .filter((zone) => zone.length > 0);
-    if (normalized.length === 0) return [];
-    if (shared === null) {
-      shared = [...new Set(normalized)];
-    } else {
-      const allowed = new Set(normalized);
-      shared = shared.filter((zone) => allowed.has(zone));
-    }
-    if (shared.length === 0) return [];
-  }
-  return (shared ?? []).slice().sort();
-}
-
-/** 두 팀이 함께 만날 수 있는지 (양쪽 공통 생활권의 교집합이 비어있지 않은지). */
-function hasCompatibleCampusLifeZones(
-  left: string[],
-  right: string[]
-): boolean {
-  if (left.length === 0 || right.length === 0) return false;
-  const rightSet = new Set(right);
-  return left.some((zone) => rightSet.has(zone));
-}
+// (The team zone helpers that lived here — sharedCampusLifeZones /
+// hasCompatibleCampusLifeZones — moved to campusLifeZoneEligibility.ts so the
+// roulette transaction and the team meeting request accept share them.)
 
 function buildDeterministicAcceptedOrder(
   leaderUserId: string,
@@ -694,6 +673,13 @@ function buildMeetingGroupPayload(
     leaderUid: leaderUserId,
     memberUids: acceptedUserIds,
     membersSnapshot,
+    // AUD-26: the zones every member has in common, rewritten with the
+    // snapshot on every sync. The meeting recommendation pipeline reads this
+    // field; with a merge write an old value used to survive a membership
+    // change.
+    sharedCampusLifeZones: intersectCampusLifeZones(
+      membersSnapshot.map((member) => member.campusLifeZones)
+    ),
     memberCount,
     size: memberCount,
     status: isEligible ? "open" : memberCount > 0 ? "draft" : "closed",
@@ -2700,9 +2686,11 @@ const communityModeration = createCommunityModerationCallables({
 });
 export const getCommunityModerationAccess = communityModeration.getCommunityModerationAccess;
 export const listCommunityModerationReports = communityModeration.listCommunityModerationReports;
+export const getCommunityModerationReport = communityModeration.getCommunityModerationReport;
 export const setCommunityReportReviewing = communityModeration.setCommunityReportReviewing;
 export const decideCommunityReport = communityModeration.decideCommunityReport;
 export const restoreCommunityAccount = communityModeration.restoreCommunityAccount;
+export const liftDeletedAccountSanction = communityModeration.liftDeletedAccountSanction;
 export const checkCommunityModerationDeadlines = createCommunityModerationDeadlineSchedule(db);
 
 // LEGACY_KAKAO_AUTH_BACKEND_STILL_REQUIRED_FOR_OLD_CLIENTS
@@ -2859,7 +2847,8 @@ export const sendStudentVerificationEmail = onCall(
     memory: "256MiB",
     maxInstances: 3,
     concurrency: 10,
-    secrets: [RESEND_API_KEY],
+    // RES-02: claimStudentEmailBinding consults the sanction registry.
+    secrets: [RESEND_API_KEY, SANCTION_IDENTITY_HMAC_KEY],
   }),
   async (request) => {
     const uid = asNonEmptyString(request.auth?.uid);
@@ -3961,48 +3950,19 @@ export const spinSeasonMeetingRoulette = onCall(withAppCheck(), async (request) 
     );
   }
 
-  // 생활권 hard filter 의 rollout activation. OFF 면 생활권 조건만 비활성이고
-  // 팀 상태·중복 멤버·추천 준비 여부 등 나머지 조건은 그대로 적용된다.
+  // AUD-26: same campus life zone is a hard eligibility constraint of every
+  // match, with no switch (see campusLifeZoneActivation.ts). Team state,
+  // shared members and recommendation readiness are separate conditions.
   //
-  // 상태를 확인하지 못하면(cold start + 조회 실패) 어느 쪽으로도 가정하지
-  // 않는다. OFF 로 보면 활성화된 정책을 무시하고 다른 생활권 팀을 붙일 수
-  // 있고, ON 으로 보면 준비 단계의 정상 사용자를 막는다. 재시도 가능한
-  // 오류로 돌려주는 편이 안전하다.
-  const campusLifeZoneActivation = await loadCampusLifeZoneActivation(db);
-  if (campusLifeZoneActivation.state === "unknown") {
-    logger.error("season roulette blocked: campus life zone activation unknown", {
-      code: "campusLifeZoneActivationReadFailure",
-      campusLifeZoneActivationState: "unknown",
-    });
-    throw new HttpsError(
-      "unavailable",
-      "지금은 룰렛을 시작할 수 없어요. 잠시 후 다시 시도해 주세요."
-    );
-  }
-  const campusLifeZoneEnforced =
-    campusLifeZoneActivation.state === "enforced";
-
-  // 요청 팀 세 명의 공통 생활권. meetingGroups 의 파생 필드를 우선 쓰고,
-  // 아직 동기화되지 않았으면 방금 만든 스냅샷에서 직접 계산한다.
-  const requestingTeamZones = (() => {
-    // 파생 필드도 canonical 검증을 거친다. 손상된 값이 남아 있으면 그것을
-    // 생활권으로 쓰지 않고, 멤버 스냅샷에서 다시 계산한다.
-    const stored = readPersistedCampusLifeZones(
-      requestingGroupData.sharedCampusLifeZones
-    );
-    if (stored.length > 0) return stored;
-    return sharedCampusLifeZones(
-      requestingTeamSnapshot.membersSnapshot.map((member) =>
-        readPersistedCampusLifeZones(
-          (member as unknown as Record<string, unknown>).campusLifeZones
-        )
-      )
-    );
-  })();
-  if (campusLifeZoneEnforced && requestingTeamZones.length === 0) {
+  // The requesting team's zones are what its three members have in common,
+  // read from the group document synced a few lines above (member snapshots
+  // win over the derived field, see meetingGroupCampusLifeZones). A team whose
+  // zone cannot be determined is matched with nobody.
+  const requestingTeamZones = meetingGroupCampusLifeZones(requestingGroupData);
+  if (requestingTeamZones.length === 0) {
     throw new HttpsError(
       "failed-precondition",
-      "팀원들의 생활권 정보가 필요해요. 학년·학과 정보를 먼저 등록해주세요."
+      CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE
     );
   }
 
@@ -4055,11 +4015,12 @@ export const spinSeasonMeetingRoulette = onCall(withAppCheck(), async (request) 
     }
     // 생활권이 다르면 실제로 함께 만날 수 없다. 추천 점수와 무관한
     // hard eligibility 이므로 stale 추천 문서가 있어도 여기서 막는다.
+    // (This is candidate *selection*; the transaction below re-applies it on
+    // the documents it re-reads.)
     if (
-      campusLifeZoneEnforced &&
-      !hasCompatibleCampusLifeZones(
+      !campusLifeZonesOverlap(
         requestingTeamZones,
-        readPersistedCampusLifeZones(groupData.sharedCampusLifeZones)
+        meetingGroupCampusLifeZones(groupData)
       )
     ) {
       continue;
@@ -4125,6 +4086,44 @@ export const spinSeasonMeetingRoulette = onCall(withAppCheck(), async (request) 
         "내 팀 정보가 변경되어 매칭을 진행할 수 없어요."
       );
     }
+    // RES-21 / AUD-26: everything candidate selection decided above was
+    // decided on documents read BEFORE this transaction. Re-apply it on what
+    // the transaction reads: the two group documents and the six members' own
+    // `users` documents (the source of truth for the zone; the group copy can
+    // be stale). One getAll per team, never a query (range locks).
+    const freshRequestingGroupData =
+      (freshRequestingGroupSnap.data() ?? {}) as Record<string, unknown>;
+    const requesterMemberUids = dedupeStrings([
+      ...acceptedUserIds,
+      ...normalizeStringList(freshRequestingGroupData.memberUids),
+    ]);
+    if (requesterMemberUids.length !== acceptedUserIds.length) {
+      throw new HttpsError(
+        "failed-precondition",
+        "내 팀 정보가 변경되어 매칭을 진행할 수 없어요."
+      );
+    }
+    const requesterUserSnaps = await tx.getAll(
+      ...requesterMemberUids.map((uid) => db.collection("users").doc(uid))
+    );
+    const requesterUsers = requesterUserSnaps.map((snap) =>
+      snap.exists ? ((snap.data() ?? {}) as Record<string, unknown>) : null
+    );
+    if (
+      campusLifeZonesOverlap(
+        meetingGroupCampusLifeZones(freshRequestingGroupData),
+        intersectCampusLifeZones(
+          requesterUsers.map((member) => userCampusLifeZones(member))
+        )
+      ) === false
+    ) {
+      // The caller's own team has no usable zone any more: the same
+      // repairable refusal as before the transaction.
+      throw new HttpsError(
+        "failed-precondition",
+        CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE
+      );
+    }
 
     let selectedCandidate: EventTeamCandidateSnapshot | null = null;
     let selectedCandidateLockRef: DocumentReference | null = null;
@@ -4169,7 +4168,53 @@ export const spinSeasonMeetingRoulette = onCall(withAppCheck(), async (request) 
         candidate.isExplore,
         candidate.matchedPairs
       );
-      if (liveCandidate == null) {
+      if (liveCandidate == null || liveCandidate.memberCount !== 3) {
+        continue;
+      }
+      // The live member list: the uid array and the snapshots must describe
+      // the same three people.
+      const liveCandidateMemberUids = dedupeStrings([
+        ...normalizeStringList(candidateGroupData.memberUids),
+        ...liveCandidate.membersSnapshot
+          .map((member) => member.uid)
+          .filter((uid) => uid.length > 0),
+      ]);
+      if (
+        liveCandidateMemberUids.length !== 3 ||
+        liveCandidateMemberUids.some((uid) => uid.includes("/")) ||
+        sharesAnyMember(requesterMemberUids, liveCandidateMemberUids)
+      ) {
+        continue;
+      }
+      const candidateUserSnaps = await tx.getAll(
+        ...liveCandidateMemberUids.map((uid) => db.collection("users").doc(uid))
+      );
+      const commitVerdict = evaluateTeamPairAtCommit({
+        leftMemberUids: requesterMemberUids,
+        rightMemberUids: liveCandidateMemberUids,
+        leftGroup: freshRequestingGroupData,
+        rightGroup: candidateGroupData,
+        leftUsers: requesterUsers,
+        rightUsers: candidateUserSnaps.map((snap) =>
+          snap.exists ? ((snap.data() ?? {}) as Record<string, unknown>) : null
+        ),
+      });
+      if (!commitVerdict.ok) {
+        if (commitVerdict.reason === "left_zone_missing") {
+          throw new HttpsError(
+            "failed-precondition",
+            CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE
+          );
+        }
+        if (commitVerdict.reason === "left_member_unavailable") {
+          throw new HttpsError(
+            "failed-precondition",
+            "현재 팀 상태로는 추천에 참여할 수 없어요."
+          );
+        }
+        logger.info("season roulette candidate refused at commit", {
+          reason: commitVerdict.reason,
+        });
         continue;
       }
 
@@ -4330,6 +4375,20 @@ export const onRecEventCreated = onDocumentCreated(
     }
 
     if (eventType === "like" || eventType === "swipe_right") {
+      // AUD-26: same campus life zone is a hard eligibility constraint. A
+      // like can be written for any uid, so the match path re-checks it from
+      // the two users' own documents; no zone on either side means no match.
+      if (
+        !usersShareCampusLifeZone(
+          (viewerSnap.data() ?? {}) as Record<string, unknown>,
+          (targetSnap.data() ?? {}) as Record<string, unknown>,
+        )
+      ) {
+        logger.info("Rec match skipped: no shared campus life zone", {
+          source,
+        });
+        return;
+      }
       await checkAndCreateRecMatch(userId, targetUserId, eventType);
     }
   }
@@ -4394,6 +4453,16 @@ export const onInteractionCreated = onDocumentCreated(
       !isEligibleForDatingFeatures(toUserData)
     ) {
       logger.info("Interaction ignored: adult verification missing", {
+        interactionId: event.params.interactionId,
+      });
+      return;
+    }
+
+    // AUD-26: same campus life zone is a hard eligibility constraint. The
+    // interactions rule accepts any toUserId, so a like across zones (or with
+    // a missing zone on either side) ends here: no notification, no match.
+    if (!usersShareCampusLifeZone(fromUserData, toUserData)) {
+      logger.info("Interaction ignored: no shared campus life zone", {
         interactionId: event.params.interactionId,
       });
       return;
@@ -5259,78 +5328,69 @@ export const schedulePromiseReminderTask = onDocumentWritten(
 
     const roomId = event.params.roomId;
     const promiseId = event.params.promiseId;
-    const status = asString(afterData.status, "").toLowerCase();
-    if (status !== "confirmed") {
+    const promiseRef = event.data?.after.ref;
+    if (!promiseRef) {
       return;
     }
 
-    const promiseDateTime = asDate(afterData.dateTime);
-    if (!promiseDateTime) {
+    // RES-01: a promise further away than Cloud Tasks' 30-day horizon is
+    // reached in hops of at most 29 days (promiseReminder.ts).
+    const result = await schedulePromiseReminderForWrite({
+      promiseRef,
+      roomId,
+      promiseId,
+      beforeData,
+      afterData,
+      nowMs: Date.now(),
+      enqueue: enqueuePromiseReminderTask,
+      newTaskToken: () => randomBytes(16).toString("hex"),
+    });
+
+    if (result.scheduled) {
+      logger.info("Scheduled exact promise reminder task", {
+        roomId,
+        promiseId,
+        scheduledForMs: result.scheduledForMs,
+        kind: result.kind,
+        runAtMs: result.runAtMs,
+      });
+    } else if (result.reason === "invalid_date_time") {
       logger.warn("Skipped exact promise reminder scheduling: invalid dateTime", {
         roomId,
         promiseId,
       });
-      return;
-    }
-
-    const scheduledForMs = buildReminderScheduledForMs(
-      promiseDateTime.getTime()
-    );
-    if (scheduledForMs <= Date.now()) {
+    } else if (result.reason === "too_late") {
       logger.info(
         "Skipped exact promise reminder scheduling: less than 1 hour left",
-        {
-          roomId,
-          promiseId,
-          scheduledForMs,
-        }
+        { roomId, promiseId }
       );
-      return;
     }
+  }
+);
 
-    if (
-      !shouldSchedulePromiseReminderTransition({
-        beforeData,
-        afterData,
-        scheduledForMs,
-      })
-    ) return;
-
-    const taskToken = randomBytes(16).toString("hex");
-    const payload: PromiseReminderTaskPayload = {
-      roomId,
-      promiseId,
-      taskToken,
-      scheduledForMs,
-    };
-
+/**
+ * The Cloud Tasks side of the promise reminder. Task ids are deterministic
+ * (promiseReminder.ts), so "already exists" means the task is there: success.
+ */
+const enqueuePromiseReminderTask: PromiseReminderEnqueue = async (
+  payload,
+  options
+) => {
+  try {
     await getFunctions()
       .taskQueue(PROMISE_REMINDER_QUEUE_PATH)
       .enqueue(payload, {
-        scheduleDelaySeconds: Math.max(
-          0,
-          Math.floor((scheduledForMs - Date.now()) / 1000)
-        ),
+        scheduleDelaySeconds: options.delaySeconds,
         dispatchDeadlineSeconds: 180,
+        id: options.taskId,
       });
-
-    await event.data?.after.ref.set(
-      {
-        exactReminderScheduledForMs: scheduledForMs,
-        exactReminderTaskToken: taskToken,
-        exactReminderTaskCreatedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-
-    logger.info("Scheduled exact promise reminder task", {
-      roomId,
-      promiseId,
-      scheduledForMs,
-    });
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === "functions/task-already-exists") {
+      return;
+    }
+    throw error;
   }
-);
+};
 
 // =============================================================================
 // 10) 예약된 약속 1시간 전 푸시 실행
@@ -5338,9 +5398,17 @@ export const schedulePromiseReminderTask = onDocumentWritten(
 export const dispatchPromiseReminder = onTaskDispatched(
   {
     region: "asia-northeast3",
+    // RES-01: an intermediate hop that cannot enqueue its successor fails on
+    // purpose so that Cloud Tasks redelivers it; the retries therefore have
+    // to outlast a short Cloud Tasks / Firestore disturbance (about an hour
+    // in total). The final reminder is unaffected: it is marked sent in the
+    // transaction that decides to send, so a redelivery never pushes twice,
+    // and one that arrives after the meeting time sends nothing.
     retryConfig: {
-      maxAttempts: 3,
+      maxAttempts: 8,
       minBackoffSeconds: 30,
+      maxBackoffSeconds: 1800,
+      maxDoublings: 6,
     },
     rateLimits: {
       maxConcurrentDispatches: 20,
@@ -5350,107 +5418,35 @@ export const dispatchPromiseReminder = onTaskDispatched(
     const data = (request.data ?? {}) as Partial<PromiseReminderTaskPayload>;
     const roomId = asString(data.roomId, "");
     const promiseId = asString(data.promiseId, "");
-    const taskToken = asString(data.taskToken, "");
-    const scheduledForMs =
-      typeof data.scheduledForMs === "number" ? data.scheduledForMs : 0;
 
-    if (!roomId || !promiseId || !taskToken || scheduledForMs <= 0) {
-      logger.warn("Invalid exact promise reminder payload", { data });
-      return;
-    }
-
-    const roomRef = db.collection("chat_rooms").doc(roomId);
-    const promiseRef = roomRef.collection("promises").doc(promiseId);
-
-    const result = await db.runTransaction(async (tx) => {
-      const promiseSnap = await tx.get(promiseRef);
-      if (!promiseSnap.exists) {
-        return null;
-      }
-
-      const roomSnap = await tx.get(roomRef);
-      const promiseData = (promiseSnap.data() ?? {}) as Record<string, unknown>;
-      const roomData = (roomSnap.data() ?? {}) as Record<string, unknown>;
-
-      if (asString(promiseData.status, "").toLowerCase() !== "confirmed") {
-        return null;
-      }
-
-      if (asDate(promiseData.oneHourReminderSentAt)) {
-        return null;
-      }
-
-      const currentTaskToken = asStringOrNull(promiseData.exactReminderTaskToken);
-      const currentScheduledForMs =
-        typeof promiseData.exactReminderScheduledForMs === "number"
-          ? promiseData.exactReminderScheduledForMs
-          : null;
-      if (
-        currentTaskToken == null ||
-        currentTaskToken !== taskToken ||
-        currentScheduledForMs == null ||
-        currentScheduledForMs !== scheduledForMs
-      ) {
-        return null;
-      }
-
-      const promiseDateTime = asDate(promiseData.dateTime);
-      if (!promiseDateTime) {
-        return null;
-      }
-      if (buildReminderScheduledForMs(promiseDateTime.getTime()) !== scheduledForMs) {
-        return null;
-      }
-
-      // 약속 문서의 participantIds 는 클라이언트가 쓴다. 그대로 믿으면
-      // 참가자 한 명이 임의의 uid 목록을 넣어 무관한 사용자에게 (그리고
-      // 자신이 정한 place 문구로) push 를 보낼 수 있다.
-      // 수신자는 항상 서버가 소유한 채팅방 참가자로 한정한다.
-      const roomParticipantIds = asStringArray(roomData.participantIds);
-      const roomParticipantSet = new Set(roomParticipantIds);
-      const promiseParticipantIds = asStringArray(
-        promiseData.participantIds
-      ).filter((uid) => roomParticipantSet.has(uid));
-      const participantIds =
-        promiseParticipantIds.length > 0
-          ? promiseParticipantIds
-          : roomParticipantIds;
-      if (participantIds.length === 0) {
-        return null;
-      }
-
-      tx.update(promiseRef, {
-        oneHourReminderSentAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-
-      const activePromise = isRecord(roomData.activePromise)
-        ? { ...roomData.activePromise }
-        : null;
-      const activePromiseId = asString(activePromise?.promiseId, "");
-      if (activePromise && activePromiseId === promiseId) {
-        tx.set(
-          roomRef,
-          {
-            activePromise: {
-              oneHourReminderSentAt: FieldValue.serverTimestamp(),
-            },
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-
-      return {
-        participantIds,
-        place: asStringOrNull(promiseData.place),
-      };
+    // Rejections propagate on purpose (see retryConfig above).
+    const result = await runPromiseReminderTask({
+      firestore: db,
+      payload: data,
+      nowMs: Date.now(),
+      enqueue: enqueuePromiseReminderTask,
     });
 
-    if (!result) {
+    if (result.action === "skipped") {
+      if (result.reason === "invalid_payload") {
+        logger.warn("Invalid exact promise reminder payload", { data });
+        return;
+      }
       logger.info("Skipped exact promise reminder dispatch", {
         roomId,
         promiseId,
+        reason: result.reason,
+      });
+      return;
+    }
+
+    if (result.action === "hop_scheduled") {
+      logger.info("Re-scheduled exact promise reminder", {
+        roomId,
+        promiseId,
+        kind: result.kind,
+        nextHop: result.nextHop,
+        nextRunAtMs: result.nextRunAtMs,
       });
       return;
     }
@@ -5473,20 +5469,8 @@ export const dispatchPromiseReminder = onTaskDispatched(
   }
 );
 
-// =============================================================================
-// 11) 약속 1시간 전 푸시 리마인더 (기존 15분 스케줄러 비활성화)
-// =============================================================================
-export const sendUpcomingPromiseReminderPushes = onSchedule(
-  {
-    schedule: "every 15 minutes",
-    timeZone: "Asia/Seoul",
-  },
-  async () => {
-    logger.info(
-      "sendUpcomingPromiseReminderPushes skipped: exact task queue is active"
-    );
-  }
-);
+// 11) (removed) sendUpcomingPromiseReminderPushes — the 15-minute schedule
+// had been a logging no-op since reminders moved to the task queue above.
 
 // =============================================================================
 // 12) 매일 오후 1시 unread chat digest 푸시 + 인앱 알림

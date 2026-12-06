@@ -35,7 +35,6 @@ import {
   type MeetingIcebreakerPromptTaskPayload,
 } from "./tasks";
 import {
-  MEETING_ICEBREAKER_COLLECTIONS,
   buildMeetingIcebreakerSessionId,
   type MeetingIcebreakerMeetingType,
   type MeetingIcebreakerStopReason,
@@ -335,6 +334,14 @@ export async function reschedulePrompt(params: {
   nextPromptAtMs: number;
   policy: MeetingIcebreakerPolicy;
   nowMs?: number;
+  /**
+   * Reconcile only: re-schedule only while the stored nextPromptAt is still
+   * at or before this instant. A row another (overlapping) run has already
+   * re-scheduled is left alone instead of getting a second task.
+   */
+  onlyIfNextPromptAtOrBeforeMs?: number;
+  /** Test seam for the Cloud Tasks enqueue. */
+  enqueue?: typeof enqueueMeetingIcebreakerPromptTask;
 }): Promise<boolean> {
   const nowMs = params.nowMs ?? Date.now();
   const participantRef = promptParticipantRef(params.sessionId, params.uid);
@@ -346,6 +353,13 @@ export async function reschedulePrompt(params: {
         if (!snap.exists) return null;
         const existing = readPromptParticipantDoc(params.uid, snap.data());
         if (existing == null || !existing.isActive || existing.optedOut) {
+          return null;
+        }
+        if (
+          params.onlyIfNextPromptAtOrBeforeMs != null &&
+          (existing.nextPromptAtMs == null ||
+            existing.nextPromptAtMs > params.onlyIfNextPromptAtOrBeforeMs)
+        ) {
           return null;
         }
         if (
@@ -394,7 +408,7 @@ export async function reschedulePrompt(params: {
     );
 
   if (task == null) return false;
-  await enqueueMeetingIcebreakerPromptTask(task, params.policy, nowMs);
+  await (params.enqueue ?? enqueueMeetingIcebreakerPromptTask)(task, params.policy, nowMs);
   return true;
 }
 
@@ -515,31 +529,5 @@ export async function setMeetingIcebreakerOptOut(params: {
   return false;
 }
 
-/** 예약 작업이 유실된 참가자 문서를 collection group으로 찾는다. */
-export async function loadOverduePromptParticipants(params: {
-  nowMs: number;
-  policy: MeetingIcebreakerPolicy;
-}): Promise<{ sessionId: string; uid: string; nextPromptAtMs: number }[]> {
-  const cutoff = Timestamp.fromMillis(
-    params.nowMs - params.policy.reconcileGraceMinutes * 60 * 1000
-  );
-  const snap = await db()
-    .collectionGroup(MEETING_ICEBREAKER_COLLECTIONS.promptParticipants)
-    .where("isActive", "==", true)
-    .where("nextPromptAt", "<=", cutoff)
-    .orderBy("nextPromptAt", "asc")
-    .limit(params.policy.reconcileBatchLimit)
-    .get();
-
-  const out: { sessionId: string; uid: string; nextPromptAtMs: number }[] = [];
-  for (const doc of snap.docs) {
-    const parsed = readPromptParticipantDoc(doc.id, doc.data());
-    if (parsed == null || parsed.nextPromptAtMs == null) continue;
-    out.push({
-      sessionId: parsed.sessionId,
-      uid: parsed.uid,
-      nextPromptAtMs: parsed.nextPromptAtMs,
-    });
-  }
-  return out;
-}
+// RES-09: the overdue scan lives in ./reconcile.ts (paged; the single fixed
+// window that used to be read here starved valid participants).

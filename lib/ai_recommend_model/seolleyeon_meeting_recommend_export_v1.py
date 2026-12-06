@@ -11,6 +11,10 @@ import numpy as np
 from tqdm import tqdm
 
 from seolleyeon_clip_embedder import SeolleyeonCLIPEmbedder
+from campus_life_zone_policy import (
+    CampusLifeZoneCannotBeDisabled,
+    resolve_campus_life_zone_override,
+)
 from seolleyeon_meeting_common_v1 import (
     DEFAULT_MEETING_GROUP_INDEX_COLLECTION,
     DEFAULT_MEETING_MODEL_RECS_COLLECTION,
@@ -151,9 +155,17 @@ def main() -> int:
     # rollout activation: CLI 로 명시하지 않으면 config 문서를 따른다.
     # 조회에 실패하면 예외가 올라가 배치가 중단된다 — 활성화 여부를 모른 채
     # 미팅 추천을 새로 쓰지 않는다 (1:1 배치와 같은 계약).
+    if args.allow_missing_campus_zone:
+        # AUD-26: a group without a zone is matched with nobody. Refuse up
+        # front instead of failing on the first zone-less pair mid-batch.
+        raise CampusLifeZoneCannotBeDisabled(
+            "--allow_missing_campus_zone is not supported: a missing campus "
+            "life zone is never compatible (AUD-26)"
+        )
     if args.enforce_campus_life_zone is not None:
-        campus_zone_state = (
-            ACTIVATION_ENFORCED if args.enforce_campus_life_zone else ACTIVATION_OFF
+        # AUD-26: an explicit "off" is refused, never honoured.
+        campus_zone_state = resolve_campus_life_zone_override(
+            args.enforce_campus_life_zone
         )
         campus_zone_policy_version = 0
     else:

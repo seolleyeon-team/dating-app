@@ -11,6 +11,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -300,7 +301,7 @@ class _FilledSlot extends StatelessWidget {
                   ),
                   child: ClipOval(
                     child: member.imageUrl != null
-                        ? Image.network(
+                        ? SizedNetworkImage(
                             member.imageUrl!,
                             fit: BoxFit.cover,
                             errorBuilder: (_, __, ___) => Container(

@@ -3,10 +3,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:seolleyeon/features/shop/widgets/heart_spend_confirmation.dart';
 
+import 'support/canonical_golden_comparator.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() async {
+    goldenFileComparator = CanonicalGoldenComparator(
+      Uri.parse('test/heart_cost_confirmation_screenshot_test.dart'),
+    );
     await (FontLoader(
       'Pretendard',
     )..addFont(rootBundle.load('assets/fonts/PretendardVariable.ttf'))).load();

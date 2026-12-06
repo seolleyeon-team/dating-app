@@ -18,6 +18,9 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
+import '../services/onboarding_step_save_guard.dart';
+import '../widgets/onboarding_save_failure.dart';
 
 // =============================================================================
 // 색상 상수
@@ -75,7 +78,14 @@ class MajorSelectionScreen extends StatefulWidget {
     this.onBack,
     this.onSkip,
     this.onNext,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveMajor,
   });
+
+  /// Test seams. Production reads the user document through [UserService] and
+  /// saves through [OnboardingSaveHelper].
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
+  final Future<void> Function(String? major)? saveMajor;
 
   @override
   State<MajorSelectionScreen> createState() => _MajorSelectionScreenState();
@@ -85,44 +95,76 @@ class _MajorSelectionScreenState extends State<MajorSelectionScreen> {
   MajorType? _selectedMajor;
   final StorageService _storageService = StorageService();
   final UserService _userService = UserService();
-  bool _isSavingOnExit = false;
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
   bool _isNavigating = false;
+
+  /// The major this screen loaded or last saved. Leaving with the same value
+  /// writes nothing, so a selection that has not been loaded yet cannot clear
+  /// the stored one.
+  MajorType? _baselineMajor;
+  late final Future<void> _existingLoad;
+
+  bool get _hasUnsavedChanges => _selectedMajor != _baselineMajor;
 
   @override
   void initState() {
     super.initState();
-    _loadExistingMajor();
+    _existingLoad = _loadExistingMajor();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingMajor() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) return;
-    final data = await _userService.getUserProfile(kakaoUserId);
+    final Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      logCaughtError('MajorLoad', error, stackTrace);
+      return;
+    }
     if (!mounted || data == null) return;
     final onboarding = data['onboarding'];
     if (onboarding is! Map) return;
     final majorStr = onboarding['major']?.toString();
-    if (majorStr != null && majorStr.isNotEmpty) {
-      try {
-        _selectedMajor = MajorType.values.firstWhere((v) => v.name == majorStr);
-      } catch (_) {}
-      if (mounted) setState(() {});
+    if (majorStr == null || majorStr.isEmpty) return;
+    MajorType? stored;
+    for (final value in MajorType.values) {
+      if (value.name == majorStr) stored = value;
     }
+    if (stored == null) return;
+    // A major picked while the read was in flight is newer than the stored
+    // one.
+    if (_hasUnsavedChanges) return;
+    setState(() {
+      _selectedMajor = stored;
+      _baselineMajor = stored;
+    });
   }
 
-  Future<void> _saveCurrentMajor() async {
-    if (_isSavingOnExit) return;
-    _isSavingOnExit = true;
-    try {
-      await OnboardingSaveHelper.saveMajor(_selectedMajor?.name);
-    } finally {
-      _isSavingOnExit = false;
-    }
+  Future<OnboardingStepSaveOutcome> _saveCurrentMajor() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final major = _selectedMajor;
+      await (widget.saveMajor ?? OnboardingSaveHelper.saveMajor)(major?.name);
+      _baselineMajor = major;
+    }, tag: 'MajorSave');
   }
 
   Future<void> _handleBack() async {
-    await _saveCurrentMajor();
-    if (!mounted) return;
+    if (_saveGuard.inFlight) return;
+    if (_hasUnsavedChanges) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentMajor,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
     if (widget.onBack != null) {
       widget.onBack!();
     } else {
@@ -131,7 +173,7 @@ class _MajorSelectionScreenState extends State<MajorSelectionScreen> {
   }
 
   Future<void> _handleMajorSelected(MajorType major) async {
-    if (_isNavigating) return;
+    if (_isNavigating || _saveGuard.inFlight) return;
 
     HapticFeedback.selectionClick();
     setState(() {
@@ -139,22 +181,24 @@ class _MajorSelectionScreenState extends State<MajorSelectionScreen> {
       _isNavigating = true;
     });
 
-    try {
-      await _saveCurrentMajor();
-      if (!mounted) return;
-
-      if (widget.onNext != null) {
-        widget.onNext!.call(_selectedMajor);
-      } else {
-        Navigator.of(context).pushNamed(
-          RouteNames.onboardingDepartment,
-          arguments: {'major': major.name},
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isNavigating = false);
-      }
+    final outcome = await _saveCurrentMajor();
+    if (!mounted) return;
+    setState(() => _isNavigating = false);
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        if (widget.onNext != null) {
+          widget.onNext!.call(major);
+        } else {
+          Navigator.of(context).pushNamed(
+            RouteNames.onboardingDepartment,
+            arguments: {'major': major.name},
+          );
+        }
     }
   }
 

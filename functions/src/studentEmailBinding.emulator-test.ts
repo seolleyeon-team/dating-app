@@ -26,6 +26,9 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
   );
 }
 
+// RES-02: the binding claim consults the sanction identity registry and fails
+// closed without its key (read at call time).
+process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-test-sanction-key-0123456789abcdef";
 import { createCompleteStudentEmailLinkFunction } from "./emailLinkCompletion";
 
 initializeApp({ projectId: process.env.GCLOUD_PROJECT ?? "demo-p01-binding" });

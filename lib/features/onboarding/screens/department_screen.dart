@@ -9,6 +9,9 @@ import '../../../router/route_names.dart';
 import '../../../services/onboarding_save_helper.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../../shared/utils/safe_catch.dart';
+import '../services/onboarding_step_save_guard.dart';
+import '../widgets/onboarding_save_failure.dart';
 
 class _AppColors {
   static const Color primary = Color(0xFFEF3976);
@@ -37,7 +40,14 @@ class DepartmentScreen extends StatefulWidget {
     this.initialMajor,
     this.onBack,
     this.onNext,
+    @visibleForTesting this.loadProfile,
+    @visibleForTesting this.saveDepartment,
   });
+
+  /// Test seams. Production reads the user document through [UserService] and
+  /// saves through [OnboardingSaveHelper].
+  final Future<Map<String, dynamic>?> Function()? loadProfile;
+  final Future<void> Function(String department)? saveDepartment;
 
   @override
   State<DepartmentScreen> createState() => _DepartmentScreenState();
@@ -50,7 +60,14 @@ class _DepartmentScreenState extends State<DepartmentScreen> {
   String? _selectedMajor;
   String? _selectedDepartment;
   bool _isLoading = true;
-  bool _isSavingOnExit = false;
+  final OnboardingStepSaveGuard _saveGuard = OnboardingStepSaveGuard();
+
+  /// The department this screen loaded or last saved. Leaving with the same
+  /// value writes nothing.
+  String? _baselineDepartment;
+  late final Future<void> _existingLoad;
+
+  bool get _hasUnsavedChanges => _selectedDepartment != _baselineDepartment;
 
   List<String> get _departments {
     return YonseiDepartments.departmentsFor(_selectedMajor);
@@ -69,17 +86,25 @@ class _DepartmentScreenState extends State<DepartmentScreen> {
       _selectedMajor = widget.initialMajor;
       _isLoading = false;
     }
-    _loadExistingSelection();
+    _existingLoad = _loadExistingSelection();
+  }
+
+  Future<Map<String, dynamic>?> _readProfile() async {
+    final loadProfile = widget.loadProfile;
+    if (loadProfile != null) return loadProfile();
+    final kakaoUserId = await _storageService.getKakaoUserId();
+    if (kakaoUserId == null || kakaoUserId.isEmpty) return null;
+    return _userService.getUserProfile(kakaoUserId);
   }
 
   Future<void> _loadExistingSelection() async {
-    final kakaoUserId = await _storageService.getKakaoUserId();
-    if (kakaoUserId == null || kakaoUserId.isEmpty) {
-      if (mounted) setState(() => _isLoading = false);
-      return;
+    Map<String, dynamic>? data;
+    try {
+      data = await _readProfile();
+    } catch (error, stackTrace) {
+      // A failed read must not leave the spinner up for good.
+      logCaughtError('DepartmentLoad', error, stackTrace);
     }
-
-    final data = await _userService.getUserProfile(kakaoUserId);
     if (!mounted) return;
 
     final onboarding = data?['onboarding'];
@@ -95,28 +120,43 @@ class _DepartmentScreenState extends State<DepartmentScreen> {
     final department = onboarding['department']?.toString();
     final departments = YonseiDepartments.departmentsFor(resolvedMajor);
 
+    // A department picked while the read was in flight is newer than the
+    // stored one.
+    final keepPicked =
+        _hasUnsavedChanges && departments.contains(_selectedDepartment);
+    final stored = departments.contains(department) ? department : null;
     setState(() {
       _selectedMajor = resolvedMajor;
-      _selectedDepartment = departments.contains(department)
-          ? department
-          : null;
+      if (!keepPicked) {
+        _selectedDepartment = stored;
+        _baselineDepartment = stored;
+      }
       _isLoading = false;
     });
   }
 
-  Future<void> _saveCurrentDepartment() async {
-    if (_isSavingOnExit || _selectedDepartment == null) return;
-    _isSavingOnExit = true;
-    try {
-      await OnboardingSaveHelper.saveDepartment(_selectedDepartment!.trim());
-    } finally {
-      _isSavingOnExit = false;
-    }
+  Future<OnboardingStepSaveOutcome> _saveCurrentDepartment() {
+    return _saveGuard.run(() async {
+      await _existingLoad;
+      final department = _selectedDepartment;
+      // Nothing is selected: there is nothing to write (and nothing to clear).
+      if (department == null) return;
+      await (widget.saveDepartment ?? OnboardingSaveHelper.saveDepartment)(
+        department.trim(),
+      );
+      _baselineDepartment = department;
+    }, tag: 'DepartmentSave');
   }
 
   Future<void> _handleBack() async {
-    await _saveCurrentDepartment();
-    if (!mounted) return;
+    if (_saveGuard.inFlight) return;
+    if (_hasUnsavedChanges && _selectedDepartment != null) {
+      final exit = await saveOnboardingStepBeforeLeaving(
+        this,
+        _saveCurrentDepartment,
+      );
+      if (exit == OnboardingStepExit.stay || !mounted) return;
+    }
 
     if (widget.onBack != null) {
       widget.onBack!();
@@ -153,13 +193,24 @@ class _DepartmentScreenState extends State<DepartmentScreen> {
     }
 
     HapticFeedback.mediumImpact();
-    await _saveCurrentDepartment();
+    final outcome = await _saveCurrentDepartment();
     if (!mounted) return;
-
-    if (widget.onNext != null) {
-      widget.onNext!.call(_selectedDepartment!.trim());
-    } else {
-      Navigator.of(context).pushNamed(RouteNames.onboardingPhoto);
+    switch (outcome) {
+      case OnboardingStepSaveOutcome.alreadyRunning:
+        return;
+      case OnboardingStepSaveOutcome.failed:
+        await showOnboardingSaveFailure(context);
+        return;
+      case OnboardingStepSaveOutcome.saved:
+        final saved = _baselineDepartment;
+        // The read replaced the selection with "none": nothing was saved,
+        // so stay and let the user pick.
+        if (saved == null) return;
+        if (widget.onNext != null) {
+          widget.onNext!.call(saved.trim());
+        } else {
+          Navigator.of(context).pushNamed(RouteNames.onboardingPhoto);
+        }
     }
   }
 

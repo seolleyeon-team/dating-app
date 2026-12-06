@@ -227,19 +227,14 @@ void main() {
   });
 
   group('activation 판정 규칙', () {
-    test('정확히 boolean true 일 때만 ON 이다', () {
-      expect(
-        CampusLifeZoneRepairService.enforcedFromConfig(<String, dynamic>{
-          'campusLifeZoneEnforced': true,
-        }),
-        isTrue,
-      );
-      for (final loose in <dynamic>['true', 1, 'ON', false, null]) {
+    // AUD-26: 정책이 flag 가 아니게 됐다 (이전: 정확히 boolean true 일 때만 ON).
+    test('어떤 config 값으로도 꺼지지 않는다', () {
+      for (final value in <dynamic>[true, 'true', 1, 'ON', false, null]) {
         expect(
           CampusLifeZoneRepairService.enforcedFromConfig(<String, dynamic>{
-            'campusLifeZoneEnforced': loose,
+            'campusLifeZoneEnforced': value,
           }),
-          isFalse,
+          isTrue,
         );
       }
     });

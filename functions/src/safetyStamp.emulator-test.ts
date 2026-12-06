@@ -27,6 +27,8 @@ if (getApps().length === 0) {
 }
 
 import { submitSafetyStamp } from "./safetyStamp";
+import { createSeasonMeetingReportNoShowFunction } from "./seasonMeetingOperations";
+import { reconcileSeasonScheduleLock } from "./seasonMeetingScheduleLock";
 
 type Runnable = { run: (request: unknown) => Promise<unknown> };
 type StampResult = { ok: true; alreadyStamped: boolean; phase: string; phaseCompleted: boolean };
@@ -262,4 +264,172 @@ test("NEW-24: a suspended, banned or withdrawn participant cannot stamp, even in
     (await failure(stamp(B, { roomId: p.roomId, promiseId: p.promiseId, phase: "meetup" }))).code,
     "failed-precondition",
   );
+});
+
+// ---------------------------------------------------------------------------
+// RES-06 follow-up — season meeting, replacement pending.
+//
+// A re-request puts the promise back to `requested` with the proposed time
+// while the server lock keeps the confirmed (active) schedule, and a no-show
+// report is judged against that active schedule. Without the active-lock
+// stamp path an attendee who really arrived could not check in (B-12 refuses
+// a stamp on an unconfirmed promise) and could then be reported.
+// ---------------------------------------------------------------------------
+const noShowFn = createSeasonMeetingReportNoShowFunction(
+  getFirestore(),
+  async (auth) => ({ userId: auth?.uid ?? "" }),
+) as unknown as Runnable;
+const reportNoShow = (reporter: string, meetingId: string, accusedUid: string) =>
+  noShowFn.run({ data: { meetingId, accusedUid }, auth: { uid: reporter, token: {} }, rawRequest: {} });
+
+/**
+ * A season meeting whose schedule (activeStartMs) the server observed an hour
+ * before it, and whose promise is then moved to `status` with a proposed time.
+ */
+async function seedSeasonPending(params: {
+  activeOffsetMs: number;
+  status?: string;
+  proposedOffsetMs?: number;
+  withLock?: boolean;
+}) {
+  const matchId = fresh("sm");
+  const roomId = `season_${matchId}`;
+  const promiseId = fresh("sp");
+  const left = [fresh("sl"), fresh("sl"), fresh("sl")];
+  const right = [fresh("sr"), fresh("sr"), fresh("sr")];
+  const all = [...left, ...right].sort();
+  await Promise.all([...all, OUTSIDER].map((uid) => db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production" })));
+  await db.collection("eventThreeVsThreeMatches").doc(matchId).set({
+    leftMemberUids: left, rightMemberUids: right, participantUids: all,
+    eventType: "season_meeting", seasonPhase: "matched", chatRoomId: roomId, status: "active",
+  });
+  const room = db.collection("chat_rooms").doc(roomId);
+  await room.set({ roomId, participantIds: all, activePromise: { promiseId, status: "confirmed" } });
+  const ref = room.collection("promises").doc(promiseId);
+  const activeStartMs = Date.now() + params.activeOffsetMs;
+  const lockRef = db.collection("eventThreeVsThreeMatches").doc(matchId).collection("serverState").doc("schedule");
+  if (params.withLock !== false) {
+    // confirmed first: the trigger observes it ...
+    await ref.set({ promiseId, requestedBy: left[0], requestedTo: right[0], status: "confirmed", dateTime: Timestamp.fromMillis(activeStartMs), place: "신촌" });
+    assert.equal(await reconcileSeasonScheduleLock(db, roomId, promiseId), "observed");
+    // ... an hour before the meeting (the server clock cannot be moved in a test)
+    await lockRef.update({ observedAt: Timestamp.fromMillis(activeStartMs - HOUR) });
+  }
+  // then one party re-requests: the SAME document now carries the proposed time
+  const status = params.status ?? "requested";
+  await ref.set({
+    promiseId, requestedBy: right[0], requestedTo: left[0], status,
+    dateTime: Timestamp.fromMillis(Date.now() + (params.proposedOffsetMs ?? 3 * DAY)), place: "신촌",
+  }, { merge: true });
+  if (params.withLock !== false) {
+    await reconcileSeasonScheduleLock(db, roomId, promiseId, { beforeStatus: "confirmed", afterStatus: "requested", afterUpdateTimeMicros: Number.MAX_SAFE_INTEGER });
+    if (status !== "requested") {
+      await reconcileSeasonScheduleLock(db, roomId, promiseId, { beforeStatus: "requested", afterStatus: status, afterUpdateTimeMicros: Number.MAX_SAFE_INTEGER });
+    }
+    assert.equal((await lockRef.get()).get("meetupStartAtMs"), activeStartMs, "the active schedule is still in force");
+  }
+  return { matchId, roomId, promiseId, left, right, all, ref, room, lockRef, activeStartMs };
+}
+
+test("RES-06: during a pending replacement an attendee can stamp arrival for the ACTIVE time, and cannot then be reported", async () => {
+  // the meeting started 20 minutes ago; a replacement for +3 days is pending
+  const s = await seedSeasonPending({ activeOffsetMs: -20 * MINUTE });
+  const attendee = s.left[1];
+  const absent = s.right[2];
+
+  const result = await stamp(attendee, { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" });
+  assert.equal(result.ok, true);
+  assert.equal(result.alreadyStamped, false);
+  assert.equal(result.phaseCompleted, false);
+  const after = (await s.ref.get()).data() ?? {};
+  assert.equal(after.status, "requested", "the promise is not advanced by a stamp");
+  assert.deepEqual((after.safetyStamp as Record<string, unknown>).meetupStampedUserIds, [attendee]);
+  assert.equal((after.safetyStamp as Record<string, unknown>).stampedForDateTimeMs, s.activeStartMs, "recorded for the active time, not the proposed one");
+  assert.equal((await s.lockRef.get()).get("meetupStartAtMs"), s.activeStartMs);
+  // retry: same answer, no double count
+  assert.equal((await stamp(attendee, { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" })).alreadyStamped, true);
+
+  // the attendee who stamped cannot be reported ...
+  await assert.rejects(
+    reportNoShow(s.left[0], s.matchId, attendee),
+    (e: { code?: string; message?: string }) => e.code === "failed-precondition" && /accused_checked_in/.test(e.message ?? ""),
+  );
+  // ... and a report against somebody who did not come still works
+  const report = (await reportNoShow(attendee, s.matchId, absent)) as Record<string, unknown>;
+  assert.equal(report.status, "no_show_reported");
+});
+
+test("RES-06: the stamp window follows the server lock, never the proposed time", async () => {
+  // active schedule in 3 days; the re-request proposes "right now"
+  const future = await seedSeasonPending({ activeOffsetMs: 3 * DAY, proposedOffsetMs: 0 });
+  assert.deepEqual(
+    await failure(stamp(future.left[0], { roomId: future.roomId, promiseId: future.promiseId, phase: "meetup" })),
+    { code: "failed-precondition", reason: "too_early" },
+  );
+  // active schedule ended more than an hour ago; proposed time is now
+  const past = await seedSeasonPending({ activeOffsetMs: -(HOUR + 10 * MINUTE), proposedOffsetMs: 0 });
+  assert.deepEqual(
+    await failure(stamp(past.left[0], { roomId: past.roomId, promiseId: past.promiseId, phase: "meetup" })),
+    { code: "failed-precondition", reason: "too_late" },
+  );
+  assert.equal(((await past.ref.get()).data() ?? {}).safetyStamp, undefined, "nothing is written");
+});
+
+test("RES-06: a requested season promise that was never confirmed (no lock) accepts no stamp; goodbye and outsiders stay refused", async () => {
+  const never = await seedSeasonPending({ activeOffsetMs: -5 * MINUTE, withLock: false });
+  assert.equal((await failure(stamp(never.left[0], { roomId: never.roomId, promiseId: never.promiseId, phase: "meetup" }))).code, "failed-precondition");
+  assert.equal(((await never.ref.get()).data() ?? {}).safetyStamp, undefined);
+
+  const s = await seedSeasonPending({ activeOffsetMs: -5 * MINUTE });
+  assert.equal((await failure(stamp(s.left[0], { roomId: s.roomId, promiseId: s.promiseId, phase: "goodbye" }))).code, "failed-precondition");
+  assert.equal((await failure(stamp(OUTSIDER, { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" }))).code, "permission-denied");
+  // a lock that names another promise authorises nothing for this one
+  await s.lockRef.update({ promiseId: "some_other_promise" });
+  assert.equal((await failure(stamp(s.left[0], { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" }))).code, "failed-precondition");
+});
+
+test("RES-06: a rejected or withdrawn replacement keeps the active schedule stampable; everyone arriving completes the check-in without advancing the promise", async () => {
+  for (const status of ["rejected", "cancelled"]) {
+    const s = await seedSeasonPending({ activeOffsetMs: -20 * MINUTE, status });
+    // the room no longer points at the ended promise
+    await s.room.update({ activePromise: null });
+    const result = await stamp(s.right[1], { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" });
+    assert.equal(result.ok, true, status);
+    assert.equal(((await s.ref.get()).data() ?? {}).status, status);
+    assert.equal((await s.room.get()).get("activePromise"), null, "a mirror of another state is not rewritten");
+    await assert.rejects(
+      reportNoShow(s.left[0], s.matchId, s.right[1]),
+      (e: { message?: string }) => /accused_checked_in/.test(e.message ?? ""),
+    );
+  }
+
+  const all = await seedSeasonPending({ activeOffsetMs: -20 * MINUTE });
+  let last: StampResult | null = null;
+  for (const uid of all.all) last = await stamp(uid, { roomId: all.roomId, promiseId: all.promiseId, phase: "meetup" });
+  assert.equal(last?.phaseCompleted, true);
+  const done = (await all.ref.get()).data() ?? {};
+  assert.equal(done.status, "requested", "not advanced to in_progress: it is not confirmed");
+  assert.equal(done.meetupCompletedAt, undefined);
+  assert.ok((done.safetyStamp as Record<string, unknown>).meetupCompletedAt, "completion is recorded on the stamp for the active time");
+  await assert.rejects(
+    reportNoShow(all.left[0], all.matchId, all.right[0]),
+    (e: { message?: string }) => /everyone_checked_in/.test(e.message ?? ""),
+  );
+});
+
+test("RES-06: a confirmed season promise and an ordinary promise are unchanged by the lock path", async () => {
+  // season room, promise still confirmed: B-12 on the promise's own time
+  const s = await seedSeasonPending({ activeOffsetMs: -5 * MINUTE });
+  await s.ref.set({ status: "confirmed", dateTime: Timestamp.fromMillis(s.activeStartMs) }, { merge: true });
+  const ok = await stamp(s.left[0], { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" });
+  assert.equal(ok.ok, true);
+  const confirmed = (await s.ref.get()).data() ?? {};
+  assert.equal(confirmed.status, "confirmed");
+  assert.equal((confirmed.safetyStamp as Record<string, unknown>).stampedForDateTimeMs, s.activeStartMs);
+  // ordinary room: a requested promise is refused even if a look-alike lock exists
+  const ordinary = await seedPromise({ startOffsetMs: -5 * MINUTE, status: "requested" });
+  await db.collection("eventThreeVsThreeMatches").doc(ordinary.roomId).collection("serverState").doc("schedule")
+    .set({ promiseId: ordinary.promiseId, meetupStartAtMs: Date.now() - 5 * MINUTE, observedAt: Timestamp.fromMillis(Date.now() - HOUR), version: 1 });
+  assert.equal((await failure(stamp(A, { roomId: ordinary.roomId, promiseId: ordinary.promiseId, phase: "meetup" }))).code, "failed-precondition");
+  assert.equal(((await ordinary.ref.get()).data() ?? {}).safetyStamp, undefined);
 });

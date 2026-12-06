@@ -10,6 +10,7 @@
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
+import '../../../shared/widgets/sized_network_image.dart';
 
 // =============================================================================
 // 색상 상수
@@ -139,7 +140,7 @@ class _HeroSection extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Image.network(
+                  SizedNetworkImage(
                     imageUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
@@ -478,7 +479,7 @@ class _LocationSection extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Image.network(
+                  SizedNetworkImage(
                     mapImageUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) =>

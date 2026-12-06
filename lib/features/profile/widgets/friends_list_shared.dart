@@ -7,6 +7,7 @@ import '../../../core/constants/app_colors.dart';
 import '../../../router/route_names.dart';
 import '../../../services/friend_service.dart';
 import '../../../shared/utils/image_decode_size.dart';
+import '../../../shared/utils/keyed_stream.dart';
 import '../../matching/models/profile_card_args.dart';
 
 /// 친구 목록 / 친구 피커 공통 색상
@@ -22,7 +23,7 @@ class FriendsListSharedColors {
 
 enum FriendsListStreamMode { browse, picker }
 
-class FriendsListStreamBody extends StatelessWidget {
+class FriendsListStreamBody extends StatefulWidget {
   final String currentUserId;
   final FriendService friendService;
   final FriendsListStreamMode mode;
@@ -66,97 +67,117 @@ class FriendsListStreamBody extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) {
-    // One live stream over the canonical friend edges (users/{uid}/friends),
-    // hydrated by FriendService. An accepted invite shows up here without a
-    // restart, on both sides of the friendship.
-    return StreamBuilder<List<FriendListItem>>(
-      stream: friendService.watchFriendItems(currentUserId),
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          if (emptyOnPermissionDeniedWhenNoFriendsHint &&
-              _isPermissionError(snapshot.error) &&
-              friendCountHint <= 0) {
-            return const FriendsListEmptyMessage(
+  State<FriendsListStreamBody> createState() => _FriendsListStreamBodyState();
+
+  Widget _buildSnapshot(
+    BuildContext context,
+    AsyncSnapshot<List<FriendListItem>> snapshot,
+  ) {
+    if (snapshot.hasError) {
+      if (emptyOnPermissionDeniedWhenNoFriendsHint &&
+          _isPermissionError(snapshot.error) &&
+          friendCountHint <= 0) {
+        return const FriendsListEmptyMessage(
+          icon: CupertinoIcons.person_2,
+          title: '아직 추가된 친구가 없어요',
+          subtitle: '친구 초대 링크를 보내 설레연 친구를 만들어보세요',
+        );
+      }
+      return FriendsListEmptyMessage(
+        icon: CupertinoIcons.exclamationmark_triangle,
+        title: '친구 목록을 불러오지 못했어요',
+        subtitle: _isPermissionError(snapshot.error)
+            ? '학교 이메일 인증이 완료된 계정으로 다시 로그인해주세요'
+            : '잠시 후 다시 시도해주세요',
+      );
+    }
+    if (!snapshot.hasData) {
+      return const Center(child: CupertinoActivityIndicator());
+    }
+    final all = snapshot.data!;
+    if (all.isEmpty) {
+      return const FriendsListEmptyMessage(
+        icon: CupertinoIcons.person_2,
+        title: '아직 추가된 친구가 없어요',
+        subtitle: '친구 초대 링크를 보내 설레연 친구를 만들어보세요',
+      );
+    }
+
+    final isPicker = mode == FriendsListStreamMode.picker;
+    final friends = all
+        .where((f) => !excludedFriendUserIds.contains(f.friendUserId))
+        .toList();
+    if (friends.isEmpty) {
+      return isPicker
+          ? const FriendsListEmptyMessage(
+              icon: CupertinoIcons.person_crop_circle_badge_xmark,
+              title: '선택할 수 있는 친구가 없어요',
+              subtitle: '팀에 포함되지 않은 친구만 여기에서 고를 수 있어요',
+            )
+          : const FriendsListEmptyMessage(
               icon: CupertinoIcons.person_2,
               title: '아직 추가된 친구가 없어요',
               subtitle: '친구 초대 링크를 보내 설레연 친구를 만들어보세요',
             );
-          }
-          return FriendsListEmptyMessage(
-            icon: CupertinoIcons.exclamationmark_triangle,
-            title: '친구 목록을 불러오지 못했어요',
-            subtitle: _isPermissionError(snapshot.error)
-                ? '학교 이메일 인증이 완료된 계정으로 다시 로그인해주세요'
-                : '잠시 후 다시 시도해주세요',
-          );
-        }
-        if (!snapshot.hasData) {
-          return const Center(child: CupertinoActivityIndicator());
-        }
-        final all = snapshot.data!;
-        if (all.isEmpty) {
-          return const FriendsListEmptyMessage(
-            icon: CupertinoIcons.person_2,
-            title: '아직 추가된 친구가 없어요',
-            subtitle: '친구 초대 링크를 보내 설레연 친구를 만들어보세요',
-          );
-        }
+    }
 
-        final isPicker = mode == FriendsListStreamMode.picker;
-        final friends = all
-            .where((f) => !excludedFriendUserIds.contains(f.friendUserId))
-            .toList();
-        if (friends.isEmpty) {
-          return isPicker
-              ? const FriendsListEmptyMessage(
-                  icon: CupertinoIcons.person_crop_circle_badge_xmark,
-                  title: '선택할 수 있는 친구가 없어요',
-                  subtitle: '팀에 포함되지 않은 친구만 여기에서 고를 수 있어요',
-                )
-              : const FriendsListEmptyMessage(
-                  icon: CupertinoIcons.person_2,
-                  title: '아직 추가된 친구가 없어요',
-                  subtitle: '친구 초대 링크를 보내 설레연 친구를 만들어보세요',
-                );
-        }
+    return ListView.separated(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+      itemCount: friends.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 12),
+      itemBuilder: (context, index) {
+        final item = friends[index];
+        final addedAtText = formatAddedAt(item.createdAt);
+        final selected = selectedFriendUserIds.contains(item.friendUserId);
+        final atPickLimit =
+            isPicker &&
+            pickerMaxAdditionalSelections >= 0 &&
+            !selected &&
+            pickerSelectedCount >= pickerMaxAdditionalSelections;
+        final disabled =
+            disabledFriendUserIds.contains(item.friendUserId) || atPickLimit;
 
-        return ListView.separated(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-          itemCount: friends.length,
-          separatorBuilder: (_, __) => const SizedBox(height: 12),
-          itemBuilder: (context, index) {
-            final item = friends[index];
-            final addedAtText = formatAddedAt(item.createdAt);
-            final selected = selectedFriendUserIds.contains(item.friendUserId);
-            final atPickLimit =
-                isPicker &&
-                pickerMaxAdditionalSelections >= 0 &&
-                !selected &&
-                pickerSelectedCount >= pickerMaxAdditionalSelections;
-            final disabled =
-                disabledFriendUserIds.contains(item.friendUserId) ||
-                atPickLimit;
-
-            return FriendListTileWidget(
-              key: ValueKey('friend_tile_${item.friendUserId}'),
-              item: item,
-              addedAtText: addedAtText,
-              mode: mode,
-              selected: selected,
-              disabled: disabled,
-              onTap: () {
-                if (isPicker) {
-                  if (disabled) return;
-                  onPickerToggle?.call(item, !selected);
-                } else {
-                  onBrowseTap?.call(item);
-                }
-              },
-            );
+        return FriendListTileWidget(
+          key: ValueKey('friend_tile_${item.friendUserId}'),
+          item: item,
+          addedAtText: addedAtText,
+          mode: mode,
+          selected: selected,
+          disabled: disabled,
+          onTap: () {
+            if (isPicker) {
+              if (disabled) return;
+              onPickerToggle?.call(item, !selected);
+            } else {
+              onBrowseTap?.call(item);
+            }
           },
         );
       },
+    );
+  }
+}
+
+class _FriendsListStreamBodyState extends State<FriendsListStreamBody> {
+  // The pickers rebuild this widget on every selection. Each new listener
+  // would re-read the friend edges and hydrate every friend again, so the
+  // listener follows the user (and the service) only.
+  final _itemsStream =
+      KeyedStream<(FriendService, String), List<FriendListItem>>();
+
+  @override
+  Widget build(BuildContext context) {
+    final service = widget.friendService;
+    final userId = widget.currentUserId;
+    // One live stream over the canonical friend edges (users/{uid}/friends),
+    // hydrated by FriendService. An accepted invite shows up here without a
+    // restart, on both sides of the friendship.
+    return StreamBuilder<List<FriendListItem>>(
+      stream: _itemsStream.of((
+        service,
+        userId,
+      ), () => service.watchFriendItems(userId)),
+      builder: widget._buildSnapshot,
     );
   }
 }

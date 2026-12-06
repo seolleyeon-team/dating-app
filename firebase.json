@@ -28,7 +28,9 @@
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
-        "*.local"
+        "*.local",
+        ".env",
+        ".env.*"
       ],
       "source": "functions",
       "predeploy": [

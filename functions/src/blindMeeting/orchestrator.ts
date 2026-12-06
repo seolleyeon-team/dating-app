@@ -41,6 +41,18 @@ import { CURRENT_MATCHING_CONFIG } from "./matchingConfig";
 import { confirmLegacyAwaitingAcceptanceMeeting } from "./legacyAcceptance";
 import { openGroupChatForConfirmedMeeting } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
+import { dissolveBlindMeetingPartyForWithdrawnMembers } from "./party";
+import {
+  BLIND_MEETING_LIFECYCLE_TICK_LIMITS,
+  BLIND_MEETING_MATCHING_TICK_LIMITS,
+} from "./runtime";
+import {
+  TickCheckpoints,
+  UNLIMITED_TICK_BUDGET,
+  runPagedStep,
+  type TickBudget,
+} from "./tickRuntime";
+import { formatDateKey, kstDayOf, selectableDateKeys } from "./types";
 import {
   BlindMeetingPolicy,
   resolveCancellation,
@@ -71,8 +83,10 @@ import {
   loadMeeting,
   readApplicationDoc,
   readMeetingDoc,
+  claimSettlementStats,
   loadOpenApplications,
-  loadOpenDateKeys,
+  loadOpenApplicationsPage,
+  reloadWaitingApplications,
   loadParticipants,
   loadPolicy,
   loadRecentNoShowCount,
@@ -165,12 +179,41 @@ function poolForAlcoholMode(pool: Candidate[], alcoholFree: boolean): Candidate[
  * 후보가 부족하면 음주 사용자로 자동 대체하지 않는다.
  */
 export async function runMatchingForDate(dateKey: string): Promise<string[]> {
-  if (!isValidDateKey(dateKey)) return [];
+  return (await runMatchingForDatePage(dateKey)).createdMeetingIds;
+}
+
+type MatchingDateResult = {
+  createdMeetingIds: string[];
+  /** More waiting applications for this date than one run's pool holds. */
+  truncated: boolean;
+  /** Where the next run's pool for this date starts (null: from the beginning). */
+  lastUserId: string | null;
+};
+
+/**
+ * runMatchingForDate over one bounded pool (RES-08). `startAfterUserId` is the
+ * `lastUserId` of the previous run for a date that has more waiting
+ * applications than `maxApplications`.
+ */
+async function runMatchingForDatePage(
+  dateKey: string,
+  options: {
+    maxApplications?: number;
+    startAfterUserId?: string | null;
+    policy?: BlindMeetingPolicy;
+  } = {}
+): Promise<MatchingDateResult> {
+  const nothing: MatchingDateResult = {
+    createdMeetingIds: [],
+    truncated: false,
+    lastUserId: null,
+  };
+  if (!isValidDateKey(dateKey)) return nothing;
   // open 신청서에 남아 있는 지난 날짜(및 ops 재매칭의 과거 matchedDateKey)로는
   // 미팅을 만들지 않는다. isPastDateKey 참고.
-  if (isPastDateKey(dateKey, Date.now())) return [];
+  if (isPastDateKey(dateKey, Date.now())) return nothing;
 
-  const policy = await loadPolicy();
+  const policy = options.policy ?? (await loadPolicy());
   // 생활권 hard filter 의 rollout activation. OFF 면 생활권 조건만 비활성이고
   // DNA/가용일/차단/안전 등 나머지 조건은 전부 그대로 적용된다.
   const activation = await loadCampusLifeZoneActivation(db());
@@ -184,13 +227,19 @@ export async function runMatchingForDate(dateKey: string): Promise<string[]> {
       campusLifeZoneActivationState: "unknown",
       dateKey,
     });
-    return [];
+    return nothing;
   }
   const campusLifeZoneEnforced = activation.state === "enforced";
-  const applications = await loadOpenApplications(dateKey);
+  const page = await loadOpenApplicationsPage(dateKey, {
+    limit: options.maxApplications,
+    startAfterUserId: options.startAfterUserId,
+    policy,
+  });
+  const applications = page.applications;
+  const paging = { truncated: page.truncated, lastUserId: page.lastUserId };
   if (applications.length < 6) {
     await markStage(applications, "searchingCandidates");
-    return [];
+    return { createdMeetingIds: [], ...paging };
   }
 
   const pool = await buildCandidatePool(applications, policy);
@@ -249,8 +298,9 @@ export async function runMatchingForDate(dateKey: string): Promise<string[]> {
     }
   }
 
-  // 아직 매칭되지 않은 신청자의 단계를 갱신한다.
-  const stillOpen = await loadOpenApplications(dateKey);
+  // 아직 매칭되지 않은 신청자의 단계를 갱신한다. RES-08: only the pool that
+  // was loaded is re-read (by id), not the whole date again.
+  const stillOpen = await reloadWaitingApplications(dateKey, applications);
   const stillOpenIds = new Set(stillOpen.map((a) => a.userId));
   const genderByUserId = new Map(pool.map((c) => [c.userId, c.gender]));
   const remainingByGender = splitByGender(
@@ -298,27 +348,122 @@ export async function runMatchingForDate(dateKey: string): Promise<string[]> {
       : "searchingCandidates"
   );
 
-  return createdMeetingIds;
+  return { createdMeetingIds, ...paging };
 }
 
 async function markStage(
   applications: ApplicationDoc[],
   stage: ApplicationDoc["stage"]
 ): Promise<void> {
-  for (const application of applications) {
-    if (application.stage === stage) continue;
-    if (application.stage === "matched") continue;
-    await setApplication(application.userId, { stage });
+  const changed = applications.filter(
+    (application) => application.stage !== stage && application.stage !== "matched"
+  );
+  // RES-08: these were one awaited write after another (hundreds of round
+  // trips for a busy date). The writes are independent single-field merges.
+  for (let i = 0; i < changed.length; i += 20) {
+    await Promise.all(
+      changed
+        .slice(i, i + 20)
+        .map((application) => setApplication(application.userId, { stage }))
+    );
   }
 }
 
+/** Dates a waiting application can still be matched on: today and the selectable window. */
+export function matchingWindowDateKeys(nowMs: number): string[] {
+  return [
+    ...new Set([formatDateKey(kstDayOf(nowMs)), ...selectableDateKeys(nowMs)]),
+  ].sort();
+}
+
+const MATCHING_DATE_STEP = "matching:date";
+const matchingPoolStep = (dateKey: string) => `matching:pool:${dateKey}`;
+
 /** 모든 열린 날짜에 대해 매칭을 시도한다 (스케줄러용) */
-export async function runMatchingForAllDates(): Promise<string[]> {
-  const dateKeys = await loadOpenDateKeys();
+export async function runMatchingForAllDates(
+  options: {
+    budget?: TickBudget;
+    checkpoints?: TickCheckpoints;
+    maxApplicationsPerDate?: number;
+  } = {}
+): Promise<string[]> {
+  const budget = options.budget ?? UNLIMITED_TICK_BUDGET;
+  const checkpoints = options.checkpoints ?? TickCheckpoints.inMemory();
+  // RES-08: the dates come from the calendar, not from a scan of every open
+  // application (which is what collected them before). A requested date is
+  // always inside the selectable window of the day it was chosen, so today
+  // plus the current window covers every date that can still be matched.
+  const dateKeys = matchingWindowDateKeys(Date.now());
+  // Nobody is waiting (the usual state between applications): one read, not
+  // one query per date.
+  const anyWaiting = await db()
+    .collection(BLIND_MEETING_COLLECTIONS.applications)
+    .where("open", "==", true)
+    .limit(1)
+    .get();
+  if (anyWaiting.empty) {
+    checkpoints.set(MATCHING_DATE_STEP, null);
+    return [];
+  }
+  const policy = await loadPolicy();
+  // A run cut by its budget resumes with the date after the last one it
+  // finished; a run that got through all of them starts over.
+  const resumeAfter = checkpoints.get(MATCHING_DATE_STEP)?.id ?? null;
+  const startIndex =
+    resumeAfter == null
+      ? 0
+      : Math.max(0, dateKeys.findIndex((dateKey) => dateKey > resumeAfter));
   const created: string[] = [];
-  for (const dateKey of dateKeys) {
-    const meetingIds = await runMatchingForDate(dateKey);
-    created.push(...meetingIds);
+  let lastFinished: string | null = null;
+  let cut = false;
+  for (const dateKey of dateKeys.slice(startIndex)) {
+    if (budget.exhausted()) {
+      cut = true;
+      break;
+    }
+    try {
+      const result = await runMatchingForDatePage(dateKey, {
+        maxApplications:
+          options.maxApplicationsPerDate ??
+          BLIND_MEETING_MATCHING_TICK_LIMITS.maxApplicationsPerDate,
+        startAfterUserId: checkpoints.get(matchingPoolStep(dateKey))?.id ?? null,
+        policy,
+      });
+      created.push(...result.createdMeetingIds);
+      checkpoints.set(
+        matchingPoolStep(dateKey),
+        result.truncated && result.lastUserId != null
+          ? { id: result.lastUserId }
+          : null
+      );
+    } catch (error) {
+      // One date must not stop the dates after it; it is tried again next run.
+      logger.error("blindMeeting matching failed for one date", { dateKey, error });
+    }
+    lastFinished = dateKey;
+  }
+  checkpoints.set(
+    MATCHING_DATE_STEP,
+    cut && lastFinished != null
+      ? { id: lastFinished }
+      : cut
+        ? checkpoints.get(MATCHING_DATE_STEP)
+        : null
+  );
+  // Pool cursors of dates that left the window are dropped.
+  for (const step of checkpoints.steps()) {
+    if (
+      step.startsWith("matching:pool:") &&
+      !dateKeys.includes(step.slice("matching:pool:".length))
+    ) {
+      checkpoints.set(step, null);
+    }
+  }
+  if (cut) {
+    logger.info("blindMeeting matching cut by its time budget", {
+      finishedThrough: lastFinished,
+      createdMeetings: created.length,
+    });
   }
   return created;
 }
@@ -1487,10 +1632,21 @@ async function finalizeCancellationWithoutReplacement(params: {
   const remaining = meeting.participantIds.filter((id) => id !== params.userId);
 
   // 미팅 시작 전이면 다섯 명 진행 여부를 물어본다.
-  await db()
+  // RES-08: the vote is opened once per vacated seat. Two overlapping runs
+  // that both reach this point must not post the question twice.
+  const meetingRef = db()
     .collection(BLIND_MEETING_COLLECTIONS.meetings)
-    .doc(params.meetingId)
-    .set(
+    .doc(params.meetingId);
+  const opened = await db().runTransaction(async (tx) => {
+    const snap = await tx.get(meetingRef);
+    if (
+      snap.data()?.fivePersonVoteOpen === true &&
+      snap.data()?.fivePersonVacantUserId === params.userId
+    ) {
+      return false;
+    }
+    tx.set(
+      meetingRef,
       {
         fivePersonVoteOpen: true,
         fivePersonVacantUserId: params.userId,
@@ -1498,8 +1654,10 @@ async function finalizeCancellationWithoutReplacement(params: {
       },
       { merge: true }
     );
+    return true;
+  });
 
-  if (meeting.groupChatId) {
+  if (opened && meeting.groupChatId) {
     await appendSystemMessage(
       meeting.groupChatId,
       "참가자 한 분이 참석하지 못했어요.\n다섯 명이서 계속 진행할지 함께 결정해주세요."
@@ -1579,6 +1737,19 @@ export async function settleCancellation(params: {
     extra: {
       cancelledAt: FieldValue.serverTimestamp(),
       settlementOutcome: decision.outcome,
+      // RES-08: open until claimSettlementStats at the end records that the
+      // settlement ran to completion. A no-show settlement that died in
+      // between is picked up again by the lifecycle tick through this marker
+      // (the seat is already `no_show`, so the `confirmed` filter alone would
+      // never retry it). A participant whose settlement was already counted
+      // keeps no marker.
+      ...(settlingParticipant?.settlementCounted === true
+        ? {}
+        : {
+            settlementPending: params.isNoShowWithoutContact
+              ? "no_show"
+              : "cancelled",
+          }),
     },
   });
 
@@ -1647,12 +1818,15 @@ export async function settleCancellation(params: {
       reason: "no_show",
       requiresOpsReview: sanction.requiresOpsReview,
     });
-    await incrementStats(params.userId, { noShowCount: 1 });
-  } else {
-    await incrementStats(params.userId, {
-      earlyCancellationCount: 1,
-    });
   }
+  // RES-08: counted exactly once per (meeting, participant) — see
+  // claimSettlementStats. This was an unconditional increment, so a second
+  // call for the same seat counted the no-show / cancellation twice.
+  await claimSettlementStats({
+    meetingId: params.meetingId,
+    userId: params.userId,
+    counter: decision.appliesRestriction ? "noShowCount" : "earlyCancellationCount",
+  });
 }
 
 /** 다섯 명 진행 여부는 미팅이 시작되기 전에만 물을 수 있다. */
@@ -1798,6 +1972,28 @@ export async function cancelMeeting(
       },
       { merge: true }
     );
+    // RES-10: a party handed back to the queue must still have every declared
+    // member. One that lost a member to account deletion while it was matched
+    // can never be claimed again, so it is dissolved here the way the deletion
+    // cleanup dissolves a party that was not matched yet (remaining members
+    // refunded per the ledger). A party whose members all exist is untouched.
+    try {
+      const dissolution = await dissolveBlindMeetingPartyForWithdrawnMembers(
+        db(),
+        { partyId: partyDoc.id }
+      );
+      if (dissolution.outcome === "dissolved") {
+        logger.info("blindMeeting party dissolved after meeting cancel", {
+          meetingId,
+          withdrawnMembers: dissolution.withdrawnUserIds.length,
+        });
+      }
+    } catch (error) {
+      logger.error("blindMeeting party dissolution check failed", {
+        meetingId,
+        error,
+      });
+    }
   }
 
   // 미팅이 취소되면 예약된 아이스브레이킹 알림도 모두 취소한다.
@@ -2262,29 +2458,35 @@ async function isBlockedEitherWay(a: string, b: string): Promise<boolean> {
  * 이 단계가 없으면 투표하지 않은 그룹은 시간 미확정 상태로 무기한 방치되고,
  * lifecycle 스케줄러(참석 재확인·노쇼·후속)도 시작 시각이 없어 전부 건너뛴다.
  */
-export async function finalizeExpiredScheduleVotes(): Promise<number> {
-  const snap = await db()
-    .collection(BLIND_MEETING_COLLECTIONS.meetings)
-    .where("serverStatus", "==", "chat_open")
-    .where("scheduleVoteDeadlineAt", "<=", Timestamp.now())
-    .get();
-
+export async function finalizeExpiredScheduleVotes(
+  options: { budget?: TickBudget; checkpoints?: TickCheckpoints } = {}
+): Promise<number> {
   let finalized = 0;
-  for (const doc of snap.docs) {
-    const meeting = readMeetingDoc(doc.id, doc.data());
-    if (meeting == null) continue;
-    // 이미 확정된 시간이 있으면 건너뛴다.
-    if (meeting.scheduledStartAtMs != null) continue;
-    try {
+  // RES-08: paged by the deadline (oldest first) on the existing index
+  // (serverStatus, scheduleVoteDeadlineAt) with a per-run cap and a cursor,
+  // instead of one unbounded read. A meeting that fails is logged by the
+  // paged step and met again on a later pass; it does not stop the others.
+  await runPagedStep({
+    step: "scheduleVotes",
+    query: db()
+      .collection(BLIND_MEETING_COLLECTIONS.meetings)
+      .where("serverStatus", "==", "chat_open")
+      .where("scheduleVoteDeadlineAt", "<=", Timestamp.now()),
+    orderField: "scheduleVoteDeadlineAt",
+    pageSize: BLIND_MEETING_LIFECYCLE_TICK_LIMITS.pageSize,
+    maxDocs: BLIND_MEETING_LIFECYCLE_TICK_LIMITS.maxMeetingsPerStep,
+    concurrency: BLIND_MEETING_LIFECYCLE_TICK_LIMITS.concurrency,
+    budget: options.budget ?? UNLIMITED_TICK_BUDGET,
+    checkpoints: options.checkpoints ?? TickCheckpoints.inMemory(),
+    handle: async (doc) => {
+      const meeting = readMeetingDoc(doc.id, doc.data());
+      if (meeting == null) return;
+      // 이미 확정된 시간이 있으면 건너뛴다.
+      if (meeting.scheduledStartAtMs != null) return;
       await maybeConfirmSchedule(meeting.meetingId, { force: true });
       finalized++;
-    } catch (error) {
-      logger.error("blindMeeting schedule auto-confirm failed", {
-        meetingId: meeting.meetingId,
-        error,
-      });
-    }
-  }
+    },
+  });
   return finalized;
 }
 
@@ -2315,13 +2517,27 @@ export async function loadMyMutualMatches(
 // 채팅 lifecycle
 // -----------------------------------------------------------------------------
 
-export async function applyChatLifecycle(meeting: MeetingDoc): Promise<void> {
+export async function applyChatLifecycle(
+  meeting: MeetingDoc,
+  loadedPolicy?: BlindMeetingPolicy
+): Promise<void> {
   if (!meeting.groupChatId) return;
-  const policy = await loadPolicy();
   const completedAt = meeting.raw.completedAt;
   if (!(completedAt instanceof Timestamp)) return;
+  // RES-08: the tick passes the policy it already loaded (this read happened
+  // once per meeting per run).
+  const policy = loadedPolicy ?? (await loadPolicy());
 
   const elapsed = Date.now() - completedAt.toMillis();
+  // RES-08: a room that is already read-only has nothing to do until the
+  // archive time. Without this every read-only meeting was written again
+  // (room + a refused transition) on every run for five days.
+  if (
+    meeting.status === "read_only" &&
+    elapsed < policy.groupChatArchiveAfterMeetingMs
+  ) {
+    return;
+  }
   if (elapsed >= policy.groupChatArchiveAfterMeetingMs) {
     await setGroupChatWritable(meeting.groupChatId, false, "archived");
     await transitionMeetingStatus(meeting.meetingId, "read_only");

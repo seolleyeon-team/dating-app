@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../../../../services/auth_service.dart';
 import '../../../../services/friend_service.dart';
+import '../../../../shared/utils/keyed_stream.dart';
 import '../../../profile/widgets/friends_list_shared.dart';
 import '../../data/blind_meeting_repository.dart';
 import '../../domain/blind_meeting_party.dart';
@@ -11,7 +12,20 @@ import '../../domain/blind_meeting_party.dart';
 class BlindMeetingPartyFriendPickerScreen extends StatefulWidget {
   final String partyId;
 
-  const BlindMeetingPartyFriendPickerScreen({super.key, required this.partyId});
+  // Test seams; production code passes none of them.
+  final BlindMeetingRepository? repository;
+  final AuthService? authService;
+  final FriendService? friendService;
+  final String? Function()? firebaseUid;
+
+  const BlindMeetingPartyFriendPickerScreen({
+    super.key,
+    required this.partyId,
+    this.repository,
+    this.authService,
+    this.friendService,
+    this.firebaseUid,
+  });
 
   @override
   State<BlindMeetingPartyFriendPickerScreen> createState() =>
@@ -20,9 +34,14 @@ class BlindMeetingPartyFriendPickerScreen extends StatefulWidget {
 
 class _BlindMeetingPartyFriendPickerScreenState
     extends State<BlindMeetingPartyFriendPickerScreen> {
-  final _auth = AuthService();
-  final _friends = FriendService();
-  final _repository = BlindMeetingRepository();
+  late final AuthService _auth = widget.authService ?? AuthService();
+  late final FriendService _friends = widget.friendService ?? FriendService();
+  late final BlindMeetingRepository _repository =
+      widget.repository ?? BlindMeetingRepository();
+
+  // Selecting a friend rebuilds this screen; the party listener must not be
+  // reopened by that, only by a different party id.
+  final _partyStream = KeyedStream<String, BlindMeetingParty?>();
 
   String? _userId;
   bool _ready = false;
@@ -41,8 +60,10 @@ class _BlindMeetingPartyFriendPickerScreenState
     final hasSession = userId != null && userId.isNotEmpty
         ? await _auth.ensureCanonicalAppSession()
         : false;
-    final canRead =
-        hasSession && FirebaseAuth.instance.currentUser?.uid == userId;
+    final firebaseUid = widget.firebaseUid != null
+        ? widget.firebaseUid!()
+        : FirebaseAuth.instance.currentUser?.uid;
+    final canRead = hasSession && firebaseUid == userId;
     if (!mounted) return;
     setState(() {
       _userId = userId;
@@ -103,7 +124,10 @@ class _BlindMeetingPartyFriendPickerScreenState
           : !_canRead || _userId == null
           ? const Center(child: Text('학교 이메일 인증이 완료된 계정에서 친구를 초대할 수 있어요.'))
           : StreamBuilder<BlindMeetingParty?>(
-              stream: _repository.watchParty(widget.partyId),
+              stream: _partyStream.of(
+                widget.partyId,
+                () => _repository.watchParty(widget.partyId),
+              ),
               builder: (context, snapshot) {
                 if (snapshot.hasError) {
                   return Center(

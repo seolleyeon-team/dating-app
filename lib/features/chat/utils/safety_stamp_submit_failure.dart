@@ -22,22 +22,36 @@ class SafetyStampSubmitFailureNotice {
 /// `details.reason` in `too_early | too_late | promise_time_missing |
 /// meetup_not_completed`. Those are decisions, not errors: telling the user
 /// to "try again later" for a window that has closed is wrong.
-SafetyStampSubmitFailureNotice describeSafetyStampSubmitFailure(Object error) {
+///
+/// [pendingSeasonReplacement]: the stamp was an arrival stamp attempted while
+/// a season meeting's schedule replacement is pending (the client cannot
+/// see whether an earlier confirmed schedule is still in force). There the
+/// time-window refusals are about the PREVIOUS schedule, and a
+/// `failed-precondition` without a reason means the server holds no active
+/// schedule for the promise.
+SafetyStampSubmitFailureNotice describeSafetyStampSubmitFailure(
+  Object error, {
+  bool pendingSeasonReplacement = false,
+}) {
   if (error is FirebaseFunctionsException) {
     final details = error.details;
     final reason = details is Map ? details['reason']?.toString() : null;
     if (error.code == 'failed-precondition') {
       switch (reason) {
         case 'too_early':
-          return const SafetyStampSubmitFailureNotice(
+          return SafetyStampSubmitFailureNotice(
             title: '아직 도장을 찍을 수 없어요',
-            message: '약속 시간이 가까워지면 안전도장을 찍을 수 있어요.',
+            message: pendingSeasonReplacement
+                ? '이전에 확정된 약속 시간 10분 전부터 만남 도장을 찍을 수 있어요.'
+                : '약속 시간이 가까워지면 안전도장을 찍을 수 있어요.',
             reason: 'too_early',
           );
         case 'too_late':
-          return const SafetyStampSubmitFailureNotice(
+          return SafetyStampSubmitFailureNotice(
             title: '도장을 찍을 수 있는 시간이 지났어요',
-            message: '이 약속은 안전도장을 찍을 수 있는 시간이 지나 더 이상 기록할 수 없어요.',
+            message: pendingSeasonReplacement
+                ? '이전에 확정된 약속의 만남 도장을 찍을 수 있는 시간이 지났어요.'
+                : '이 약속은 안전도장을 찍을 수 있는 시간이 지나 더 이상 기록할 수 없어요.',
             reason: 'too_late',
           );
         case 'promise_time_missing':
@@ -52,6 +66,15 @@ SafetyStampSubmitFailureNotice describeSafetyStampSubmitFailure(Object error) {
             message: '두 사람 모두 만남 도장을 찍은 뒤에 헤어짐 도장을 찍을 수 있어요.',
             reason: 'meetup_not_completed',
           );
+      }
+      if (pendingSeasonReplacement) {
+        // No reason: the server has no active schedule for this promise (it
+        // was never confirmed, or the meeting was really cancelled).
+        return const SafetyStampSubmitFailureNotice(
+          title: '지금은 도장을 찍을 수 없어요',
+          message: '유지되고 있는 이전 확정 일정이 없어요. 새 일정이 확정되면 다시 시도해주세요.',
+          reason: 'no_active_schedule',
+        );
       }
     }
     if (error.code == 'unavailable' || error.code == 'deadline-exceeded') {

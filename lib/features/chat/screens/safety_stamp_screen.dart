@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart' as material;
 
@@ -12,9 +11,41 @@ import '../services/chat_service.dart';
 import '../services/safety_stamp_verification_service.dart';
 import '../utils/expired_safety_stamp_cancel_gate.dart';
 import '../utils/safety_stamp_availability.dart';
+import '../utils/safety_stamp_season_pending.dart';
 import '../utils/safety_stamp_submit_failure.dart';
 import '../widgets/safety_stamp_motion/safety_stamp_slot_motion.dart';
 import '../../../router/route_names.dart';
+
+/// Test seams for [SafetyStampScreen]. Production builds its own services.
+@visibleForTesting
+class SafetyStampScreenSeams {
+  const SafetyStampScreenSeams({
+    required this.verificationService,
+    required this.roomData,
+    required this.promiseData,
+    required this.submitStamp,
+    required this.saveLog,
+  });
+
+  final SafetyStampVerificationService verificationService;
+
+  /// The room document's data.
+  final Stream<Map<String, dynamic>?> Function(String roomId) roomData;
+
+  /// The promise document's data.
+  final Stream<Map<String, dynamic>?> Function(String roomId, String promiseId)
+  promiseData;
+
+  final Future<void> Function({
+    required String roomId,
+    required String promiseId,
+    required String phase,
+    Map<String, dynamic>? verification,
+  })
+  submitStamp;
+
+  final Future<void> Function(String userId, SafetyStampLogEntry entry) saveLog;
+}
 
 class SafetyStampScreen extends StatefulWidget {
   final String roomId;
@@ -26,6 +57,24 @@ class SafetyStampScreen extends StatefulWidget {
   final bool motionPreviewMode;
   final bool motion3dEnabled;
 
+  /// The server-stored time the stamp is for, when the caller knows it. It
+  /// only bounds the iOS background advertisement (RES-15).
+  final DateTime? promiseTime;
+
+  /// The arrival stamp of a season meeting whose schedule replacement is
+  /// pending: the promise is not confirmed, the previously confirmed
+  /// schedule is still in force on the server (see
+  /// safety_stamp_season_pending.dart). Only the arrival stamp is offered
+  /// and the server decides.
+  final bool pendingSeasonReplacement;
+
+  /// The server refused the stamp; `reason` as in
+  /// [describeSafetyStampSubmitFailure].
+  final ValueChanged<String>? onSubmitRefused;
+
+  @visibleForTesting
+  final SafetyStampScreenSeams? seams;
+
   const SafetyStampScreen({
     super.key,
     required this.roomId,
@@ -36,6 +85,10 @@ class SafetyStampScreen extends StatefulWidget {
     required this.myName,
     this.motionPreviewMode = false,
     this.motion3dEnabled = true,
+    this.promiseTime,
+    this.pendingSeasonReplacement = false,
+    this.onSubmitRefused,
+    this.seams,
   });
 
   @override
@@ -52,7 +105,8 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   late final AnimationController _myStampController;
   late final AnimationController _partnerStampController;
   late final AnimationController _successController;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _roomSubscription;
+  StreamSubscription<Map<String, dynamic>?>? _roomSubscription;
+  StreamSubscription<Map<String, dynamic>?>? _promiseSubscription;
 
   bool _isMyStamped = false;
   bool _isPartnerStamped = false;
@@ -67,6 +121,22 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   bool _shouldUseGpsFallbackForPartner = false;
   final ExpiredSafetyStampCancelGate _expiredPromiseCancelGate =
       ExpiredSafetyStampCancelGate();
+
+  /// The time the stamp is for, as far as this screen knows it.
+  DateTime? _promiseTime;
+
+  /// Group room (no single partner): everybody else in the room.
+  Set<String> _otherParticipantIds = <String>{};
+
+  // --- arrival stamp while a season replacement is pending ---
+  bool _pendingMode = false;
+
+  /// The active schedule's time when this session knows it; stored stamps
+  /// count only when they were recorded for it.
+  int? _trustedActiveTimeMs;
+  bool _myPendingStampAccepted = false;
+  bool _adoptStampTimeAfterOwnSuccess = false;
+  Set<String> _lastPendingStampedUserIds = <String>{};
 
   @override
   void initState() {
@@ -93,10 +163,20 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
       _showHydratedPartnerStamp = true;
       return;
     }
-    _chatService = ChatService();
-    _logCacheService = SafetyStampLogCacheService();
-    _userService = UserService();
-    _verificationService = SafetyStampVerificationService();
+    final seams = widget.seams;
+    if (seams == null) {
+      _chatService = ChatService();
+      _logCacheService = SafetyStampLogCacheService();
+      _userService = UserService();
+      _verificationService = SafetyStampVerificationService();
+    } else {
+      _verificationService = seams.verificationService;
+    }
+    _pendingMode = widget.pendingSeasonReplacement;
+    _promiseTime = widget.promiseTime;
+    _trustedActiveTimeMs = _pendingMode
+        ? widget.promiseTime?.millisecondsSinceEpoch
+        : null;
     // AUD-06: be discoverable as soon as the screen is open, so the partner's
     // tap can succeed before this user has tapped. Silent: it never prompts
     // and only advertises when Bluetooth is already permitted and on.
@@ -104,14 +184,57 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
       _verificationService.startPresence(
         promiseId: widget.promiseId,
         currentUserId: widget.currentUserId,
+        promiseTime: _promiseTime,
       ),
     );
     _loadPartnerPlatform();
     _subscribeToSafetyStamp();
   }
 
+  Stream<Map<String, dynamic>?> _roomDataStream() {
+    final seams = widget.seams;
+    if (seams != null) return seams.roomData(widget.roomId);
+    return _chatService
+        .roomStream(widget.roomId)
+        .map((snapshot) => snapshot.data());
+  }
+
+  Stream<Map<String, dynamic>?> _promiseDataStream() {
+    final seams = widget.seams;
+    if (seams != null) {
+      return seams.promiseData(widget.roomId, widget.promiseId);
+    }
+    return _chatService.promisesStream(widget.roomId).map((snapshot) {
+      for (final doc in snapshot.docs) {
+        if (doc.id == widget.promiseId) return doc.data();
+      }
+      return null;
+    });
+  }
+
+  /// Tells the presence the promise time once it is known (RES-15).
+  void _rememberPromiseTime(DateTime? promiseTime) {
+    if (promiseTime == null || promiseTime == _promiseTime) return;
+    _promiseTime = promiseTime;
+    _verificationService.updatePresenceSchedule(
+      promiseId: widget.promiseId,
+      currentUserId: widget.currentUserId,
+      promiseTime: promiseTime,
+    );
+  }
+
+  /// Whether everybody the user is meeting has this stamp: the partner, or
+  /// in a group room every other participant.
+  bool _othersStamped(Set<String> stampedUserIds) {
+    if (widget.partnerId.isNotEmpty) {
+      return stampedUserIds.contains(widget.partnerId);
+    }
+    return _otherParticipantIds.isNotEmpty &&
+        stampedUserIds.containsAll(_otherParticipantIds);
+  }
+
   Future<void> _loadPartnerPlatform() async {
-    if (widget.partnerId.isEmpty) return;
+    if (widget.partnerId.isEmpty || widget.seams != null) return;
 
     final partnerProfile = await _userService.getUserProfile(widget.partnerId);
     final partnerPlatform =
@@ -126,6 +249,7 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   @override
   void dispose() {
     _roomSubscription?.cancel();
+    _promiseSubscription?.cancel();
     _floatController.dispose();
     _myStampController.dispose();
     _partnerStampController.dispose();
@@ -136,151 +260,223 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   void _subscribeToSafetyStamp() {
     if (widget.roomId.isEmpty || widget.promiseId.isEmpty) return;
 
-    _roomSubscription = _chatService.roomStream(widget.roomId).listen((
-      snapshot,
-    ) {
-      final roomData = snapshot.data();
-      final activePromiseRaw = roomData?['activePromise'];
-      final activePromise = activePromiseRaw is Map
-          ? Map<String, dynamic>.from(activePromiseRaw)
-          : null;
-      final activePromiseId = activePromise?['promiseId']?.toString() ?? '';
-      if (activePromise == null || activePromiseId != widget.promiseId) {
+    _roomSubscription = _roomDataStream().listen(_onRoomData);
+    if (_pendingMode) {
+      _promiseSubscription = _promiseDataStream().listen(_onPendingPromise);
+    }
+  }
+
+  void _onRoomData(Map<String, dynamic>? roomData) {
+    if (widget.partnerId.isEmpty) {
+      _otherParticipantIds =
+          (roomData?['participantIds'] as List?)
+              ?.map((e) => e.toString())
+              .where((e) => e.isNotEmpty && e != widget.currentUserId)
+              .toSet() ??
+          <String>{};
+    }
+    final activePromiseRaw = roomData?['activePromise'];
+    final activePromise = activePromiseRaw is Map
+        ? Map<String, dynamic>.from(activePromiseRaw)
+        : null;
+    final activePromiseId = activePromise?['promiseId']?.toString() ?? '';
+    if (activePromise == null || activePromiseId != widget.promiseId) {
+      return;
+    }
+    if (_pendingMode) {
+      final status = activePromise['status']?.toString();
+      if (!isOpenableSafetyStampStatus(status) &&
+          (status ?? '').trim().toLowerCase() != 'completed') {
         return;
       }
-      _cancelExpiredPromiseIfNeeded(activePromise);
-      _currentPlaceName =
-          activePromise['place']?.toString().trim().isNotEmpty == true
-          ? activePromise['place'].toString().trim()
-          : '위치 정보 없음';
+      // The replacement was answered while this screen was open: the mirror
+      // of a confirmed promise is back and the ordinary flow applies again.
+      _pendingMode = false;
+      unawaited(_promiseSubscription?.cancel());
+      _promiseSubscription = null;
+    }
+    _cancelExpiredPromiseIfNeeded(activePromise);
+    _currentPlaceName =
+        activePromise['place']?.toString().trim().isNotEmpty == true
+        ? activePromise['place'].toString().trim()
+        : '위치 정보 없음';
+    _rememberPromiseTime(parsePromiseDateTime(activePromise['dateTime']));
 
-      final nextPhase = deriveSafetyStampPhase(activePromise);
-      final safetyStampRaw = activePromise['safetyStamp'];
-      final safetyStamp = safetyStampRaw is Map
-          ? Map<String, dynamic>.from(safetyStampRaw)
-          : const <String, dynamic>{};
-      final meetupStampedUserIds =
-          (safetyStamp['meetupStampedUserIds'] as List?)
-              ?.map((e) => e.toString())
-              .where((e) => e.isNotEmpty)
-              .toSet() ??
-          <String>{};
-      final legacyStampedUserIds =
-          (safetyStamp['stampedUserIds'] as List?)
-              ?.map((e) => e.toString())
-              .where((e) => e.isNotEmpty)
-              .toSet() ??
-          <String>{};
-      final effectiveMeetupStampedUserIds = meetupStampedUserIds.isNotEmpty
-          ? meetupStampedUserIds
-          : legacyStampedUserIds;
-      final goodbyeStampedUserIds =
-          (safetyStamp['goodbyeStampedUserIds'] as List?)
-              ?.map((e) => e.toString())
-              .where((e) => e.isNotEmpty)
-              .toSet() ??
-          <String>{};
-      final isInitialSnapshot = !_hasReceivedInitialSnapshot;
-      final isMeetupCompletedNow =
-          !isInitialSnapshot &&
-          nextPhase == SafetyStampPhase.goodbye &&
-          _phase == SafetyStampPhase.meetup &&
-          effectiveMeetupStampedUserIds.contains(widget.currentUserId) &&
-          effectiveMeetupStampedUserIds.contains(widget.partnerId);
+    final nextPhase = deriveSafetyStampPhase(activePromise);
+    final safetyStampRaw = activePromise['safetyStamp'];
+    final safetyStamp = safetyStampRaw is Map
+        ? Map<String, dynamic>.from(safetyStampRaw)
+        : const <String, dynamic>{};
+    final meetupStampedUserIds =
+        (safetyStamp['meetupStampedUserIds'] as List?)
+            ?.map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toSet() ??
+        <String>{};
+    final legacyStampedUserIds =
+        (safetyStamp['stampedUserIds'] as List?)
+            ?.map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toSet() ??
+        <String>{};
+    final effectiveMeetupStampedUserIds = meetupStampedUserIds.isNotEmpty
+        ? meetupStampedUserIds
+        : legacyStampedUserIds;
+    final goodbyeStampedUserIds =
+        (safetyStamp['goodbyeStampedUserIds'] as List?)
+            ?.map((e) => e.toString())
+            .where((e) => e.isNotEmpty)
+            .toSet() ??
+        <String>{};
+    _applyStampState(
+      nextPhase: nextPhase,
+      effectiveMeetupStampedUserIds: effectiveMeetupStampedUserIds,
+      goodbyeStampedUserIds: goodbyeStampedUserIds,
+    );
+  }
 
-      if (isMeetupCompletedNow) {
-        _holdMeetupSuccessView = true;
+  /// Pending season replacement: the stamps live on the promise document
+  /// (the room mirror is gone). Only the arrival phase exists here.
+  void _onPendingPromise(Map<String, dynamic>? promise) {
+    if (!_pendingMode || promise == null) return;
+    final stampedFor = seasonPendingStampedForDateTimeMs(promise);
+    if (_adoptStampTimeAfterOwnSuccess &&
+        stampedFor != null &&
+        seasonPendingStoredArrivalStampedUserIds(
+          promise,
+        ).contains(widget.currentUserId)) {
+      // The server just recorded this user's stamp for the active schedule:
+      // that is the active time, and the stored stamps are current.
+      _adoptStampTimeAfterOwnSuccess = false;
+      _trustedActiveTimeMs = stampedFor;
+      _rememberPromiseTime(DateTime.fromMillisecondsSinceEpoch(stampedFor));
+    }
+    _lastPendingStampedUserIds = seasonPendingArrivalStampedUserIds(
+      promise: promise,
+      trustedActiveTimeMs: _trustedActiveTimeMs,
+    );
+    _applyPendingStampState();
+  }
+
+  void _applyPendingStampState() {
+    _applyStampState(
+      nextPhase: SafetyStampPhase.meetup,
+      effectiveMeetupStampedUserIds: <String>{
+        ..._lastPendingStampedUserIds,
+        if (_myPendingStampAccepted) widget.currentUserId,
+      },
+      goodbyeStampedUserIds: const <String>{},
+    );
+  }
+
+  void _applyStampState({
+    required SafetyStampPhase nextPhase,
+    required Set<String> effectiveMeetupStampedUserIds,
+    required Set<String> goodbyeStampedUserIds,
+  }) {
+    final isInitialSnapshot = !_hasReceivedInitialSnapshot;
+    final isMeetupCompletedNow =
+        !isInitialSnapshot &&
+        nextPhase == SafetyStampPhase.goodbye &&
+        _phase == SafetyStampPhase.meetup &&
+        effectiveMeetupStampedUserIds.contains(widget.currentUserId) &&
+        _othersStamped(effectiveMeetupStampedUserIds);
+
+    if (isMeetupCompletedNow) {
+      _holdMeetupSuccessView = true;
+    }
+
+    final displayPhase = _holdMeetupSuccessView
+        ? SafetyStampPhase.meetup
+        : nextPhase;
+
+    final activeStampedUserIds =
+        displayPhase == SafetyStampPhase.goodbye ||
+            displayPhase == SafetyStampPhase.completed
+        ? goodbyeStampedUserIds
+        : effectiveMeetupStampedUserIds;
+
+    final nextMyStamped = activeStampedUserIds.contains(widget.currentUserId);
+    final nextPartnerStamped = _othersStamped(activeStampedUserIds);
+    if ((nextMyStamped && nextPartnerStamped) ||
+        nextPhase == SafetyStampPhase.completed) {
+      // Both sides are done with this phase: nobody needs to find this
+      // device any more. (Leaving the screen does NOT stop the presence -
+      // the partner may still be looking for it; it ends by its timeout.)
+      unawaited(_verificationService.completePresence());
+    }
+    final shouldPlaySuccess =
+        nextMyStamped &&
+        nextPartnerStamped &&
+        (!_didPlaySuccess || displayPhase != _phase);
+    final newStampAnimations = <Future<void>>[];
+
+    if (isInitialSnapshot) {
+      if (nextMyStamped) {
+        _showHydratedMyStamp = true;
       }
-
-      final displayPhase = _holdMeetupSuccessView
-          ? SafetyStampPhase.meetup
-          : nextPhase;
-
-      final activeStampedUserIds =
-          displayPhase == SafetyStampPhase.goodbye ||
-              displayPhase == SafetyStampPhase.completed
-          ? goodbyeStampedUserIds
-          : effectiveMeetupStampedUserIds;
-
-      final nextMyStamped = activeStampedUserIds.contains(widget.currentUserId);
-      final nextPartnerStamped = activeStampedUserIds.contains(
-        widget.partnerId,
-      );
-      if ((nextMyStamped && nextPartnerStamped) ||
-          nextPhase == SafetyStampPhase.completed) {
-        // Both sides are done with this phase: nobody needs to find this
-        // device any more. (Leaving the screen does NOT stop the presence -
-        // the partner may still be looking for it; it ends by its timeout.)
-        unawaited(_verificationService.completePresence());
+      if (nextPartnerStamped) {
+        _showHydratedPartnerStamp = true;
       }
-      final shouldPlaySuccess =
-          nextMyStamped &&
-          nextPartnerStamped &&
-          (!_didPlaySuccess || displayPhase != _phase);
-      final newStampAnimations = <Future<void>>[];
-
-      if (isInitialSnapshot) {
-        if (nextMyStamped) {
-          _showHydratedMyStamp = true;
-        }
-        if (nextPartnerStamped) {
-          _showHydratedPartnerStamp = true;
-        }
-      } else if (nextMyStamped && !_isMyStamped) {
-        _showHydratedMyStamp = false;
-        newStampAnimations.add(_myStampController.forward(from: 0).orCancel);
-      }
-      if (!isInitialSnapshot && nextPartnerStamped && !_isPartnerStamped) {
-        _showHydratedPartnerStamp = false;
-        newStampAnimations.add(
-          _partnerStampController.forward(from: 0).orCancel,
+    } else if (nextMyStamped && !_isMyStamped) {
+      _showHydratedMyStamp = false;
+      newStampAnimations.add(_myStampController.forward(from: 0).orCancel);
+    }
+    if (!isInitialSnapshot && nextPartnerStamped && !_isPartnerStamped) {
+      _showHydratedPartnerStamp = false;
+      newStampAnimations.add(_partnerStampController.forward(from: 0).orCancel);
+    }
+    if (shouldPlaySuccess) {
+      _didPlaySuccess = true;
+      if (newStampAnimations.isEmpty) {
+        _successController.forward(from: 0);
+      } else {
+        unawaited(
+          (() async {
+            try {
+              await Future.wait(newStampAnimations);
+            } catch (_) {
+              return;
+            }
+            if (mounted) _successController.forward(from: 0);
+          })(),
         );
       }
-      if (shouldPlaySuccess) {
-        _didPlaySuccess = true;
-        if (newStampAnimations.isEmpty) {
-          _successController.forward(from: 0);
-        } else {
-          unawaited(
-            (() async {
-              try {
-                await Future.wait(newStampAnimations);
-              } catch (_) {
-                return;
-              }
-              if (mounted) _successController.forward(from: 0);
-            })(),
-          );
-        }
+    } else {
+      // Nobody waits for these: closing the screen mid-animation cancels the
+      // ticker, which must not surface as an unhandled error.
+      for (final animation in newStampAnimations) {
+        animation.ignore();
       }
+    }
 
-      if (displayPhase != _phase && !(nextMyStamped && nextPartnerStamped)) {
-        _didPlaySuccess = false;
-        _myStampController.reset();
-        _partnerStampController.reset();
-        _successController.reset();
+    if (displayPhase != _phase && !(nextMyStamped && nextPartnerStamped)) {
+      _didPlaySuccess = false;
+      _myStampController.reset();
+      _partnerStampController.reset();
+      _successController.reset();
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _hasReceivedInitialSnapshot = true;
+      _phase = nextPhase;
+      _isMyStamped = nextMyStamped;
+      _isPartnerStamped = nextPartnerStamped;
+      _isSubmittingMyStamp = false;
+      if (!nextMyStamped) {
+        _showHydratedMyStamp = false;
       }
-
-      if (!mounted) return;
-      setState(() {
-        _hasReceivedInitialSnapshot = true;
-        _phase = nextPhase;
-        _isMyStamped = nextMyStamped;
-        _isPartnerStamped = nextPartnerStamped;
-        _isSubmittingMyStamp = false;
-        if (!nextMyStamped) {
-          _showHydratedMyStamp = false;
-        }
-        if (!nextPartnerStamped) {
-          _showHydratedPartnerStamp = false;
-        }
-      });
+      if (!nextPartnerStamped) {
+        _showHydratedPartnerStamp = false;
+      }
     });
   }
 
   Future<void> _cancelExpiredPromiseIfNeeded(
     Map<String, dynamic> activePromise,
   ) async {
+    if (widget.seams != null) return;
     if (!isMeetupSafetyStampExpired(activePromise)) return;
 
     // Called (unawaited) from the room listener. The server decides by its
@@ -328,6 +524,10 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
             currentUserId: widget.currentUserId,
             partnerUserId: widget.partnerId,
             preferGpsOnly: _shouldUseGpsFallbackForPartner,
+            promiseTime: _promiseTime,
+            otherParticipantIds: widget.partnerId.isEmpty
+                ? _otherParticipantIds
+                : const <String>{},
           );
 
       if (!verification.isSuccess) {
@@ -342,31 +542,61 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
         return;
       }
 
+      // While a season replacement is pending only the arrival stamp exists.
+      final submitPhase = _pendingMode
+          ? SafetyStampPhase.meetup.name
+          : _phase.name;
+      final wasPendingAttempt = _pendingMode;
       // uid 는 서버가 auth 컨텍스트에서 정한다 (클라이언트가 지정하지 않는다).
-      await _chatService.markSafetyStamp(
-        roomId: widget.roomId,
-        promiseId: widget.promiseId,
-        phase: _phase.name,
-        verification: verification.toFirestoreMap(
-          phase: _phase.name,
-          verifierUserId: widget.currentUserId,
-        ),
+      final verificationMap = verification.toFirestoreMap(
+        phase: submitPhase,
+        verifierUserId: widget.currentUserId,
       );
-      await _logCacheService.saveLog(
-        widget.currentUserId,
-        SafetyStampLogEntry(
-          logId: '${widget.promiseId}_${_phase.name}_${widget.currentUserId}',
-          promiseId: widget.promiseId,
+      final seams = widget.seams;
+      if (seams != null) {
+        await seams.submitStamp(
           roomId: widget.roomId,
-          partnerId: widget.partnerId,
-          partnerName: widget.partnerName,
-          phase: _phase.name,
-          placeName: _currentPlaceName,
-          stampedAt: verification.location?.capturedAt ?? DateTime.now(),
-          latitude: verification.location?.latitude,
-          longitude: verification.location?.longitude,
-        ),
+          promiseId: widget.promiseId,
+          phase: submitPhase,
+          verification: verificationMap,
+        );
+      } else {
+        await _chatService.markSafetyStamp(
+          roomId: widget.roomId,
+          promiseId: widget.promiseId,
+          phase: submitPhase,
+          verification: verificationMap,
+        );
+      }
+      if (wasPendingAttempt && _pendingMode && mounted) {
+        // The server accepted (or already had) the stamp. The room mirror
+        // does not exist here and an "already stamped" answer writes
+        // nothing, so the result is shown without waiting for a snapshot.
+        _myPendingStampAccepted = true;
+        _adoptStampTimeAfterOwnSuccess = true;
+        _applyPendingStampState();
+      }
+      final logEntry = SafetyStampLogEntry(
+        logId: '${widget.promiseId}_${submitPhase}_${widget.currentUserId}',
+        promiseId: widget.promiseId,
+        roomId: widget.roomId,
+        partnerId: widget.partnerId,
+        partnerName: widget.partnerName,
+        phase: submitPhase,
+        placeName: _currentPlaceName,
+        stampedAt: verification.location?.capturedAt ?? DateTime.now(),
+        latitude: verification.location?.latitude,
+        longitude: verification.location?.longitude,
       );
+      try {
+        // The local log is a convenience copy: the stamp itself is recorded
+        // on the server, so a failed local write is not a failed stamp.
+        if (seams != null) {
+          await seams.saveLog(widget.currentUserId, logEntry);
+        } else {
+          await _logCacheService.saveLog(widget.currentUserId, logEntry);
+        }
+      } catch (_) {}
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -374,7 +604,12 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
       });
       // The server may refuse a stamp (too early, window closed, meetup not
       // confirmed yet). Say which, instead of "try again later".
-      final notice = describeSafetyStampSubmitFailure(e);
+      final notice = describeSafetyStampSubmitFailure(
+        e,
+        pendingSeasonReplacement: _pendingMode,
+      );
+      final reason = notice.reason;
+      if (reason != null) widget.onSubmitRefused?.call(reason);
       showCupertinoDialog<void>(
         context: context,
         builder: (context) => CupertinoAlertDialog(
@@ -540,6 +775,20 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
                       opacity: controlsOpacity,
                       child: Column(
                         children: [
+                          if (_pendingMode) ...[
+                            const Text(
+                              safetyStampPendingReplacementNotice,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontFamily: 'NanumSquareRound',
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                height: 1.35,
+                                color: Color(0xFF8A5A66),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                          ],
                           _StatusCard(
                             phase: visualPhase,
                             isMyStamped: _isMyStamped,

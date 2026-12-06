@@ -20,21 +20,23 @@ class CampusLifeZoneRepairService {
   CampusLifeZoneRepairService({
     UserService? userService,
     StorageService? storageService,
+    // Kept for source compatibility: the activation is no longer read from
+    // Firestore (AUD-26), so the instance is not used.
     FirebaseFirestore? firestore,
   }) : _userService = userService ?? UserService(),
-       _storageService = storageService ?? StorageService(),
-       _firestore = firestore ?? FirebaseFirestore.instance;
+       _storageService = storageService ?? StorageService();
 
   final UserService _userService;
   final StorageService _storageService;
-  final FirebaseFirestore _firestore;
 
   /// config 문서에서 activation 을 읽는 단일 규칙.
   ///
-  /// 정확히 boolean `true` 일 때만 ON 이다. 문자열 `"true"` 나 숫자 `1` 같은
-  /// 값으로 정책이 켜지면 안 된다 (서버 측 판정과 같은 규칙).
-  static bool enforcedFromConfig(Map<String, dynamic>? config) =>
-      config?[campusLifeZoneEnforcedField] == true;
+  /// AUD-26: 같은 생활권 매칭은 rollout flag 가 아니라 확정 정책이다. 서버는
+  /// 문서가 없든, 값이 `false` 든, 조회가 실패하든 항상 강제하므로
+  /// (`functions/src/campusLifeZoneActivation.ts`) 클라이언트도 같은 답을
+  /// 낸다. 이전에는 정확히 boolean `true` 일 때만 ON 이었고, 운영에는 이
+  /// 문서가 한 번도 없었기 때문에 정책이 계속 꺼진 상태로 읽혔다.
+  static bool enforcedFromConfig(Map<String, dynamic>? config) => true;
 
   static const String recommendationConfigCollection = 'recommendationConfig';
   static const String recommendationConfigDoc = 'current';
@@ -53,24 +55,14 @@ class CampusLifeZoneRepairService {
   ///   enforced = 최종 정책 적용. 생활권이 없으면 추천 이용 불가.
   ///   unknown  = 조회 실패(timeout / permission-denied / offline).
   ///              호출부가 각자의 안전한 방식으로 처리한다.
+  ///
+  /// AUD-26 이후: 서버가 설정 문서와 무관하게 항상 강제하므로 조회하지
+  /// 않고 `enforced` 를 돌려준다. 조회 실패가 정책을 "모름"으로 바꾸던
+  /// 경로도 함께 없어진다. (`off` / `unknown` 값은 순수 판정 함수의 입력
+  /// 타입으로만 남는다.)
   Future<CampusLifeZoneActivation> loadActivation() async {
-    try {
-      final snap = await _firestore
-          .collection(recommendationConfigCollection)
-          .doc(recommendationConfigDoc)
-          .get()
-          // 정책 조회가 화면 로딩을 붙잡지 않게 한다.
-          .timeout(const Duration(seconds: 3));
-      if (enforcedFromConfig(snap.data())) {
-        // 한 번 활성화를 확인하면 이 앱 세션 동안 기억한다. 이후의 조회
-        // 실패가 정책을 조용히 끄지 못하게 하는 last-known-good 이다.
-        latchEnforcedObserved();
-        return CampusLifeZoneActivation.enforced;
-      }
-      return CampusLifeZoneActivation.off;
-    } catch (_) {
-      return CampusLifeZoneActivation.unknown;
-    }
+    latchEnforcedObserved();
+    return CampusLifeZoneActivation.enforced;
   }
 
   /// 활성화를 확인한 적이 있는지 (앱 세션 범위의 last-known-good).

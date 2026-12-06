@@ -60,23 +60,47 @@ test("AUD-01: every collection-group query field is covered by that index", () =
 });
 
 // ---------------------------------------------------------------------------
-// AUD-14 / NEW-25 — the moderation deadline sweep and the open-queue read both
-// run reports.where("source", "==").where("status", "==") ordered (and, for the
-// sweep, range-filtered) by createdAt. Two equalities plus an inequality /
-// order on a third field cannot be served by merged single-field indexes.
-// The functions fall back to a slower path when the index is missing, so a
-// dropped definition would not fail anything except this contract.
+// AUD-14 / NEW-25 / RES-03 — the moderation deadline sweep and the open-queue
+// read both select reports by kind and then run
+// .where("status", "==").orderBy("createdAt") (the sweep also range-filters
+// createdAt). The kind is `source ==` for a Bamboo report and
+// `reportKind ==` for an account report (RES-03). Two equalities plus an
+// inequality / order on a third field cannot be served by merged single-field
+// indexes, so each kind selector needs its own composite index. The functions
+// fall back to a slower path when an index is missing, so a dropped
+// definition would not fail anything except this contract.
 // ---------------------------------------------------------------------------
 const moderationSource = readFileSync(
   resolve(repoRoot, "functions/src/communityModeration.ts"),
   "utf8",
 );
 
-test("AUD-14: the moderation queries still use source ==, status == and createdAt", () => {
+const KIND_SELECTORS = [
+  /reports(?:\(\))?\.where\("source", "==", source\)/g,
+  /reports(?:\(\))?\.where\("reportKind", "==", ACCOUNT_REPORT_KIND\)/g,
+];
+
+test("AUD-14 / RES-03: the moderation queries select by source or reportKind, then status == and createdAt", () => {
+  // Both readers (the open-queue list and the deadline sweep) build one base
+  // query per kind selector.
+  for (const selector of KIND_SELECTORS) {
+    assert.equal(
+      [...moderationSource.matchAll(selector)].length,
+      2,
+      `expected the sweep and the open-queue read to use ${selector.source}`,
+    );
+  }
+  // No kind-selected base query filters anything else before the shared chain.
+  const otherBase = [...moderationSource.matchAll(/reports(?:\(\))?\.where\("([A-Za-z]+)", "=="/g)]
+    .map((match) => match[1])
+    .filter((field) => !["source", "reportKind", "reportedId", "status"].includes(field));
+  assert.deepEqual(otherBase, [], "another equality on reports needs another index definition");
+
+  // The shared chain applied to every base query.
   const chains = [...moderationSource.matchAll(
-    /reports\.where\("source", "==", source\)\.where\("status", "==", status\)([\s\S]*?)(?:\.get\(\)|;)/g,
+    /\b(?:query|kind)\.where\("status", "==", status\)([\s\S]*?)(?:\.get\(\)|;)/g,
   )].map((match) => match[1]);
-  assert.ok(chains.length >= 2, "expected the sweep query and the open-queue query");
+  assert.ok(chains.length >= 2, "expected the sweep chain and the open-queue chain");
   for (const chain of chains) {
     assert.match(chain, /\.orderBy\("createdAt", "asc"\)/);
     const otherFilters = [...chain.matchAll(/\.where\("([A-Za-z]+)"/g)].map((m) => m[1]);
@@ -88,14 +112,18 @@ test("AUD-14: the moderation queries still use source ==, status == and createdA
   }
 });
 
-test("AUD-14: firestore.indexes.json carries reports(source, status, createdAt)", () => {
+test("AUD-14 / RES-03: firestore.indexes.json carries reports(source | reportKind, status, createdAt)", () => {
   const matching = indexes.indexes.filter(
     (index) => index.collectionGroup === "reports" && index.queryScope === "COLLECTION",
   );
-  assert.equal(matching.length, 1, "exactly one composite index on reports");
-  assert.deepEqual(matching[0].fields, [
-    { fieldPath: "source", order: "ASCENDING" },
-    { fieldPath: "status", order: "ASCENDING" },
-    { fieldPath: "createdAt", order: "ASCENDING" },
-  ]);
+  assert.equal(matching.length, 2, "exactly two composite indexes on reports");
+  for (const kindField of ["source", "reportKind"]) {
+    const index = matching.find((entry) => entry.fields[0].fieldPath === kindField);
+    assert.ok(index, `reports(${kindField}, status, createdAt) is defined`);
+    assert.deepEqual(index.fields, [
+      { fieldPath: kindField, order: "ASCENDING" },
+      { fieldPath: "status", order: "ASCENDING" },
+      { fieldPath: "createdAt", order: "ASCENDING" },
+    ]);
+  }
 });
