@@ -23,6 +23,11 @@ class SafetyStampSubmitFailureNotice {
 /// meetup_not_completed`. Those are decisions, not errors: telling the user
 /// to "try again later" for a window that has closed is wrong.
 ///
+/// `proximity_not_verified` / `proximity_evidence_required`: the server did
+/// not find a participant of the other side in what the device observed
+/// (nobody of the other side nearby, a stale sighting). The user is told what
+/// the device-side check already says in that case.
+///
 /// [pendingSeasonReplacement]: the stamp was an arrival stamp attempted while
 /// a season meeting's schedule replacement is pending (the client cannot
 /// see whether an earlier confirmed schedule is still in force). There the
@@ -59,6 +64,20 @@ SafetyStampSubmitFailureNotice describeSafetyStampSubmitFailure(
             title: '약속 시간을 확인할 수 없어요',
             message: '약속 정보를 다시 확인한 뒤 시도해주세요.',
             reason: 'promise_time_missing',
+          );
+        case 'proximity_not_verified':
+        case 'proximity_evidence_required':
+          return SafetyStampSubmitFailureNotice(
+            title: '안전도장을 찍을 수 없어요',
+            message:
+                '상대방이 충분히 가까이 있어야 안전도장을 찍을 수 있어요. 휴대폰을 더 가까이 두고 다시 시도해주세요.',
+            reason: reason,
+          );
+        case 'proximity_sides_unavailable':
+          return const SafetyStampSubmitFailureNotice(
+            title: '도장을 찍지 못했어요',
+            message: '잠시 후 다시 시도해주세요.',
+            reason: 'proximity_sides_unavailable',
           );
         case 'meetup_not_completed':
           return const SafetyStampSubmitFailureNotice(

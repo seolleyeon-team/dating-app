@@ -29,6 +29,7 @@ class StorageService {
   static const String _hasSeenTutorialKey = 'has_seen_tutorial';
   static const String _studentEmailKeyPrefix = 'student_email_';
   static const String _studentVerifiedKeyPrefix = 'student_verified_';
+  // Legacy: only ever removed (see clearStudentVerification).
   static const String _studentVerificationTokenKeyPrefix =
       'student_verification_token_';
   static const String _studentVerificationWelcomeKeyPrefix =
@@ -178,27 +179,9 @@ class StorageService {
     final prefs = await SharedPreferences.getInstance();
     await _protected.delete('$_studentEmailKeyPrefix$kakaoUserId');
     await prefs.remove('$_studentVerifiedKeyPrefix$kakaoUserId');
-    await prefs.remove('$_studentVerificationTokenKeyPrefix$kakaoUserId');
-  }
-
-  Future<void> saveStudentVerificationToken(
-    String kakaoUserId,
-    String token,
-  ) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      '$_studentVerificationTokenKeyPrefix$kakaoUserId',
-      token,
-    );
-  }
-
-  Future<String?> getStudentVerificationToken(String kakaoUserId) async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString('$_studentVerificationTokenKeyPrefix$kakaoUserId');
-  }
-
-  Future<void> clearStudentVerificationToken(String kakaoUserId) async {
-    final prefs = await SharedPreferences.getInstance();
+    // FND-C3-4: nothing writes or reads this key any more (the accessors
+    // were unused and are gone). An older build may have left a verification
+    // token under it, so it is still removed here.
     await prefs.remove('$_studentVerificationTokenKeyPrefix$kakaoUserId');
   }
 

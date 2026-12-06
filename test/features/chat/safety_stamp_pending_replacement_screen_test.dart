@@ -11,8 +11,9 @@ import 'package:seolleyeon/features/profile/models/safety_stamp_log_entry.dart';
 import 'safety_stamp_test_fakes.dart';
 
 // The stamp screen with fakes: the ordinary flow (regression for the seam
-// refactor), the arrival stamp while a season replacement is pending, and a
-// group room where "the partner" is any other participant.
+// refactor), the arrival and goodbye stamps while a season replacement is
+// pending, and a group room where only a member of the OPPOSING team nearby
+// counts (the fake server knows the teams; the screen does not).
 //
 // LOGIC VERIFIED WITH FAKES: no Firestore, no callable, no radio.
 
@@ -28,17 +29,27 @@ class _Harness {
     service = SafetyStampVerificationService(
       transport: transport,
       presence: presence,
+      beaconSource: server.sourceFor(_me),
       captureLocation: () async => fakeLocationFix(),
     );
   }
 
   final air = FakeAir();
+
+  /// The teams as the server knows them: a + c against b + d.
+  final server = FakeBeaconServer(const {
+    _me: 'left',
+    'user-c': 'left',
+    'user-b': 'right',
+    'user-d': 'right',
+  });
   late final SafetyStampPresence presence;
   late final FakeStampTransport transport;
   late final SafetyStampVerificationService service;
   final room = StreamController<Map<String, dynamic>?>.broadcast(sync: true);
   final promise = StreamController<Map<String, dynamic>?>.broadcast(sync: true);
   final submitted = <Map<String, Object?>>[];
+  final proximities = <Map<String, dynamic>?>[];
   final logs = <SafetyStampLogEntry>[];
   final refusals = <String>[];
   Object? submitError;
@@ -52,9 +63,14 @@ class _Harness {
     final service = SafetyStampVerificationService(
       transport: FakeStampTransport(air),
       presence: presence,
+      beaconSource: server.sourceFor(userId),
     );
     expect(
-      await service.startPresence(promiseId: _promiseId, currentUserId: userId),
+      await service.startPresence(
+        roomId: _roomId,
+        promiseId: _promiseId,
+        currentUserId: userId,
+      ),
       isTrue,
     );
   }
@@ -69,7 +85,9 @@ class _Harness {
           required promiseId,
           required phase,
           verification,
+          proximity,
         }) async {
+          proximities.add(proximity);
           submitted.add({
             'roomId': roomId,
             'promiseId': promiseId,
@@ -167,6 +185,12 @@ void main() {
     });
     expect(h.logs.single.placeName, '신촌역');
     expect(h.refusals, isEmpty);
+    // What was observed goes to the server as evidence: the counterpart's
+    // beacon and its current token - never a user id, never a team.
+    expect(h.proximities.single, {
+      'serviceUuid': h.server.uuidOf(_promiseId, 'user-b'),
+      'token': h.server.tokenOf(_promiseId, 'user-b'),
+    });
 
     // The server's write comes back through the mirror.
     h.room.add({
@@ -305,10 +329,10 @@ void main() {
     await h.close(tester);
   });
 
-  testWidgets('group room: any other participant nearby confirms the '
+  testWidgets('group room: a member of the opposing team nearby confirms the '
       'arrival; done only when everybody stamped', (tester) async {
     final h = _Harness();
-    // Only one of the five others is nearby.
+    // Only one of the others is nearby, and it is an opponent.
     await h.nearby('user-d');
     await h.open(tester, partnerId: '', pending: true);
     final participants = [_me, 'user-b', 'user-c', 'user-d'];
@@ -319,6 +343,10 @@ void main() {
     await h.tapStamp(tester);
 
     expect(h.submitted, hasLength(1));
+    expect(
+      h.proximities.single?['serviceUuid'],
+      h.server.uuidOf(_promiseId, 'user-d'),
+    );
     expect(find.text('도장 완료'), findsOneWidget);
     expect(
       h.presence.isHeld,
@@ -336,6 +364,76 @@ void main() {
     });
     await tester.pump(const Duration(seconds: 3));
     expect(h.presence.isHeld, isFalse);
+    await h.close(tester);
+  });
+
+  testWidgets('group room: only a teammate nearby is "not nearby", nothing '
+      'is submitted', (tester) async {
+    final h = _Harness();
+    await h.nearby('user-c');
+    await h.open(tester, partnerId: '', pending: true);
+    h.room.add({
+      'participantIds': [_me, 'user-b', 'user-c', 'user-d'],
+    });
+    h.promise.add({'promiseId': _promiseId, 'status': 'requested'});
+    await tester.pump();
+
+    await h.tapStamp(tester);
+
+    expect(h.submitted, isEmpty);
+    expect(h.transport.lastScanTargets, {
+      h.server.uuidOf(_promiseId, 'user-b'),
+      h.server.uuidOf(_promiseId, 'user-d'),
+    });
+    expect(find.text('안전도장을 찍을 수 없어요'), findsOneWidget);
+    await h.close(tester);
+  });
+
+  testWidgets('pending, everybody arrived for the active schedule: the '
+      'goodbye stamp is offered and submitted (no dead end)', (tester) async {
+    final h = _Harness();
+    await h.nearby('user-b');
+    await h.open(tester, pending: true, promiseTime: _activeTime);
+    h.room.add({
+      'participantIds': [_me, 'user-b'],
+    });
+    h.promise.add({
+      'promiseId': _promiseId,
+      'status': 'requested',
+      'safetyStamp': {
+        'stampedForDateTimeMs': _activeTime.millisecondsSinceEpoch,
+        'meetupStampedUserIds': [_me, 'user-b'],
+        'meetupCompletedAt': _activeTime.add(const Duration(minutes: 5)),
+      },
+    });
+    await tester.pump(const Duration(seconds: 3));
+
+    // The notice speaks of the arrival stamp: not shown for the goodbye.
+    expect(find.text(safetyStampPendingReplacementNotice), findsNothing);
+    expect(find.text('도장 찍기'), findsOneWidget);
+
+    await h.tapStamp(tester);
+
+    expect(h.submitted.single['phase'], 'goodbye');
+    expect(h.submitted.single['promiseId'], _promiseId);
+    expect(h.refusals, isEmpty);
+    expect(tester.takeException(), isNull);
+
+    // The server recorded both goodbye stamps for the active schedule.
+    h.promise.add({
+      'promiseId': _promiseId,
+      'status': 'requested',
+      'safetyStamp': {
+        'stampedForDateTimeMs': _activeTime.millisecondsSinceEpoch,
+        'meetupStampedUserIds': [_me, 'user-b'],
+        'goodbyeStampedUserIds': [_me, 'user-b'],
+        'meetupCompletedAt': _activeTime.add(const Duration(minutes: 5)),
+        'completedAt': _activeTime.add(const Duration(hours: 2)),
+      },
+    });
+    await tester.pump(const Duration(seconds: 3));
+    expect(h.presence.isHeld, isFalse);
+    expect(tester.takeException(), isNull);
     await h.close(tester);
   });
 

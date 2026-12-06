@@ -9,11 +9,15 @@
 // 상태 전환 자체는 모두 서버가 수행한다.
 // =============================================================================
 
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import '../../../../router/route_names.dart';
 import '../../../../shared/utils/keyed_stream.dart';
 import '../../../chat/models/chat_room_data.dart';
+import '../../../chat/services/safety_stamp_verification_service.dart';
 import '../../data/blind_meeting_analytics.dart';
 import '../../data/blind_meeting_repository.dart';
 import '../../domain/blind_meeting_enums.dart';
@@ -32,11 +36,19 @@ class BlindMeetingResultScreen extends StatefulWidget {
   final BlindMeetingRepository? repository;
   final BlindMeetingAnalytics? analytics;
 
+  /// Test seam (FND-STAMP-1): builds the proximity check around this
+  /// meeting's beacon source, so a test can supply a fake radio.
+  final SafetyStampVerificationService Function(
+    SafetyStampBeaconSource beaconSource,
+  )?
+  stampVerificationBuilder;
+
   const BlindMeetingResultScreen({
     super.key,
     required this.args,
     this.repository,
     this.analytics,
+    this.stampVerificationBuilder,
   });
 
   @override
@@ -67,6 +79,77 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
   /// that event, so its session is shown until the next event arrives.
   BlindMeetingSession? _seenStreamSession;
   bool _viewIsNewerThanStream = true;
+
+  /// FND-STAMP-1: the meeting's own stamp uses the proximity check of the
+  /// 1:1 stamp (same service, same radio code). Only the beacon source
+  /// differs: the plan comes from this meeting's action, where the server
+  /// lists the beacons of the OPPOSING team. Created on first use.
+  late final SafetyStampVerificationService _stampVerification =
+      widget.stampVerificationBuilder?.call(_stampBeaconPlan) ??
+      SafetyStampVerificationService(beaconSource: _stampBeaconPlan);
+
+  /// The service wants a (room, promise) pair. The meeting id is the room;
+  /// the meeting has one stamp scope, named like the server's.
+  static const String _stampBeaconScope = 'blind_meeting_stamp';
+
+  /// Whether this screen asked to be discoverable, and whether it put
+  /// anything on the shared presence (only then may it release it).
+  bool _stampPresenceWanted = false;
+  bool _stampPresenceUsed = false;
+
+  Future<SafetyStampBeaconPlan> _stampBeaconPlan({
+    required String roomId,
+    required String promiseId,
+  }) async {
+    final plan = SafetyStampBeaconPlan.fromServer(
+      await _repository.prepareSafetyStampProximity(
+        meetingId: roomId,
+        platform: defaultTargetPlatform == TargetPlatform.iOS
+            ? 'ios'
+            : 'android',
+      ),
+    );
+    if (plan == null) throw StateError('invalid safety stamp beacon plan');
+    return plan;
+  }
+
+  /// Keeps this device discoverable while the stamp buttons are shown, so a
+  /// member of the other team can stamp before this user has tapped. Silent:
+  /// it never prompts and only advertises when Bluetooth is already
+  /// permitted and on. Leaving the screen does not stop it (the other team
+  /// may still be looking); it ends by its own timeout or when the meeting
+  /// leaves the stamp phase.
+  void _syncStampPresence(BlindMeetingSession session) {
+    final wanted =
+        session.status == BlindMeetingStatus.scheduleConfirmed ||
+        session.status == BlindMeetingStatus.checkinOpen ||
+        session.status == BlindMeetingStatus.inProgress;
+    if (wanted == _stampPresenceWanted) return;
+    _stampPresenceWanted = wanted;
+    if (wanted) {
+      unawaited(_startStampPresence(session));
+    } else if (_stampPresenceUsed) {
+      _stampPresenceUsed = false;
+      unawaited(_stampVerification.completePresence());
+    }
+  }
+
+  Future<void> _startStampPresence(BlindMeetingSession session) async {
+    try {
+      final userId = await _repository.currentUserId();
+      if (!mounted || userId == null || userId.isEmpty) return;
+      if (!_stampPresenceWanted) return;
+      _stampPresenceUsed = true;
+      await _stampVerification.startPresence(
+        roomId: session.meetingId,
+        promiseId: _stampBeaconScope,
+        currentUserId: userId,
+        promiseTime: session.scheduledStartAt,
+      );
+    } catch (_) {
+      // Being discoverable early is a convenience; the tap still verifies.
+    }
+  }
 
   @override
   void initState() {
@@ -158,6 +241,7 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
         final session = _viewIsNewerThanStream
             ? view.session
             : snapshot.data ?? view.session;
+        _syncStampPresence(session);
         return _wrap(_buildContent(palette, view, session));
       },
     );
@@ -401,7 +485,7 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
                   label: (me?.checkedIn ?? false) ? '도착 안전도장 완료' : '도착 안전도장 찍기',
                   onPressed: (_busy || (me?.checkedIn ?? false))
                       ? null
-                      : () => _markStamp(meetingId, isCheckout: false),
+                      : () => _markStamp(session, isCheckout: false),
                 ),
               ],
               if (showCheckout) ...[
@@ -412,7 +496,7 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
                       : '종료 안전도장 찍기',
                   onPressed: (_busy || (me?.checkedOut ?? false))
                       ? null
-                      : () => _markStamp(meetingId, isCheckout: true),
+                      : () => _markStamp(session, isCheckout: true),
                 ),
               ],
               if (session.fivePersonVoteOpen) ...[
@@ -656,20 +740,45 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
     );
   }
 
-  Future<void> _markStamp(String meetingId, {required bool isCheckout}) async {
+  Future<void> _markStamp(
+    BlindMeetingSession session, {
+    required bool isCheckout,
+  }) async {
+    final meetingId = session.meetingId;
     final confirmed = await confirmBlindMeetingSafetyStamp(
       context,
       isCheckout: isCheckout,
     );
     if (!confirmed || !mounted) return;
-    await _run(
-      () => _repository.markSafetyStamp(
+    var stamped = false;
+    await _run(() async {
+      // FND-STAMP-1: a member of the OPPOSING team has to be nearby. The
+      // device does not decide who that is: it scans for the beacons the
+      // server listed and sends what it observed; the server checks it.
+      final userId = await _repository.currentUserId() ?? '';
+      _stampPresenceUsed = true;
+      final verification = await _stampVerification
+          .verifyNearbyAndCaptureLocation(
+            roomId: meetingId,
+            promiseId: _stampBeaconScope,
+            currentUserId: userId,
+            promiseTime: session.scheduledStartAt,
+          );
+      if (!verification.isSuccess) {
+        throw _StampNotVerified(verification.message);
+      }
+      // Only the observed beacon is sent. The location the shared check
+      // captured stays on the device: the seat this stamp is written to is
+      // readable by the other participants.
+      await _repository.markSafetyStamp(
         meetingId: meetingId,
         phase: isCheckout ? 'goodbye' : 'meetup',
-      ),
-      successNotice: isCheckout ? '종료 안전도장을 찍었어요.' : '도착 안전도장을 찍었어요.',
-    );
-    if (!mounted) return;
+        proximity: verification.proximity?.toRequestMap(),
+      );
+      stamped = true;
+    }, successNotice: isCheckout ? '종료 안전도장을 찍었어요.' : '도착 안전도장을 찍었어요.');
+    // A refused stamp is not a completed one.
+    if (!mounted || !stamped) return;
     await _analytics.log(
       isCheckout
           ? BlindMeetingAnalyticsEvent.checkoutCompleted
@@ -732,6 +841,17 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
     BlindMeetingStatus.archived => '보관됨',
     BlindMeetingStatus.cancelled => '취소됨',
   };
+}
+
+/// The device-side proximity check did not pass. Shown as the action error,
+/// so it prints as the check's own message.
+class _StampNotVerified implements Exception {
+  const _StampNotVerified(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 /// 추천 안내 배너를 한 번 노출하고 analytics 이벤트를 기록한다.

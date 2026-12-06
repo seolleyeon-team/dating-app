@@ -732,15 +732,36 @@ class BlindMeetingRepository {
   // 안전도장 / 만족도
   // ---------------------------------------------------------------------------
 
+  /// FND-STAMP-1: the server's beacon plan for this meeting's own stamp -
+  /// this device's beacon and the beacons of the OPPOSING team (the server
+  /// decides the teams). The answer has the shape `SafetyStampBeaconPlan`
+  /// parses. [platform] is 'ios' or 'android'.
+  Future<Map<String, dynamic>> prepareSafetyStampProximity({
+    required String meetingId,
+    required String platform,
+  }) {
+    return _call('prepareBlindMeetingSafetyStampProximity', {
+      'meetingId': meetingId,
+      'platform': platform,
+    });
+  }
+
+  /// [proximity] is the advertisement this device observed ({serviceUuid,
+  /// token}); the server refuses a first stamp without it.
+  ///
+  /// [verification] is stored on the caller's seat, which the other five
+  /// participants can read: never put a location in it.
   Future<void> markSafetyStamp({
     required String meetingId,
     required String phase,
     Map<String, dynamic>? verification,
+    Map<String, dynamic>? proximity,
   }) async {
     await _call('markBlindMeetingSafetyStamp', {
       'meetingId': meetingId,
       'phase': phase,
       if (verification != null) 'verification': verification,
+      if (proximity != null) 'proximity': proximity,
     });
   }
 

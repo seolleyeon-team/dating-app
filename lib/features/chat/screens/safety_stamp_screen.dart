@@ -6,7 +6,6 @@ import 'package:flutter/material.dart' as material;
 
 import '../../profile/models/safety_stamp_log_entry.dart';
 import '../../profile/services/safety_stamp_log_cache_service.dart';
-import '../../../services/user_service.dart';
 import '../services/chat_service.dart';
 import '../services/safety_stamp_verification_service.dart';
 import '../utils/expired_safety_stamp_cancel_gate.dart';
@@ -41,6 +40,7 @@ class SafetyStampScreenSeams {
     required String promiseId,
     required String phase,
     Map<String, dynamic>? verification,
+    Map<String, dynamic>? proximity,
   })
   submitStamp;
 
@@ -61,11 +61,11 @@ class SafetyStampScreen extends StatefulWidget {
   /// only bounds the iOS background advertisement (RES-15).
   final DateTime? promiseTime;
 
-  /// The arrival stamp of a season meeting whose schedule replacement is
-  /// pending: the promise is not confirmed, the previously confirmed
-  /// schedule is still in force on the server (see
-  /// safety_stamp_season_pending.dart). Only the arrival stamp is offered
-  /// and the server decides.
+  /// The stamps of a season meeting whose schedule replacement is pending
+  /// (or whose promise was cancelled): the promise is not confirmed, the
+  /// previously confirmed schedule is still in force on the server (see
+  /// safety_stamp_season_pending.dart). The stamps are read from the promise
+  /// document for that schedule and the server decides.
   final bool pendingSeasonReplacement;
 
   /// The server refused the stamp; `reason` as in
@@ -99,7 +99,6 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
     with TickerProviderStateMixin {
   late final ChatService _chatService;
   late final SafetyStampLogCacheService _logCacheService;
-  late final UserService _userService;
   late final SafetyStampVerificationService _verificationService;
   late final AnimationController _floatController;
   late final AnimationController _myStampController;
@@ -118,7 +117,6 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   bool _showHydratedPartnerStamp = false;
   SafetyStampPhase _phase = SafetyStampPhase.meetup;
   String _currentPlaceName = '위치 정보 없음';
-  bool _shouldUseGpsFallbackForPartner = false;
   final ExpiredSafetyStampCancelGate _expiredPromiseCancelGate =
       ExpiredSafetyStampCancelGate();
 
@@ -135,8 +133,12 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   /// count only when they were recorded for it.
   int? _trustedActiveTimeMs;
   bool _myPendingStampAccepted = false;
+  bool _myPendingGoodbyeAccepted = false;
   bool _adoptStampTimeAfterOwnSuccess = false;
   Set<String> _lastPendingStampedUserIds = <String>{};
+  Set<String> _lastPendingGoodbyeUserIds = <String>{};
+  bool _pendingMeetupCompleted = false;
+  bool _pendingGoodbyeCompleted = false;
 
   @override
   void initState() {
@@ -167,7 +169,6 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
     if (seams == null) {
       _chatService = ChatService();
       _logCacheService = SafetyStampLogCacheService();
-      _userService = UserService();
       _verificationService = SafetyStampVerificationService();
     } else {
       _verificationService = seams.verificationService;
@@ -182,12 +183,12 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
     // and only advertises when Bluetooth is already permitted and on.
     unawaited(
       _verificationService.startPresence(
+        roomId: widget.roomId,
         promiseId: widget.promiseId,
         currentUserId: widget.currentUserId,
         promiseTime: _promiseTime,
       ),
     );
-    _loadPartnerPlatform();
     _subscribeToSafetyStamp();
   }
 
@@ -216,11 +217,7 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   void _rememberPromiseTime(DateTime? promiseTime) {
     if (promiseTime == null || promiseTime == _promiseTime) return;
     _promiseTime = promiseTime;
-    _verificationService.updatePresenceSchedule(
-      promiseId: widget.promiseId,
-      currentUserId: widget.currentUserId,
-      promiseTime: promiseTime,
-    );
+    _verificationService.updatePresenceSchedule(promiseTime: promiseTime);
   }
 
   /// Whether everybody the user is meeting has this stamp: the partner, or
@@ -231,19 +228,6 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
     }
     return _otherParticipantIds.isNotEmpty &&
         stampedUserIds.containsAll(_otherParticipantIds);
-  }
-
-  Future<void> _loadPartnerPlatform() async {
-    if (widget.partnerId.isEmpty || widget.seams != null) return;
-
-    final partnerProfile = await _userService.getUserProfile(widget.partnerId);
-    final partnerPlatform =
-        partnerProfile?['lastActivePlatform']?.toString().toLowerCase() ?? '';
-
-    if (!mounted) return;
-    setState(() {
-      _shouldUseGpsFallbackForPartner = partnerPlatform == 'web';
-    });
   }
 
   @override
@@ -336,7 +320,7 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
   }
 
   /// Pending season replacement: the stamps live on the promise document
-  /// (the room mirror is gone). Only the arrival phase exists here.
+  /// (the room mirror is gone) and count for the active schedule only.
   void _onPendingPromise(Map<String, dynamic>? promise) {
     if (!_pendingMode || promise == null) return;
     final stampedFor = seasonPendingStampedForDateTimeMs(promise);
@@ -355,17 +339,34 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
       promise: promise,
       trustedActiveTimeMs: _trustedActiveTimeMs,
     );
+    _lastPendingGoodbyeUserIds = seasonPendingGoodbyeStampedUserIds(
+      promise: promise,
+      trustedActiveTimeMs: _trustedActiveTimeMs,
+    );
+    final progress = seasonPendingStampProgress(
+      promise: promise,
+      trustedActiveTimeMs: _trustedActiveTimeMs,
+    );
+    _pendingMeetupCompleted = progress != SafetyStampPhase.meetup;
+    _pendingGoodbyeCompleted = progress == SafetyStampPhase.completed;
     _applyPendingStampState();
   }
 
   void _applyPendingStampState() {
     _applyStampState(
-      nextPhase: SafetyStampPhase.meetup,
+      nextPhase: _pendingGoodbyeCompleted
+          ? SafetyStampPhase.completed
+          : _pendingMeetupCompleted
+          ? SafetyStampPhase.goodbye
+          : SafetyStampPhase.meetup,
       effectiveMeetupStampedUserIds: <String>{
         ..._lastPendingStampedUserIds,
         if (_myPendingStampAccepted) widget.currentUserId,
       },
-      goodbyeStampedUserIds: const <String>{},
+      goodbyeStampedUserIds: <String>{
+        ..._lastPendingGoodbyeUserIds,
+        if (_myPendingGoodbyeAccepted) widget.currentUserId,
+      },
     );
   }
 
@@ -518,16 +519,14 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
     }
 
     try {
+      // Who counts as "nearby" is not decided here: the server lists the
+      // beacons of the other side and checks what was observed.
       final verification = await _verificationService
           .verifyNearbyAndCaptureLocation(
+            roomId: widget.roomId,
             promiseId: widget.promiseId,
             currentUserId: widget.currentUserId,
-            partnerUserId: widget.partnerId,
-            preferGpsOnly: _shouldUseGpsFallbackForPartner,
             promiseTime: _promiseTime,
-            otherParticipantIds: widget.partnerId.isEmpty
-                ? _otherParticipantIds
-                : const <String>{},
           );
 
       if (!verification.isSuccess) {
@@ -542,16 +541,20 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
         return;
       }
 
-      // While a season replacement is pending only the arrival stamp exists.
-      final submitPhase = _pendingMode
-          ? SafetyStampPhase.meetup.name
-          : _phase.name;
+      // While a season replacement is pending the phase is the one the
+      // active schedule's stamps are in (arrival, then goodbye).
+      final submitPhase = _phase == SafetyStampPhase.goodbye
+          ? SafetyStampPhase.goodbye.name
+          : SafetyStampPhase.meetup.name;
       final wasPendingAttempt = _pendingMode;
       // uid 는 서버가 auth 컨텍스트에서 정한다 (클라이언트가 지정하지 않는다).
       final verificationMap = verification.toFirestoreMap(
         phase: submitPhase,
         verifierUserId: widget.currentUserId,
       );
+      // What was observed goes to the server as evidence, separately from
+      // the stored record above (it holds the observed device's token).
+      final proximityMap = verification.proximity?.toRequestMap();
       final seams = widget.seams;
       if (seams != null) {
         await seams.submitStamp(
@@ -559,6 +562,7 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
           promiseId: widget.promiseId,
           phase: submitPhase,
           verification: verificationMap,
+          proximity: proximityMap,
         );
       } else {
         await _chatService.markSafetyStamp(
@@ -566,14 +570,19 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
           promiseId: widget.promiseId,
           phase: submitPhase,
           verification: verificationMap,
+          proximity: proximityMap,
         );
       }
       if (wasPendingAttempt && _pendingMode && mounted) {
         // The server accepted (or already had) the stamp. The room mirror
         // does not exist here and an "already stamped" answer writes
         // nothing, so the result is shown without waiting for a snapshot.
-        _myPendingStampAccepted = true;
-        _adoptStampTimeAfterOwnSuccess = true;
+        if (submitPhase == SafetyStampPhase.goodbye.name) {
+          _myPendingGoodbyeAccepted = true;
+        } else {
+          _myPendingStampAccepted = true;
+          _adoptStampTimeAfterOwnSuccess = true;
+        }
         _applyPendingStampState();
       }
       final logEntry = SafetyStampLogEntry(
@@ -775,7 +784,9 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
                       opacity: controlsOpacity,
                       child: Column(
                         children: [
-                          if (_pendingMode) ...[
+                          // The notice speaks of the arrival stamp only.
+                          if (_pendingMode &&
+                              visualPhase == SafetyStampPhase.meetup) ...[
                             const Text(
                               safetyStampPendingReplacementNotice,
                               textAlign: TextAlign.center,

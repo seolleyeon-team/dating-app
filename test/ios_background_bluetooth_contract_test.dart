@@ -74,14 +74,14 @@ void main() {
     expect(presenceStart, greaterThanOrEqualTo(0));
     expect(serviceStart, greaterThan(presenceStart));
     final presence = service.substring(presenceStart, serviceStart);
-    expect(presence, isNot(contains('scanForPartner')));
+    expect(presence, isNot(contains('scanForBeacons')));
     expect(presence, isNot(contains('requestPermission')));
     expect(presence, isNot(contains('ensureBluetoothOn')));
     expect(presence, isNot(contains('Geolocator')));
 
     // One scan call site in the service (the user's attempt), one platform
     // scan in the transport.
-    expect('scanForPartner('.allMatches(service).length, 1);
+    expect('.scanForBeacons('.allMatches(service).length, 1);
     final transport = _read(
       'lib/features/chat/services/safety_stamp_ble_transport.dart',
     );

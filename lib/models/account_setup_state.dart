@@ -1,4 +1,5 @@
 import '../constants/legal_texts.dart';
+import '../features/account_sanction/models/account_sanction.dart';
 import '../services/onboarding_route_resolver.dart';
 
 /// Ladder of account-setup gates for the Yonsei-email-primary architecture.
@@ -10,6 +11,13 @@ enum AccountSetupState {
   /// No Firebase session. The user must start from terms → Yonsei email
   /// login → canonical session → adult verification.
   unauthenticated,
+
+  /// The signed-in account is under a moderation sanction (suspended /
+  /// banned / restricted while a report is reviewed). Routes to
+  /// `RouteNames.accountSanction`; no other gate and nothing of the service
+  /// is reachable while it holds. A timed suspension whose end has passed is
+  /// NOT this state.
+  accountSanctioned,
 
   /// Either an email action link is being consumed, or the session/user doc
   /// does not carry a server-confirmed `isStudentVerified == true` yet.
@@ -178,6 +186,14 @@ AccountSetupState resolveAccountSetupState({
     return emailLinkPending
         ? AccountSetupState.emailVerificationPending
         : AccountSetupState.unauthenticated;
+  }
+
+  // SANCTION GATE. Before every other rung, so a sanctioned account never
+  // reaches a setup step or `/main`. The users document is the only source;
+  // an ended timed suspension is not a sanction (the server reads it the
+  // same way and normalises the document later).
+  if (AccountSanctionNotice.fromUserDocument(userDoc) != null) {
+    return AccountSetupState.accountSanctioned;
   }
 
   // Google Play reviewers authenticate through a dedicated custom-token

@@ -1,3 +1,4 @@
+import CoreBluetooth
 import Flutter
 import UIKit
 
@@ -19,10 +20,21 @@ import UIKit
   // The Firestore offline cache lives under Application Support/firestore.
   private let firestoreCacheDirectoryName = "firestore"
 
+  // FND-C3-3: flutter_ble_peripheral creates its CBPeripheralManager when the
+  // plugin is REGISTERED, which is at launch. Creating a Bluetooth manager is
+  // what makes iOS ask for the Bluetooth permission, so a new user could be
+  // asked on the very first launch, long before any safety stamp. The
+  // registration of that one plugin is therefore held back until the stamp
+  // flow asks for it over this channel
+  // (lib/features/chat/services/safety_stamp_ble_transport.dart).
+  private let safetyStampBluetoothChannelName = "com.seolleyeon.app/safety_stamp_bluetooth"
+  private static var deferredBlePeripheralRegistration: (() -> Void)?
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    deferBlePeripheralPluginRegistration()
     GeneratedPluginRegistrant.register(with: self)
     excludeLocalDataFromBackup()
     if let registrar = registrar(forPlugin: "CaptureProtectedImagePlugin") {
@@ -66,8 +78,69 @@ import UIKit
         }
         self.handleProtectedStorage(call, result: result)
       }
+      let safetyStampBluetoothChannel = FlutterMethodChannel(
+        name: safetyStampBluetoothChannelName,
+        binaryMessenger: controller.binaryMessenger
+      )
+      safetyStampBluetoothChannel.setMethodCallHandler { call, result in
+        switch call.method {
+        case "authorization":
+          // A class property: reading it creates no manager and asks nothing.
+          // 0 notDetermined, 1 restricted, 2 denied, 3 allowedAlways.
+          result(CBManager.authorization.rawValue)
+        case "ensurePeripheralPlugin":
+          AppDelegate.runDeferredBlePeripheralRegistration()
+          result(true)
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+    } else {
+      // Nobody could ask for the plugin later: register it now, as before.
+      AppDelegate.runDeferredBlePeripheralRegistration()
     }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  // MARK: - FND-C3-3 deferred Bluetooth peripheral plugin
+
+  /// Makes `+[FlutterBlePeripheralPlugin registerWithRegistrar:]` remember the
+  /// call instead of running it. If the class or the method is not found the
+  /// plugin registers at launch exactly as before (nothing is lost, only the
+  /// early permission prompt stays).
+  private func deferBlePeripheralPluginRegistration() {
+    let pluginClass: AnyClass? =
+      NSClassFromString("flutter_ble_peripheral.FlutterBlePeripheralPlugin")
+      ?? NSClassFromString("FlutterBlePeripheralPlugin")
+    guard
+      let pluginClass = pluginClass,
+      let method = class_getClassMethod(
+        pluginClass,
+        NSSelectorFromString("registerWithRegistrar:")
+      )
+    else { return }
+    typealias RegisterFunction = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+    let selector = method_getName(method)
+    let original = unsafeBitCast(
+      method_getImplementation(method),
+      to: RegisterFunction.self
+    )
+    let deferred: @convention(block) (AnyObject, AnyObject) -> Void = { receiver, registrar in
+      AppDelegate.deferredBlePeripheralRegistration = {
+        original(receiver, selector, registrar)
+      }
+    }
+    method_setImplementation(
+      method,
+      imp_implementationWithBlock(unsafeBitCast(deferred, to: AnyObject.self))
+    )
+  }
+
+  /// Registers the held-back plugin once. No-op when nothing was deferred.
+  private static func runDeferredBlePeripheralRegistration() {
+    guard let register = deferredBlePeripheralRegistration else { return }
+    deferredBlePeripheralRegistration = nil
+    register()
   }
 
   // MARK: - RES-14 backup exclusion

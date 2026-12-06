@@ -192,17 +192,23 @@ class ChatService {
   ///
   /// [verification] 은 단말이 만든 근접 검증 기록이다. 서버가 재현할 수 없으므로
   /// 호출자 본인 키 아래에 그대로 보관될 뿐, 대면 사실을 증명하지 않는다.
+  ///
+  /// [proximity] is the observed beacon of a participant of the other side
+  /// (`{serviceUuid, token?}`). The server checks it against the beacons it
+  /// issued for this promise and refuses the stamp without it.
   Future<void> markSafetyStamp({
     required String roomId,
     required String promiseId,
     required String phase,
     Map<String, dynamic>? verification,
+    Map<String, dynamic>? proximity,
   }) async {
     await _functions.httpsCallable('submitSafetyStamp').call<dynamic>({
       'roomId': roomId,
       'promiseId': promiseId,
       'phase': phase,
       if (verification != null) 'verification': verification,
+      if (proximity != null) 'proximity': proximity,
     });
   }
 

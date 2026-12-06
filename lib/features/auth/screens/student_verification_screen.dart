@@ -19,6 +19,8 @@ import '../../../services/firebase_diagnostics.dart';
 import '../../../services/friend_invite_service.dart';
 import '../../../services/storage_service.dart';
 import '../../../utils/open_mail_app.dart';
+import '../../account_sanction/models/account_sanction.dart';
+import '../../account_sanction/screens/account_sanction_screen.dart';
 import '../utils/email_link_continue_url.dart';
 
 /// 연세 이메일 인증 = 설레연 PRIMARY 로그인 화면.
@@ -334,6 +336,23 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
     } on TermsGateException catch (failure) {
       await _handleTermsGateFailure(failure);
     } catch (e) {
+      // A sign-in / registration refused for a sanction goes to the sanction
+      // screen. The refusal (and its single-use appeal ticket) is passed as
+      // an in-memory route argument only; the error is never shown or logged.
+      final refusal = SanctionSignInRefusal.fromError(e);
+      if (refusal != null) {
+        // `signInWithEmailLink()` left a temporary session attached; a
+        // refused sign-in keeps no session.
+        await _authService.clearTemporaryEmailLinkSession();
+        if (!mounted) return;
+        setState(() => _statusMessage = null);
+        Navigator.of(context).pushNamedAndRemoveUntil(
+          RouteNames.accountSanction,
+          (route) => false,
+          arguments: AccountSanctionRouteArgs.refusedSignIn(refusal),
+        );
+        return;
+      }
       if (!mounted) return;
       setState(() => _statusMessage = '인증 실패: ${e.toString()}');
       await _showDialogMessage('인증 실패', e.toString());

@@ -190,8 +190,25 @@ class FirestoreCommunityRepository implements CommunityRepository {
     );
   }
 
-  /// "내가 쓴 글": 내 비공개 매핑을 최신순으로 한 페이지 읽고, 그 글들을 한
-  /// 번의 `whereIn` 으로 가져온다. 페이지당 읽기 = 매핑 limit + 글 limit.
+  /// 글 한 건을 읽는다. 삭제됐거나 운영 조치로 내려간 글은 규칙이 읽기를
+  /// 거부한다(FND-MOD2-2: 두 경우를 구분할 수 없게 같은 응답). 그 거부는
+  /// "글이 없다" 로 다룬다.
+  Future<DocumentSnapshot<Map<String, dynamic>>?> _getVisiblePost(
+    String postId,
+  ) async {
+    try {
+      final doc = await _posts.doc(postId).get();
+      return doc.exists ? doc : null;
+    } on FirebaseException catch (error) {
+      if (error.code == 'permission-denied') return null;
+      rethrow;
+    }
+  }
+
+  /// "내가 쓴 글": 내 비공개 매핑을 최신순으로 한 페이지 읽고, 그 글들을 문서
+  /// 단위로 가져온다. 페이지당 읽기 = 매핑 limit + 글 limit. 문서 id `whereIn`
+  /// 쿼리는 쓰지 않는다: 목록 규칙은 `isDeleted == false` 조건이 있는 쿼리만
+  /// 허용하고, 페이지에 내려간 글이 하나라도 있으면 쿼리 전체가 거부된다.
   Future<CommunityPostPage> _fetchMyPostsPage({
     required int limit,
     Object? cursor,
@@ -213,11 +230,10 @@ class FirestoreCommunityRepository implements CommunityRepository {
     if (ids.isEmpty) {
       return CommunityPostPage(posts: const [], cursor: cursor, hasMore: false);
     }
-    final postSnap = await _posts
-        .where(FieldPath.documentId, whereIn: ids)
-        .get();
+    final postDocs = await Future.wait(ids.map(_getVisiblePost));
     final byId = {
-      for (final doc in postSnap.docs) doc.id: PostModel.fromFirestore(doc),
+      for (final doc in postDocs)
+        if (doc != null) doc.id: PostModel.fromFirestore(doc),
     };
     return CommunityPostPage(
       // 매핑 순서(작성 최신순)를 지키고, 삭제된 글은 뺀다.
@@ -273,8 +289,8 @@ class FirestoreCommunityRepository implements CommunityRepository {
   Future<PostModel?> fetchPostDetail(String postId) async {
     final hidden = await _hiddenKeys();
     if (hidden.contains(hiddenContentKey(postId))) return null;
-    final doc = await _posts.doc(postId).get();
-    if (!doc.exists) return null;
+    final doc = await _getVisiblePost(postId);
+    if (doc == null) return null;
     return PostModel.fromFirestore(doc);
   }
 

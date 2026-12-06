@@ -6,6 +6,8 @@ import 'package:seolleyeon/features/chat/models/safety_stamp_verification.dart';
 import 'package:seolleyeon/features/chat/services/safety_stamp_ble_transport.dart';
 import 'package:seolleyeon/features/chat/services/safety_stamp_verification_service.dart';
 
+import 'safety_stamp_test_fakes.dart' show FakeBeaconServer;
+
 // AUD-06: the safety-stamp proximity check must not deadlock when the two
 // users do not tap at the same moment.
 //
@@ -38,6 +40,7 @@ class _FakeTransport implements SafetyStampBleTransport {
   bool bluetoothOn = true;
   bool advertising = false;
   String? serviceUuid;
+  String? token;
 
   /// RSSI this device measures for the partner.
   int measuredRssi = -60;
@@ -74,11 +77,12 @@ class _FakeTransport implements SafetyStampBleTransport {
   @override
   Future<bool> startAdvertising({
     required String serviceUuid,
-    required String localName,
+    required String token,
   }) async {
     startCalls += 1;
     if (!bluetoothOn || !permissionGranted) return false;
     this.serviceUuid = serviceUuid;
+    this.token = token;
     advertising = true;
     _air.update();
     return true;
@@ -101,29 +105,31 @@ class _FakeTransport implements SafetyStampBleTransport {
   }
 
   @override
-  Stream<int> scanForPartner({
-    required String partnerServiceUuid,
-    required String legacyServiceUuid,
-    required Set<String> partnerNames,
+  Stream<SafetyStampSighting> scanForBeacons({
+    required Set<String> serviceUuids,
     required Duration timeout,
-    Set<String> otherPartnerServiceUuids = const <String>{},
   }) {
-    late final StreamController<int> controller;
+    late final StreamController<SafetyStampSighting> controller;
     StreamSubscription<void>? airSubscription;
     void report() {
-      if (controller.isClosed ||
-          !{
-            partnerServiceUuid,
-            ...otherPartnerServiceUuids,
-          }.any(_air.isOnAir)) {
-        return;
-      }
-      for (final sample in rssiSamples ?? [measuredRssi]) {
-        controller.add(sample);
+      if (controller.isClosed) return;
+      for (final device in _air._advertisers.toList()) {
+        final uuid = device.serviceUuid;
+        if (identical(device, this) || !device.advertising) continue;
+        if (uuid == null || !serviceUuids.contains(uuid)) continue;
+        for (final sample in rssiSamples ?? [measuredRssi]) {
+          controller.add(
+            SafetyStampSighting(
+              serviceUuid: uuid,
+              rssi: sample,
+              token: device.token,
+            ),
+          );
+        }
       }
     }
 
-    controller = StreamController<int>(
+    controller = StreamController<SafetyStampSighting>(
       onListen: () {
         activeScans += 1;
         airSubscription = _air._changed.stream.listen((_) => report());
@@ -151,6 +157,7 @@ class _Device {
     service = SafetyStampVerificationService(
       transport: transport,
       presence: presence,
+      beaconSource: server.sourceFor(userId),
       captureLocation: () async => SafetyStampVerificationResult.success(
         message: 'ok',
         rssi: 0,
@@ -165,6 +172,13 @@ class _Device {
   }
 
   static const promiseId = 'promise-1';
+  static const roomId = 'room-1';
+
+  /// Stands in for the server: the two users are each other's counterpart.
+  static FakeBeaconServer server = FakeBeaconServer(const {
+    'user-a': 'a',
+    'user-b': 'b',
+  });
 
   final String userId;
   final String partnerId;
@@ -172,8 +186,11 @@ class _Device {
   final SafetyStampPresence presence;
   late final SafetyStampVerificationService service;
 
-  Future<bool> openScreen() =>
-      service.startPresence(promiseId: promiseId, currentUserId: userId);
+  Future<bool> openScreen() => service.startPresence(
+    roomId: roomId,
+    promiseId: promiseId,
+    currentUserId: userId,
+  );
 
   /// Taps "stamp" and waits for the result, advancing the fake clock past
   /// the scan window when the partner is not found.
@@ -183,9 +200,9 @@ class _Device {
     unawaited(
       service
           .verifyNearbyAndCaptureLocation(
+            roomId: roomId,
             promiseId: promiseId,
             currentUserId: userId,
-            partnerUserId: partnerId,
           )
           .then<void>(
             (value) => result = value,
@@ -211,6 +228,7 @@ void main() {
 
   setUp(() {
     air = _Air();
+    _Device.server = FakeBeaconServer(const {'user-a': 'a', 'user-b': 'b'});
     a = _Device(air, 'user-a', 'user-b');
     b = _Device(air, 'user-b', 'user-a');
   });
@@ -288,18 +306,18 @@ void main() {
     unawaited(
       a.service
           .verifyNearbyAndCaptureLocation(
+            roomId: _Device.roomId,
             promiseId: _Device.promiseId,
             currentUserId: 'user-a',
-            partnerUserId: 'user-b',
           )
           .then((value) => aResult = value),
     );
     unawaited(
       b.service
           .verifyNearbyAndCaptureLocation(
+            roomId: _Device.roomId,
             promiseId: _Device.promiseId,
             currentUserId: 'user-b',
-            partnerUserId: 'user-a',
           )
           .then((value) => bResult = value),
     );
@@ -365,9 +383,11 @@ void main() {
     final reopened = SafetyStampVerificationService(
       transport: a.transport,
       presence: a.presence,
+      beaconSource: _Device.server.sourceFor('user-a'),
     );
     expect(
       await reopened.startPresence(
+        roomId: _Device.roomId,
         promiseId: _Device.promiseId,
         currentUserId: 'user-a',
       ),
@@ -378,6 +398,7 @@ void main() {
     // A different promise replaces the advertised identity.
     final firstIdentity = a.presence.heldServiceUuid;
     await reopened.startPresence(
+      roomId: _Device.roomId,
       promiseId: 'promise-2',
       currentUserId: 'user-a',
     );
@@ -491,6 +512,7 @@ void main() {
     );
 
     await a.service.startPresence(
+      roomId: _Device.roomId,
       promiseId: 'another-promise',
       currentUserId: 'user-a',
     );

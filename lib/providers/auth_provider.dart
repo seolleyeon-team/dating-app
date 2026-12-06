@@ -858,6 +858,9 @@ class AuthProvider with ChangeNotifier {
   /// only used for logging.
   Future<void> resumePendingInvite() async {
     if (_inviteResumeInFlight) return;
+    // A sanctioned account is held on the sanction screen: no invite sheet
+    // or navigation is put on top of it. The invite stays pending.
+    if (_setupState == AccountSetupState.accountSanctioned) return;
     final pending = await _friendInviteService.getPendingInvite();
     if (pending == null) return;
     _inviteResumeInFlight = true;
