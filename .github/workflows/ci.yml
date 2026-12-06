@@ -316,11 +316,56 @@ jobs:
       # keyed hash of its mailbox; re-verification with that mailbox is
       # refused on issuance, completion and binding, an ordinary withdrawal
       # leaves nothing, and a missing key fails closed for sanctioned accounts.
-      - name: RES-02 sanction identity registry (Firestore + Auth + Storage emulators)
+      - name: RES-02 safety identity at withdrawal and re-registration (Firestore + Auth + Storage emulators)
         run: >-
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth,storage
           --project demo-res02-sanction
           "node --test functions/.ci-emulator-lib/sanctionIdentityRegistry.emulator-test.js"
+      # Safety lifecycle store: versioned keyed identities, sanctions that
+      # outlive the account (remaining time inherited, never restarted),
+      # investigation restriction, block carry-over, appeals, and the
+      # re-registration decision inside the transaction that binds the mailbox.
+      - name: Safety lifecycle store (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-safe-store
+          "node --test functions/.ci-emulator-lib/safety/safetyStore.emulator-test.js"
+      # Purpose-based retention: every category expires on its own basis date,
+      # a legal hold and an open case stop destruction, the permanent-ban guard
+      # is queued for review instead of lapsing or living for ever, and the
+      # paged purge resumes. Its own session: it scans whole collections.
+      - name: Safety retention engine (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-safe-retention
+          "node --test functions/.ci-emulator-lib/safety/retentionEngine.emulator-test.js"
+      # AUD-05: device-contact blocking is not a membership / uid oracle (the
+      # response and every caller-readable document are the same for a
+      # registered and an unregistered number; bounded input and daily quota;
+      # restricted and unverified accounts are refused; pair removed from
+      # materialised recommendations; kept across re-registration).
+      - name: AUD-05 contact blocks (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-authx-contacts
+          "node --test functions/.ci-emulator-lib/contactBlocks.emulator-test.js"
+      # FND-sanction-4/5, FND-ZONE-9: no query inside the mailbox-binding and
+      # team-accept transactions. Unrelated concurrent callers do not abort
+      # each other; one mailbox / one team still has exactly one winner. Its
+      # own session: 25 concurrent transactions per scenario.
+      - name: Auth and team-accept transaction contention (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-authx-contention
+          "node --test functions/.ci-emulator-lib/authTransactionContention.emulator-test.js"
+      # Safety stamp proximity: only a participant of the opposing side counts,
+      # same-team proximity never does, attendance is per person, and a client
+      # that sends no proximity evidence is refused.
+      - name: Safety stamp opposing-side proximity (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-stamp-proximity
+          "node --test functions/.ci-emulator-lib/safetyStampProximity.emulator-test.js"
       # RES-03: account (profile) reports in the moderation console — list,
       # detail with history, reviewing, dismiss, sanction, one winner under
       # concurrent decisions, no double sanction, Bamboo queue separation.
@@ -339,6 +384,23 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-mod-hardening
           "node --test functions/.ci-emulator-lib/communityModerationHardening.emulator-test.js"
+      # Moderation lifecycle: a console decision and its sanction commit in one
+      # transaction (one winner under concurrent decisions), a withdrawn
+      # target is bound to its identity and never restored, reports after a
+      # withdrawal, the first-report alert, false-report findings, appeals
+      # with and without a session. Its own session.
+      - name: Moderation lifecycle through the safety store (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod-lifecycle
+          "node --test functions/.ci-emulator-lib/communityModerationLifecycle.emulator-test.js"
+      # Hide jobs live as long as their sanction record, appeal tickets are
+      # purged after expiry, the retention-review console. Its own session.
+      - name: Moderation retention (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod-retention
+          "node --test functions/.ci-emulator-lib/communityModerationRetention.emulator-test.js"
       # RES-12: the operator-id strip / report-kind backfill is dry-run by
       # default, idempotent, and touches nothing else.
       - name: RES-12 moderation operator-id migration (Firestore emulator)
@@ -346,6 +408,15 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-moderation-migration
           "node --test scripts/moderation_operator_id_migration.emulator-test.mjs"
+      # FND-MOD2-2 / FND-MOD2-5: the notice migration (operator free text off
+      # the user document, hidden Bamboo content reduced to its tombstone) is
+      # dry-run by default, idempotent, and touches nothing else. Its own
+      # session: it scans whole collections.
+      - name: Moderation notice and hidden-content migration (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-moderation-migration
+          "node --test scripts/moderation_notice_migration.emulator-test.mjs"
       # RES-01: promise reminders beyond the Cloud Tasks horizon are chained
       # in hops of at most 29 days (one reminder, on time, at most once, stale
       # chains skip). AUD-25: the dispatch log's stored shape and what a
@@ -406,6 +477,53 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-blind-ticks
           "node --test functions/.ci-emulator-lib/blindMeeting/scheduledTicks.emulator-test.js"
+      # FND-ZONE-10: an open application whose applicant no longer exists is
+      # closed by the matching tick through the existing cancel path (refund
+      # ledger decides, once). Its own session: it scans open applications.
+      - name: FND-ZONE-10 withdrawn applicant's open application (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blindx-withdrawn
+          "node --test functions/.ci-emulator-lib/blindMeeting/withdrawnApplicant.emulator-test.js"
+      # RES-21 residue: a departed member's participantInfo entry and
+      # per-meeting public-profile snapshot are removed on every leave /
+      # replacement / legacy membership sync / account deletion. Its own
+      # session.
+      - name: RES-21 profile remnants of a departed member (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blindx-remnants
+          "node --test functions/.ci-emulator-lib/blindMeeting/profileRemnants.emulator-test.js"
+      # FND-SCHED2-2/3: the push dispatch log carries no Bamboo owner uid, and
+      # account deletion removes the uid from every record without losing the
+      # de-duplication of the remaining recipients. Its own session.
+      - name: FND-SCHED2 dispatch log privacy (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blindx-dispatch
+          "node --test functions/.ci-emulator-lib/notificationDispatchLogPrivacy.emulator-test.js"
+      # FND-STAMP-1: the blind 3:3 stamp needs a beacon of a current member of
+      # the opposing team; a teammate, the caller's own beacon, a replaced /
+      # cancelled / no-show seat, another meeting and a forged field are
+      # refused; attendance is per person. Its own session.
+      - name: FND-STAMP-1 blind meeting stamp proximity (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blindx-stamp
+          "node --test functions/.ci-emulator-lib/blindMeeting/stampProximity.emulator-test.js"
+      # Operator scripts of this round: dry-run by default, production needs
+      # two explicit flags, idempotent, per-document re-check. They load the
+      # compiled functions from functions/.ci-emulator-lib.
+      - name: Residue correction script (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blindx-corrections
+          "node --test scripts/blindx_residue_correction.emulator-test.mjs"
+      - name: Promise reminder backfill script (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blindx-reminders
+          "node --test scripts/promise_reminder_backfill.emulator-test.mjs"
 
   rules-attack-suite:
     # The second rules suite (test/firestore_rules, 208 tests: account-takeover
