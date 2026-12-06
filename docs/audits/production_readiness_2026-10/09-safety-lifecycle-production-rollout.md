@@ -22,6 +22,10 @@ states and are reported separately everywhere below.
 | 2026-12-06 | **PR #160 merged into `security/integration` as `95bf415c`** (owner's word, merge commit, head `87b9d70d`, 13 / 13 checks). BLINDX, AUTHX, MOD were cut off by a usage limit and resumed from their progress notes. Drift tooling written under `.tmp/lead-tools/drift/` (`symbol_fingerprint.js`, `fetch_live.sh`, `compare.js`); the 103 live source archives are being read (read-only). |
 
 | 2026-12-06 | Drift tool validated on the working tree (PRELIMINARY — the tree is still being edited; the plan uses a rerun at the final SHA): 103 live functions → 7 same, 92 drifted, 4 not in the candidate (`saveUserPhoneHash`, `onUserPhoneHashUpsert`, `onFestivalChatMessageCreated`, `sendUpcomingPromiseReminderPushes`). 34 live archives carry a different `package-lock.json`. Three archives (`checkCommunityModerationDeadlines`, `setCommunityReportReviewing`, `restoreCommunityAccount`, all revision 00001 of 2026-09-17) no longer exist at the recorded generation; the generation uploaded 24 s later stands in for them. Two tool defects found and fixed on the way (sub-folders not extracted; line-number-sensitive keys) — the first pass was discarded. Privacy-notice gate G1 recorded (§9, `09a`). |
+| 2026-12-06 | AUTHX, BLINDX, MOD finished (§4.3–4.5). Lead verification on the integrated tree (§7). Commits `a7418284` (server, rules, indexes, scripts), `64b03419` (client), `d9702d37` (CI, ledger, `09a`); branch pushed; **PR #161** opened against `security/integration`. Web release build and Android production debug APK build: both succeeded. Drift recomputed at `d9702d37` (§8). |
+| 2026-12-06 | **Production, additive only:** field index `edges.counterpartUid` (ASC, collection + collection group) deployed with `firebase deploy --only firestore:indexes` (composite set already 40 / 40, nothing removed; the rules release stayed `19d95b64`). Secret `SANCTION_IDENTITY_HMAC_KEY` created: one version, `v1:` + 64 characters from a CSPRNG piped straight into Secret Manager (never printed, never on disk; only the format was checked), automatic replication like the other secrets, no IAM binding yet (the deploy binds the runtime service account). Cost: one active secret version, at most USD 0.06 a month. |
+
+| 2026-12-06 | **PR #161 CI 13 / 13 green, CLEAN, MERGEABLE at `d9702d37`** (not merged — owner's call). **Production rollout of the candidate (§8.4):** 101 functions deployed through the guard in 17 batches (85 drifted + 16 new), 100 serving, 1 created but not serving (traffic pin, G14), 10 held (§8.3); Firestore rules released (`19d95b64` → `fef2099d`, content identical to `firestore.rules` at `d9702d37`); Hosting released (security headers, two AASA paths). No migration, deletion, recommender rebuild or client release was done. |
 
 ## 1. Owner policies of this round (decided — not re-asked)
 
@@ -222,7 +226,7 @@ run the image `recs-pipeline:privacy-gate-501f6dc-20260905` (built
 States here are the work package's own observations until §7 (lead
 verification on the integrated tree) says otherwise.
 
-### 4.0 SAFE — lifecycle server core (finished 2026-12-04; not deployed)
+### 4.0 SAFE — lifecycle server core (finished 2026-12-04; production state: §8.3 / §8.4)
 
 Modules: `functions/src/safety/{retentionPolicy,identity,store,blockCarryover,appeals,retentionEngine}.ts`; `sanctionIdentityRegistry.ts` is now a thin facade with the old export names.
 
@@ -253,7 +257,7 @@ Open from this package:
 - FND-SAFE-10 (owner / legal review): appeal text lives as long as the identity; an indefinite suspension has no review date; a clemency-lifted ban becomes a 1-year confirmed violation; review extension is capped at 3 years; a mailbox-less account's sanction cannot follow it; carried-over block edges live as long as the identity.
 - Client: no appeal form and no display of `suspensionEndsAt` / category yet.
 
-### 4.1 STAMP — safety stamp (finished 2026-12-04; not deployed)
+### 4.1 STAMP — safety stamp (finished 2026-12-04; production state: §8.3 / §8.4)
 
 **S1 — only the other side counts (FND-C3-1).**
 - Before (read from source): the server checked no proximity at all (`verification` was a stored client blob); the advertised UUID was `sha1(promiseId::userId)`, computable by any participant; a client-written "web" platform flag skipped Bluetooth; in a group room any other participant, teammates included, satisfied the client.
@@ -273,7 +277,7 @@ Changed exports: `submitSafetyStamp`, `prepareSafetyStampProximity` (new), `onSe
 
 New server strings: "안전도장을 찍으려면 앱을 최신 버전으로 업데이트해주세요.", "상대방이 가까이 있는 것이 확인되지 않았어요. 휴대폰을 가까이 두고 다시 시도해주세요.", "지금은 안전도장을 찍을 수 없어요."
 
-### 4.2 HIDE — hidden Bamboo content, operator reasons, direct writes (finished 2026-12-04; not deployed)
+### 4.2 HIDE — hidden Bamboo content, operator reasons, direct writes (finished 2026-12-04; production state: §8.3 / §8.4)
 
 **H1 — FND-MOD2-2 (P0-3).**
 - Before: the read rule was `isSignedIn() && !isPlayReviewSession()` only, so a hidden post or comment could be read by `get`, by an unfiltered `list` and by a `moderationHidden == true` query; the hide job wrote one shared `moderationActionedAt` / `updatedAt` on every public document of a batch (up to 200), linking one anonymous author's posts.
@@ -296,7 +300,7 @@ Changed exports: the seven moderation console callables and `checkCommunityModer
 
 Findings: FND-HIDE-1 (account deletion writes one shared `updatedAt` on a deleted account's Bamboo documents — unreadable by clients now, still linkable in the database), FND-HIDE-2 (comments under a hidden post stay listable → MOD M6), FND-HIDE-3 (client `create` of `users/{uid}` cannot be gated → MOD M6), FND-HIDE-4 (no sanctioned-account screen in the client → MOD M5), FND-HIDE-5 (posts hidden in one batch vanish at the same moment: inherent), FND-HIDE-6 (a client build between the P0-3 change and now queried "my posts" by id list; under the new rules only that tab would be refused — whether that build was ever distributed is not known), FND-HIDE-7 (an old client shows a generic error instead of "deleted" for a hidden post's detail).
 
-### 4.3 AUTHX — contact blocks, mailbox binding key, transaction queries (finished 2026-12-06; not deployed)
+### 4.3 AUTHX — contact blocks, mailbox binding key, transaction queries (finished 2026-12-06; production state: §8.3 / §8.4)
 
 **A1 — AUD-05 `syncContactBlocks`.** Reproduced on the pre-fix build in the emulator: the response told a registered number from an unregistered one (`matchedUserCount`, `newlyBlockedPairCount`), the caller-readable `users/{uid}/contactBlockedHashes/{hash}.matchedUserIds` named the matched uid, the other party could read an edge marked `viaPhoneHash`, and matching ran inline (timing).
 - Now: `functions/src/contactBlocks.ts`. Response `{acceptedHashCount, invalidHashCount}` (a function of the input only); no match field on any stored document; counts-only logs; response floor `1500 + 3·n` ms; ≤ 1,000 hashes per call (a longer array is refused whole), 10 calls and 10,000 hashes per KST day, 10,000 stored per account; verified, active accounts only; the pair is removed from today's and yesterday's materialised recommendations; the edge keeps `source: "contacts"` across re-registration. Client: no match / blocked counts on the result screen, 1,000-hash chunks, and the block-list query filters `source in ['report','report_mutual','block']`.
@@ -321,7 +325,7 @@ Reported by the package as failing on the shared tree, caused by MOD's edits: `s
 
 Findings FND-AUTHX-1…13 (the report's numbering): 1–3 block-edge visibility and its rollout (G11); 4 phone-hash retention; 5 empty `verifiedPhoneHashIndex`; 6 contact match = full block; 7 pending reservations; 8 `emailHashPrefix` in one log line; 9 five legacy holders without a binding document; 10 the same in-transaction query pattern in `adultIdentityOwnership.planAdultIdentityClaim`; 11 = FND-SAFE-4; 12 same-mailbox serialisation; 13 `recommendationExclusions` not reviewed.
 
-### 4.4 BLINDX — blind meeting, scheduler and residue items (finished 2026-12-06; not deployed)
+### 4.4 BLINDX — blind meeting, scheduler and residue items (finished 2026-12-06; production state: §8.3 / §8.4)
 
 | Item | Before (evidence) | Now | Observed by the package |
 |---|---|---|---|
@@ -347,7 +351,7 @@ Findings FND-BLINDX-1…14; the ones that stay open: 1 (`detachGroupChatMember` 
 
 Owner decisions: old-client policy for the blind stamp; whether the blind stamp should need device location (captured by the shared check, not sent); the 3 legacy dispatch records and whether to keep `userIds`; the 2 team groups and the legacy `awaiting_acceptance` meeting; script vs tick for the one orphan application.
 
-### 4.5 MOD — moderation through the safety store, alerts, false reports, appeals (finished 2026-12-06; not deployed)
+### 4.5 MOD — moderation through the safety store, alerts, false reports, appeals (finished 2026-12-06; production state: §8.3 / §8.4)
 
 **M1 — console decisions go through the store (FND-SAFE-9).** Before: the report decision and the sanction were two transactions, so two different concurrent decisions could leave the account banned and the report dismissed (reproduced, R5); restoring an account could lift ANOTHER account's sanction record (H4); a lift failed when the identity had no current account (H6). Now: `decideCommunityReport` reads and writes the report, the audit record and the hide job inside the store's confirm transaction. Decisions: dismiss, close, confirm_violation, warn, suspend_temporary (1 hour … 365 days), suspend, ban, restrict (operator only; effect and end condition mandatory; nothing automatic). Deterministic ids (`rs_` final sanction, `ri_` investigation restriction, `rp_` reporter sanction). A withdrawn target is bound to its identity and is never restored; a target that cannot be bound returns `target_unbindable` and can only be closed or dismissed. Operator free text only in `moderation_audit_logs`. The callable gate normalises an ended timed suspension without an extra read.
 
@@ -376,20 +380,118 @@ Changed exports: `decideCommunityReport`, `decideCommunityReporterSanction` (new
 
 Findings FND-MOD-1…16, the ones that stay open: 1 (a comment listener that is already attached keeps streaming after its post is hidden — Rules do not re-evaluate an open stream; the author's own comments are hidden individually by the hide job); 2 (after a timed suspension ends, direct writes stay refused until a gate callable or the daily run normalises the document — fail-closed); 3 / 4 (which sanctions hide Bamboo content; un-hide on restore — product decisions; once a hide job is purged, un-hide is impossible); 6 (timing side channel on the report-after-withdrawal path); 7 (an accepted appeal against a pre-store sanction is not lifted by the store: the response lists `sanctionsNotInStore`); 9 (a mailbox-less account's sanction cannot follow it); 12 (`createFirebaseCustomToken` re-creates the shell of a deleted Kakao uid server-side); 13 (one ticket document per refused completion, no rate limit other than the mailbox proof); 15 (retention of the minimal closure record — product decision); 16 (permanent / indefinite sanctions disable the Auth user, so the signed-in sanction screen is reachable only for timed suspensions and restrictions; the rest arrive through the ticket path).
 
+## 7. Lead verification of the integrated tree (2026-12-06, observed directly)
+
+Run by the lead on the tree that became `d9702d37`, after all six packages had finished — not taken from the packages' reports.
+
+| Check | Result |
+|---|---|
+| `tsc` (functions) | clean |
+| Functions unit tests | 1371 / 1371 |
+| Functions emulator suites (the CI list, 52 steps) | 52 / 52 steps, 678 / 678 tests |
+| Firestore rules / Storage rules / attack suite | 473 / 473, 8 / 8, 209 / 209 |
+| `build_p03_transition_rules.mjs --check` | ok |
+| Operator script unit tests | 26 / 26 |
+| `pytest` (repository root) | 2432 passed, 0 failed (17 skip marks) |
+| `dart format` / `flutter analyze` | clean / clean |
+| Flutter tests | 1831 / 1831 (one source-contract test extended for the blind stamp screen, see `safety_stamp_ios_bluetooth_gate_test.dart`) |
+| Web release build, Android production debug APK | both built |
+| GitHub CI on PR #161 (`d9702d37`) | 13 / 13 green (the functions emulator job: 61 / 61 steps) |
+
+Not verified anywhere: the iOS native change (not compiled), Bluetooth on devices, real e-mail delivery, real payments, callables through production App Check.
+
+## 8. Production: drift, plan, rollout
+
+### 8.1 Drift at `d9702d37` (symbol reachability per export, live archive vs candidate)
+
+103 live functions: **92 drifted, 7 identical** (`onAvatarJobSourceRetention`, `onMatchUpdated`, `appStoreServerNotifications`, `googlePlayRefundRtdn`, `onClipEmbeddingSourceRetention`, `onAvatarClipAfterSelection`, `onDeviceTokenWritten`), **4 not in the candidate** (`saveUserPhoneHash`, `onUserPhoneHashUpsert`, `onFestivalChatMessageCreated`, `sendUpcomingPromiseReminderPushes` — RES-04 / the no-op scheduler, G7). The candidate has 118 endpoints: 99 live + **19 new**. 34 live archives were built from a different `package-lock.json`. Nothing of PR #158 – #161 had been deployed before this rollout (functions last updated 2026-08 … 2026-11-11), which is why almost every function differs. Three live archives are proxies (§0).
+
+Request logs, last 30 days (read-only): every request that did not come from Cloud Scheduler / Cloud Tasks is from the lead's own rollout probes of 2026-11-10 / 11 — **no user traffic reached a callable in 30 days.** The "quiet hour" note of §4.3 therefore had nothing to wait for; it stays a rule for later deploys.
+
+### 8.2 Environment (guard run against all 92 drifted functions, read-only)
+
+995 differences, **0 removals**: 989 additions (older revisions predate canonical keys) and 6 changes of `RESEND_FROM_EMAIL` on avatar functions whose live value has the sender name stored as three literal question marks (a mis-encoded earlier deploy; the dotenv holds the correct UTF-8 name; none of those functions sends mail). Every addition was checked against the code reachable from that function (G12): 7 are read, 982 are inert.
+
+### 8.3 Held, with the reason (10 of 118 endpoints; one more deployed but not serving)
+
+| Function | Gate |
+|---|---|
+| `cleanupAvatarMedia`, `purgeAccountDeletionRetention` | G1 |
+| `submitSafetyStamp`, `blindMeetingAction`, `prepareSafetyStampProximity` (new) | G4 |
+| `beginAvatarGenerationFromOnboardingPhotos` | G12 |
+| `blindMeetingMatchingTick` | G13 |
+| `backfillVerifiedPhoneHashIndex` (new) | G11 |
+| `purgeLegacyKakaoPhoneHashes` (new) | G6 |
+| `approveAvatarCandidate`; `getChatRealProfilePhoto` (deployed in B07, not serving) | G14 |
+
+Mixed-version check for the held set: the blind lifecycle tick does not read proximity evidence (only the stamp action verifies it), so the old action and the new tick agree on the stored state; the live purge keeps running its three stages as today; a sanction confirmed on a live account is bound at confirmation, independent of the withdrawal path.
+
+Old-client effects of what IS deployed (none observed — no traffic): `syncContactBlocks` answers `{acceptedHashCount, invalidHashCount}` (an installed build shows "0 matched"), and accepts 1,000 hashes per call where the live revision took 5,000 (an installed build sends its whole address book in one call, so a larger one is refused until the update).
+
+### 8.4 Rollout log
+
+Plan: `.tmp/lead-tools/deploy/batches.json` (17 batches, 102 functions: 86 drifted + 16 new), driver `run_batches.js` on top of `scripts/deploy_functions_guarded.sh` (one declaration per key and operation, generated from the guard's own findings; retry-declaring event functions one at a time). Rollback targets: `.tmp/lead-tools/deploy/pre_deploy_revisions.tsv` (serving revision of all 104 services before the first batch); rules release before: `19d95b64` (= `firestore.rules` at `f460c3cf`).
+
+**Result (2026-12-06, 20:01 – 20:55 KST).** Every batch: guard PASS before and after (environment of the new revision equal to the dotenv, 32 keys, plus the declared secrets), then a post-check per function (new revision ready and serving 100 %, secrets bound, an empty unauthenticated POST to every callable answered 401).
+
+| Batch | Functions (previous → serving revision) |
+|---|---|
+| B01-moderation-console | `getCommunityModerationAccess` 00002-tef → 00003-yik; `checkCommunityModerationDeadlines` 00001-tot → 00002-boy; `setCommunityReportReviewing` 00001-yup → 00002-tag; `listCommunityModerationReports` 00001-bev → 00002-mem; `decideCommunityReport` 00002-xab → 00003-cuz; `restoreCommunityAccount` 00001-jad → 00002-pog |
+| B02-moderation-new-a | `getCommunityModerationReport` new → 00001-ref; `liftDeletedAccountSanction` new → 00001-hac; `decideCommunityReporterSanction` new → 00001-mof; `listCommunityReporterFindings` new → 00001-hav; `liftCommunitySanction` new → 00001-kob; `listCommunityAppeals` new → 00001-miz |
+| B03-moderation-new-b | `getCommunityAppeal` new → 00001-qub; `decideCommunityAppeal` new → 00001-wir; `listCommunityRetentionReviews` new → 00001-zim; `decideCommunityRetentionReview` new → 00001-lac; `setCommunityLegalHold` new → 00001-hih; `clearCommunityLegalHold` new → 00001-yuy |
+| B04-appeals-recs-new | `submitSafetyAppeal` new → 00001-jow; `submitSafetyAppealWithTicket` new → 00001-zag; `onDepartmentRecommendationPrivacySync` new → 00001-ced; `onUserRecommendationPrivacyBootstrap` new → 00001-yof |
+| B05-community | `createCommunityPost` 00003-mol → 00004-vat; `createCommunityComment` 00003-moj → 00004-vux; `deleteCommunityPost` 00001-naw → 00002-jin; `deleteCommunityComment` 00001-gim → 00002-joh; `reportBambooContent` 00001-her → 00002-dip; `reportAndBlockUser` 00010-yav → 00011-wiq; `submitIssueReport` 00002-cud → 00003-mac; `submitInquiry` 00002-bat → 00003-yug |
+| B06-notify-events | `onInteractionCreated` 00009-zap → 00010-gul; `onRecEventCreated` 00008-sub → 00009-daq; `onBambooCommentCreated` 00009-dah → 00010-ner; `onBambooPostLikeCreated` 00008-wij → 00009-yem; `onAskCreated` 00008-nob → 00009-sig; `sendDailyUnreadChatDigests` 00009-quq → 00010-peq; `onUserPublicProfileSync` 00004-nov → 00005-cib; `onEventTeamSetupWritten` 00002-vol → 00006-qun |
+| B07-chat-support | `sendChatText` 00003-dun → 00004-qes; `unlockDirectChat` 00007-dac → 00008-dut; `openSupportChat` 00001-nes → 00002-ril; `listSupportUsers` 00001-nal → 00002-laz; `getChatRealProfilePhoto` 00007-doq → 00007-doq (**created 00013-zow, NOT serving — G14**); `updateProfileVisibility` 00001-joh → 00002-bet; `recordTermsAcceptance` 00001-dor → 00002-ciq |
+| B08-auth | `sendStudentVerificationEmail` 00004-xuk → 00005-dec; `completeStudentEmailLink` 00003-mir → 00004-wos; `completePrimaryStudentEmailAuth` 00002-nan → 00003-veb; `sendPrimaryStudentEmailLink` 00003-boh → 00004-ray; `purgeExpiredEmailLinkTokens` 00004-yek → 00005-bid; `playReviewSignIn` 00004-new → 00005-yim; `preparePlayReviewSession` 00006-noy → 00007-duc; `getPlayReviewFeed` 00001-ziy → 00002-nuz; `purchasePlayReviewRecommendationRefresh` 00001-qib → 00002-zos |
+| B09-kakao-friends | `createFirebaseCustomToken` 00010-dob → 00011-qas; `linkKakaoFriendIdentity` 00001-xip → 00002-sal; `syncKakaoTalkFriendBlocks` 00003-run → 00004-pun; `createKakaoFriendPairsOnce` 00001-pas → 00002-rof; `setKakaoFriendAvoidanceEnabled` 00001-xoz → 00002-lod; `beginKakaoFriendRecommendationPrivacySync` 00001-xis → 00002-hik; `createFriendInvite` 00009-cew → 00010-mab; `acceptFriendInvite` 00009-xag → 00010-jem; `previewInviteToken` 00001-fuw → 00002-vev |
+| B10-team-season | `ensureEventTeamSetup` 00008-xok → 00009-bat; `createEventTeamInvite` 00010-vin → 00011-dos; `respondEventTeamInvite` 00008-sab → 00009-woy; `createEventTeamShareInvite` 00001-fex → 00002-qiw; `redeemEventTeamShareInvite` 00001-fum → 00002-kib; `createTeamMeetingRequest` 00009-hok → 00010-tiy; `respondTeamMeetingRequest` 00009-wes → 00010-tej; `spinSeasonMeetingRoulette` 00009-tej → 00010-hog |
+| B11-season-meeting | `reportSeasonMeetingNoShow` 00002-quw → 00003-nar; `cancelSeasonMeeting` 00002-vaw → 00003-nof; `refundSeasonMeetingDeposit` 00002-qip → 00003-fin; `createSeasonMeetingDepositIntent` 00002-mez → 00003-bav; `claimSeasonMeetingReplacementSeat` 00002-cah → 00003-cis; `submitSafetyStampFollowUp` 00002-ziz → 00003-raw; `autoCompleteExpiredGoodbyeSafetyStamps` 00008-yew → 00009-den |
+| B12-hearts-adult-contacts | `spendHearts` 00002-lat → 00003-mow; `grantPurchasedHearts` 00009-piv → 00010-gur; `purchaseRecommendationRefresh` 00001-mom → 00002-zox; `verifyAdultIdentityAfterLogin` 00003-wob → 00004-ful; `syncContactBlocks` 00007-huz → 00009-rin |
+| B13-blind-icebreaker-reminders | `blindMeetingOps` 00003-laz → 00004-dux; `blindMeetingLifecycleTick` 00005-guh → 00006-jug; `meetingIcebreakerAction` 00001-kiv → 00002-qaq; `meetingIcebreakerReconcileTick` 00001-yew → 00002-jey; `dispatchMeetingIcebreakerPrompt` 00003-bob → 00004-yih; `syncMeetingIcebreakerFromPromise` 00001-wob → 00002-wer; `dispatchPromiseReminder` 00008-zad → 00009-bir; `schedulePromiseReminderTask` 00006-dol → 00007-xej |
+| B14-avatar | `getAvatarJobCandidates` 00014-res → 00015-lex; `getCurrentAvatarGenerationStatus` 00010-kul → 00011-xoc; `retryCurrentAvatarGeneration` 00010-gev → 00011-nic; `replaceAvatarGeneration` 00006-sof → 00007-fus; `prewarmAvatarWorker` 00001-qaf → 00002-det; `uploadOnboardingPhoto` 00005-mim → 00006-yus; `recoverAvatarSourceRetention` 00007-lav → 00008-qik |
+| S1-onChatMessageCreated | `onChatMessageCreated` 00010-vok → 00011-son |
+| S2-onAvatarGenerationStateSync | `onAvatarGenerationStateSync` 00001-roq → 00002-dad |
+| S3-onSeasonMeetingPromiseWritten | `onSeasonMeetingPromiseWritten` 00001-jex → 00002-hux |
+
+- **101 deployed, 100 serving.** `getChatRealProfilePhoto` got revision `00013-zow`, which Cloud Run retired at once: the service is pinned to `00007-doq` (G14). Nothing was changed about the pin.
+- **Held functions verified untouched** (same serving revision as before the rollout): `cleanupAvatarMedia` 00016-cap, `purgeAccountDeletionRetention` 00007-din, `submitSafetyStamp` 00002-med, `blindMeetingAction` 00020-dip, `beginAvatarGenerationFromOnboardingPhotos` 00006-wix (still without `AVATAR_UPLOAD_ALLOWED_UIDS`), `blindMeetingMatchingTick` 00006-fes, `approveAvatarCandidate` 00019-xir; the three new held callables do not exist.
+- **Secret:** `SANCTION_IDENTITY_HMAC_KEY` is mounted on exactly the eight deployed functions that declare it (`completePrimaryStudentEmailAuth`, `completeStudentEmailLink`, `sendStudentVerificationEmail`, `decideCommunityReport`, `decideCommunityReporterSanction`, `restoreCommunityAccount`, `liftDeletedAccountSanction`, `submitSafetyAppeal`); its only IAM binding is `secretAccessor` for the functions runtime service account (added by the deploy; all functions run as that one account, so it cannot be narrower without giving the functions their own accounts).
+- **Functions total:** 103 → 119 (16 new). Eventarc triggers of the two new event functions exist.
+- **Rules:** `firebase deploy --only firestore:rules`; live ruleset `fef2099d` (2026-12-06T11:56:21Z), 133,690 characters, byte-identical (after line-ending normalisation) to `firestore.rules` at `d9702d37`; the NEW-18 transitional chat rules are still in it. Storage rules: live already equal to the repository, not released. Rollback: release ruleset `19d95b64`.
+- **Hosting:** live differed from `public/` in one file (AASA, two `/__/auth/links` paths) and in the headers. After the release `curl -I` shows `X-Frame-Options: SAMEORIGIN`, `Content-Security-Policy: frame-ancestors 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin` on `/privacy.html`, `/account-deletion.html`, `/auth/email-link` and the AASA file; `/__/auth/iframe` carries no frame restriction (as designed). All 18 files equal to `public/` (RES-20 header check closed).
+- **Smoke (production, read-only or refused requests only):** scheduler ticks on the new revisions answered 200 (`blindMeetingLifecycleTick`, `meetingIcebreakerReconcileTick`, `checkCommunityModerationDeadlines`, `autoCompleteExpiredGoodbyeSafetyStamps`; the daily jobs had not run yet when this was written); no 5xx and no application-level error on any service since the first batch; unauthenticated Firestore REST reads of `users`, `bambooPosts`, `reports`, `moderation_audit_logs` and the four `safety*` collections and an unauthenticated write → 403. The lifecycle tick logs "legacy acceptance meetings normalized … repair_pending" for one meeting on the new revision exactly as the old revision did every five minutes before (pre-existing, no new write).
+- **Noise to expect:** within seconds of each new revision, browser-like scanners send `GET /` to the new URL (400 / 404 on callables, 403 on scheduler functions); the callable framework logs those as ERROR "Invalid request".
+- **Not done in production, and why:** authenticated rules probes and any callable behind App Check (would need throwaway production accounts — not created in this round; the behaviour is covered by the emulator suites of §7); real e-mail delivery; Kakao sign-in with the new `KAKAO_APP_ID` check (no client traffic; a wrong app id would refuse every Kakao token, so the first real sign-in should be watched); payments.
+
+### 8.5 Not rolled out (each needs the owner)
+
+| What | State | Needs |
+|---|---|---|
+| Held functions (§8.3) | live revisions unchanged | G1, G4, G11, G12, G13, G14, G6 |
+| Data migrations (`strip`, `report-kind`, notice `user-reason`, season schedule mirror, `blindx_residue_correction`, `promise_reminder_backfill`, `adultIdentityOwners` backfill) | dry-run counts only (§4), nothing applied | approval per migration (G6) |
+| RES-04 function deletions and the no-op scheduler `sendUpcomingPromiseReminderPushes` | still live (it still answers 200 every five minutes) | approval (G7) |
+| Recommender image (`recs-*` jobs still on the image of 2026-09-05, without the always-enforced campus-life-zone policy) | not rebuilt | approval (G8). Estimate, not a quote: one Cloud Build of roughly 10 – 20 build-minutes (inside the monthly free build minutes of the default pool; otherwise well under USD 0.20) and one more image in Artifact Registry (about USD 0.10 – 0.30 a month until the old tag is removed). The larger question is behavioural: the next daily run recomputes with the new policy. |
+| RES-13 bucket IAM narrowing, RES-19 debug tokens | untouched | approval |
+| Client (sanction / appeal screen, opposing-side stamp, contact-block result, new strings) | merged in the PR, not released | NEW-12 upload key, device verification |
+
 ## 9. Gates before production activation
 
 A gate is something that must be true before the named thing runs in production. "Deployed" never implies "gate passed".
 
 | # | Gate | Blocks | Owner of the gate | State (2026-12-06) |
 |---|---|---|---|---|
-| G1 | **Privacy notice.** The published policy says account data is destroyed without delay after withdrawal; its only exception names report / sanction / dispute records. The 30-day identity of an ORDINARY withdrawal and the block carry-over are outside that notice (`09a-privacy-policy-and-operations-draft.md` §1). Legal review, revised `public/privacy.html` + `public/account-deletion.html`, an effective date. | Every function that writes a safety identity: `cleanupAvatarMedia`, `completePrimaryStudentEmailAuth`, `completeStudentEmailLink`, `sendStudentVerificationEmail`, `purgeAccountDeletionRetention`, `submitSafetyAppeal`, the moderation console callables that confirm / lift sanctions | owner + legal | `REQUIRES_LEGAL_REVIEW`. Draft written (09a); nothing published. |
-| G2 | Secret `SANCTION_IDENTITY_HMAC_KEY` exists (format `v1:<key>`), bound only to the functions that list it. | the same functions (the deploy guard refuses without it) | lead, after G1 | not created (`NOT_FOUND`) |
-| G3 | Index `edges.counterpartUid` (collection group) is READY. | `cleanupAvatarMedia` (FND-SAFE-1) | lead | in `firestore.indexes.json`, not deployed |
+| G1 | **Privacy notice.** The published policy says account data is destroyed without delay after withdrawal; its only exception names report / sanction / dispute records. The 30-day identity of an ORDINARY withdrawal and the block carry-over are outside that notice (`09a-privacy-policy-and-operations-draft.md` §1). Legal review, revised `public/privacy.html` + `public/account-deletion.html`, an effective date. | **`cleanupAvatarMedia` and `purgeAccountDeletionRetention`** — the only two deployable functions from which `captureSafetyIdentityOnUserMutation` / `captureBlockCarryover` are reachable (symbol reachability over all 118 endpoints, 2026-12-06; the daily purge reaches them through the deleted-account avatar clean-up, which uses the same executor as the withdrawal), i.e. the only writers of the un-noticed records. The other safety functions read or consume an identity, or write one for a sanctioned / reported account, which the published exception ("report / sanction / dispute records") names. While both stay on their live revisions (2026-11-10): a sanction confirmed on a LIVE account is still bound to its mailbox at confirmation (`confirmSafetySanction` creates the identity) and survives the withdrawal; what does not work is a withdrawal BEFORE the decision (the open report is not carried), block carry-over, the X3 dispatch-log clean-up on deletion, and the `safetyRetention` purge stage (nothing to purge yet: 0 safety documents). | owner + legal | `REQUIRES_LEGAL_REVIEW`. Draft written (09a); nothing published. |
+| G2 | Secret `SANCTION_IDENTITY_HMAC_KEY` exists (format `v1:<key>`), bound only to the functions that list it. | the same functions (the deploy guard refuses without it) | lead | **done 2026-12-06** — version 1 enabled; bound per function by the deploy (§8.4). Created before G1 was answered because the auth and moderation functions need it and none of them writes an un-noticed record. |
+| G3 | Index `edges.counterpartUid` (collection group) is READY. | `cleanupAvatarMedia` (FND-SAFE-1) | lead | **done 2026-12-06** — READY (collection + collection group) |
 | G4 | **Client coupling.** `submitSafetyStamp` requires proximity evidence that no released client sends (`SAFETY_STAMP_LEGACY_CLIENT_POLICY = "refuse"`). | `submitSafetyStamp`, `prepareSafetyStampProximity`, and `blindMeetingAction` (its blind 3:3 stamp action follows the same policy — §4.4 X6) | owner (client release; the upload key is still pending — NEW-12). Alternative the owner may choose: an interim policy that keeps accepting evidence-less requests until the new client is out (status quo for old clients, hole stays open meanwhile). | hold |
-| G5 | Order: functions → rules → migrations. The new rules refuse a suspended account's direct writes on the stored status, so the server-side normalisation of an ended timed suspension must be live first. | `firestore.rules` | lead | not deployed |
+| G5 | Order: functions → rules → migrations. The new rules refuse a suspended account's direct writes on the stored status, so the server-side normalisation of an ended timed suspension must be live first. | `firestore.rules` | lead | **done 2026-12-06** — gate callables first (B01 – B14), rules last (`fef2099d`) |
 | G6 | Each data migration: read-only inventory → dry-run → owner approval → small batches. | every `--apply` | owner | none applied |
 | G7 | Deleting production functions (RES-04) and the no-op scheduler job. | deletions | owner | not approved |
 | G8 | Recommender image rebuild (billable Cloud Build) — expected cost reported first. | `recs-*` jobs | owner | not built |
 | G9 | New user-visible strings and the sanction / appeal screen need a client release. | client | owner | `CLIENT_RELEASE_PENDING` |
 | G10 | iOS: `AppDelegate.swift` changes are not compiled; BLE needs devices. | iOS release | owner | `REQUIRES_DEVICE_VERIFICATION` |
+| G12 | **Deploy environment carries a closed-beta allowlist.** The canonical dotenv / key manifest has a NON-EMPTY `AVATAR_UPLOAD_ALLOWED_UIDS`. Its only reader is the avatar admission path (`evaluateAvatarUploadAllowlist`), reachable from exactly one function, whose live revision (2026-09-09) runs WITHOUT the key — the allowlist was taken off on 2026-09-07. Deploying that function with today's file would refuse avatar generation for every account not on the list. On the 35 other functions that lack the key it is inert (not reachable). Found by the per-function check of every added key against reachable code (`.tmp/lead-tools/deploy/env_reach.js`): of 989 key additions only 7 are read — `KAKAO_APP_ID` on the five Kakao functions (intended), `IAP_VERIFICATION_MODE=production` on `grantPurchasedHearts` (equal to the code default) and this one. | `beginAvatarGenerationFromOnboardingPhotos` (its account-state gate and other drift stay undeployed) | owner: remove the key from the dotenv + manifest (the lead does not delete keys from the owner's operational config), then deploy with the removal declared | hold |
+| G13 | **A scheduler that changes a legacy row on its first run.** The new `withdrawnApplicants` step closes the one open blind application whose applicant has no `users` document (§4.4 X1; no charge fields, so no refund). | `blindMeetingMatchingTick` | owner (let the tick close it, or inspect / correct it first) | hold |
+| G14 | **Traffic pinned by hand.** Two Cloud Run services do not route to "latest": `getchatrealprofilephoto` is pinned to revision `00007-doq` of **2026-07-27** (revisions 00008 – 00012 of 2026-07-30 and 2026-08-09 never served), `approveavatarcandidate` is pinned to `00019-xir` (its newest). No record of why was found in the repository, the ledgers or the notes; a pin like this is what a manual rollback leaves behind. A deploy creates a revision that is retired at once. | serving the candidate of `getChatRealProfilePhoto` (revision `00013-zow` exists since 2026-12-06 and is NOT serving) and `approveAvatarCandidate` (not deployed) | owner: say why the pins exist; then `gcloud run services update-traffic --to-latest` | hold. Consequence today: the real-photo callable in production is a build of 2026-07-27 — none of the later fixes on that path are live. |
 | G11 | **Client coupling (AUD-05).** A client whose block-list query filters on `source` is released and older builds are below the minimum supported build. | the `blocks/{uid}/targets` read restriction; `backfillVerifiedPhoneHashIndex` | owner (client release) | hold; the rule is NOT in `firestore.rules` |
