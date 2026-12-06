@@ -209,6 +209,8 @@ behaviour itself is verified in the emulator suites.
 
 | ID | State | Note |
 |---|---|---|
+| NEW-24 account-state gate on every callable | PRODUCTION_DEPLOYED (partial) | Live on every redeployed callable. Still on pre-gate revisions: `cleanupAvatarMedia` (G1), `submitSafetyStamp`, `blindMeetingAction` (G4), `beginAvatarGenerationFromOnboardingPhotos` (G12), `approveAvatarCandidate`, `getChatRealProfilePhoto` (G14) |
+| NEW-25 moderation console on an old tree | PRODUCTION_DEPLOYED | All five console functions of 2026-09-17 now run `d9702d37` (B01) |
 | DEPLOY-READINESS | closed | `KAKAO_APP_ID` set, retention is a code module (`retentionPolicy.ts`), secret created |
 | Sanction evasion by withdrawal (B-11 / RES-02, FND-SAFE-*) | PRODUCTION_DEPLOYED (partial) / REQUIRES_LEGAL_REVIEW | Live: sanction bound to the mailbox identity at confirmation, re-registration check (ban refused, remaining suspension inherited), appeals, console. Held (G1): the identity of an ORDINARY withdrawal, open reports carried over a withdrawal, block carry-over — `cleanupAvatarMedia`, `purgeAccountDeletionRetention` |
 | Purpose-based retention and purge (RES-07) | SOURCE_FIXED / CI_VERIFIED — deploy held (G1) | The purge stage lives in `purgeAccountDeletionRetention`; the live job still runs its three old stages |
