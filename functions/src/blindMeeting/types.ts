@@ -418,6 +418,23 @@ export function holdsChatMembership(status: ParticipantStatus): boolean {
   return CHAT_MEMBERSHIP_STATUSES.includes(status);
 }
 
+/**
+ * Seats their holder has left for good (left / cancelled, replaced, final
+ * no-show). RES-21: the copies of that person's profile kept for the other
+ * members (group-room `participantInfo`, `publicProfiles/{uid}` under the
+ * meeting) go with the seat. Deliberately NOT "everything that is not a chat
+ * member": a legacy `invited` / `accepted` seat is still a participant.
+ */
+export const VACATED_SEAT_STATUSES: ParticipantStatus[] = [
+  "cancelled",
+  "replaced",
+  "no_show",
+];
+
+export function hasVacatedSeat(status: ParticipantStatus): boolean {
+  return VACATED_SEAT_STATUSES.includes(status);
+}
+
 // -----------------------------------------------------------------------------
 // 파싱 헬퍼
 // -----------------------------------------------------------------------------

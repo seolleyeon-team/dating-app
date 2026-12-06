@@ -9,13 +9,24 @@
  *      the retention.
  * Both are pinned here: a new field or a new reader fails this test and forces
  * the retention policy to be looked at again.
+ *
+ * FND-SCHED2-1/2/3 added: an optional `meetingId` (ops view query),
+ * `relatedUserIds` (uids in a key that are not recipients), records without
+ * any uid for Bamboo pushes, and a third module that removes a deleted
+ * account's uid. None of them reads a record older than the retention for a
+ * decision: the pins below say what each of them may do.
  */
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 
-import { NOTIFICATION_DISPATCH_LOG_RETENTION_MS } from "./shared/notify";
+import {
+  NOTIFICATION_DISPATCH_LOG_COLLECTION,
+  NOTIFICATION_DISPATCH_LOG_RETENTION_MS,
+  buildDispatchLogRecord,
+  redactedDispatchLogId,
+} from "./shared/notify";
 
 const SRC = join(__dirname, "..", "src");
 const DAY = 24 * 60 * 60 * 1000;
@@ -47,58 +58,138 @@ test("the retention is 90 days", () => {
   assert.equal(NOTIFICATION_DISPATCH_LOG_RETENTION_MS, 90 * DAY);
 });
 
-test("a dispatch record stores key, type, recipient uids and two timestamps — nothing else", () => {
+const COLLECTION_USE = /collection\(\s*(?:"notificationDispatchLog"|NOTIFICATION_DISPATCH_LOG_COLLECTION)\s*\)/g;
+
+function sendPushOnceSource(): string {
   const notify = read("shared/notify.ts");
   const start = notify.indexOf("export async function sendPushOnce(");
   assert.notEqual(start, -1);
-  const body = notify.slice(start);
-  const setStart = body.indexOf("tx.set(ref, {");
-  assert.notEqual(setStart, -1, "sendPushOnce writes the record in its transaction");
-  const setEnd = body.indexOf("\n    });", setStart);
-  assert.notEqual(setEnd, -1);
-  const record = body
-    .slice(setStart + "tx.set(ref, {".length, setEnd)
-    .split("\n")
-    .filter((line) => !line.trim().startsWith("//"))
-    .join("\n");
-  const fields = [...record.matchAll(/^ {6}([A-Za-z]+)\b[:,]/gm)].map((match) => match[1]).sort();
-  assert.deepEqual(fields, ["createdAt", "expireAt", "key", "type", "userIds"]);
-  // No notification text and no device token ever reaches the log.
-  assert.doesNotMatch(record, /payload\.title|payload\.body|token/i);
-  assert.match(
-    record,
-    /expireAt: Timestamp\.fromMillis\(\s*Date\.now\(\) \+ NOTIFICATION_DISPATCH_LOG_RETENTION_MS\s*\)/
-  );
-});
+  const end = notify.indexOf("\n}\n", start);
+  assert.notEqual(end, -1);
+  return notify.slice(start, end);
+}
 
-test("the collection is touched by exactly two production modules", () => {
-  const users = productionSources().filter((rel) =>
-    /collection\(\s*"notificationDispatchLog"\s*\)/.test(read(rel))
+test("a dispatch record stores key, type, recipient uids and two timestamps — nothing else", () => {
+  const nowMs = Date.UTC(2026, 11, 4);
+  const record = buildDispatchLogRecord({ key: "k", type: "chat_message", userIds: ["u1", "u2"], nowMs });
+  assert.deepEqual(Object.keys(record).sort(), ["createdAt", "expireAt", "key", "type", "userIds"]);
+  assert.deepEqual([record.key, record.type, record.userIds], ["k", "chat_message", ["u1", "u2"]]);
+  assert.equal(
+    (record.expireAt as { toMillis(): number }).toMillis(),
+    nowMs + NOTIFICATION_DISPATCH_LOG_RETENTION_MS
   );
-  assert.deepEqual(users, ["blindMeeting/ops.ts", "shared/notify.ts"]);
-});
 
-test("the only writer / dedupe reader is a point lookup by key inside sendPushOnce", () => {
+  // The record is built in one place and sendPushOnce stores exactly that.
   const notify = read("shared/notify.ts");
-  const uses = notify.match(/collection\(\s*"notificationDispatchLog"\s*\)/g) ?? [];
-  assert.equal(uses.length, 1);
-  assert.match(
-    notify,
-    /const ref = db\(\)\.collection\("notificationDispatchLog"\)\.doc\(idempotencyKey\);/
-  );
+  const start = notify.indexOf("export function buildDispatchLogRecord(");
+  const builder = notify.slice(start, notify.indexOf("\n}\n", start));
+  // No notification text and no device token ever reaches the log.
+  assert.doesNotMatch(builder, /payload|title|body|token/i);
+  const send = sendPushOnceSource();
+  assert.match(send, /tx\.set\(\s*ref,\s*buildDispatchLogRecord\(\{/);
+  assert.equal((send.match(/tx\.(set|update|create|delete)\(/g) ?? []).length, 1, "one write, the record itself");
+});
+
+test("optional record fields: meetingId and relatedUserIds; an anonymous-recipient record names no uid at all", () => {
+  const nowMs = 1_800_000_000_000;
+  const meeting = buildDispatchLogRecord({
+    key: "k", type: "blind_meeting_cancelled", userIds: ["u1"], nowMs,
+    options: { meetingId: "m1", relatedUserIds: ["gone", "gone", ""], checkRedactedAlias: true, legacyKeys: ["old"] },
+  });
+  assert.deepEqual(Object.keys(meeting).sort(), ["createdAt", "expireAt", "key", "meetingId", "relatedUserIds", "type", "userIds"]);
+  assert.deepEqual([meeting.meetingId, meeting.relatedUserIds], ["m1", ["gone"]]);
+
+  const anonymous = buildDispatchLogRecord({
+    key: "push_community_comment_p1_c1", type: "community_comment", userIds: ["author_uid"], nowMs,
+    options: { anonymousRecipients: true, relatedUserIds: ["author_uid"] },
+  });
+  assert.deepEqual(Object.keys(anonymous).sort(), ["createdAt", "expireAt", "key", "recipientCount", "type", "userIds"]);
+  assert.deepEqual([anonymous.userIds, anonymous.recipientCount], [[], 1]);
+  assert.doesNotMatch(JSON.stringify({ ...anonymous, createdAt: null, expireAt: null }), /author_uid/);
+});
+
+test("FND-SCHED2-2: every Bamboo push goes through sendBambooPushOnce with a key that names no uid", () => {
+  const index = read("index.ts");
+  const calls = [...index.matchAll(/await sendBambooPushOnce\(\s*(\w+),/g)].map((match) => match[1]);
+  assert.deepEqual(calls, ["postOwnerUid", "parentOwnerUid", "postOwnerUid"]);
+  assert.match(index, /key: buildNotificationIdempotencyKey\(\["push_community_comment", postId, commentId\]\)/);
+  assert.match(index, /key: buildNotificationIdempotencyKey\(\["push_community_reply", postId, commentId\]\)/);
+  assert.match(index, /\{ key: likeEventKey \}/);
+  // No Bamboo owner uid is handed to the uid-recording sendPushOnce any more.
+  assert.doesNotMatch(index, /sendPushOnce\(\s*\[(postOwnerUid|parentOwnerUid)\]/);
+  const notify = read("shared/notify.ts");
+  const start = notify.indexOf("export async function sendBambooPushOnce(");
+  assert.match(notify.slice(start, notify.indexOf("\n}\n", start)), /anonymousRecipients: true/);
+});
+
+test("the redacted alias is a fixed-length digest that does not contain the key", () => {
+  const key = "blind_meeting_push_cancelled_meeting0000000000001_uidA-uidB_uidGone";
+  const id = redactedDispatchLogId(key);
+  assert.match(id, /^rd_[0-9a-f]{64}$/);
+  assert.equal(id, redactedDispatchLogId(key));
+  assert.notEqual(id, redactedDispatchLogId(`${key}x`));
+  assert.ok(!id.includes("uid"));
+});
+
+test("the collection is touched by exactly three production modules", () => {
+  assert.equal(NOTIFICATION_DISPATCH_LOG_COLLECTION, "notificationDispatchLog");
+  const users = productionSources().filter((rel) => (read(rel).match(COLLECTION_USE) ?? []).length > 0);
+  assert.deepEqual(users, [
+    "blindMeeting/ops.ts",
+    "notificationDispatchLogAccountDeletion.ts",
+    "shared/notify.ts",
+  ]);
+  // The name is spelled once (the constant); nothing reaches the collection around it.
+  const literal = productionSources().filter((rel) => read(rel).includes('"notificationDispatchLog"'));
+  assert.deepEqual(literal, ["shared/notify.ts"]);
+});
+
+test("the only writer of new records / dedupe reader is a point lookup by key inside sendPushOnce", () => {
+  const notify = read("shared/notify.ts");
+  assert.equal((notify.match(COLLECTION_USE) ?? []).length, 1);
+  const fn = sendPushOnceSource();
+  assert.match(fn, /const log = db\(\)\.collection\(NOTIFICATION_DISPATCH_LOG_COLLECTION\);/);
+  assert.match(fn, /const ref = log\.doc\(idempotencyKey\);/);
+  // Other ids (a legacy key, the redacted alias) are point lookups too, read
+  // with the key in one getAll; no query runs in the transaction.
+  assert.match(fn, /await tx\.getAll\(ref, \.\.\.alsoSuppressedBy\)/);
+  assert.doesNotMatch(fn, /\.where\(|\.orderBy\(|tx\.get\(/);
   // Dedupe asks "does the record exist": a record removed after the retention
   // simply makes the key usable again; no code compares against its age.
-  const start = notify.indexOf("export async function sendPushOnce(");
-  const fn = notify.slice(start);
   assert.match(fn, /if \(snap\.exists\) return false;/);
-  assert.doesNotMatch(fn, /snap\.get\(|snap\.data\(/);
+  assert.match(fn, /if \(others\.some\(\(other\) => other\.exists\)\) return false;/);
+  assert.doesNotMatch(fn, /snap\.get\(|snap\.data\(|other\.data\(|other\.get\(/);
 });
 
-test("the ops view reads only the newest records (bounded, newest first)", () => {
+test("FND-SCHED2-1: the ops view queries one meeting's records in bounded pages; it never reads the newest N of everything", () => {
   const ops = read("blindMeeting/ops.ts");
-  const at = ops.search(/collection\(\s*"notificationDispatchLog"\s*\)/);
-  assert.notEqual(at, -1);
-  const query = ops.slice(at, at + 200);
-  assert.match(query, /\.orderBy\(\s*"createdAt",\s*"desc"\s*\)\s*\.limit\(\s*\d+\s*\)\s*\.get\(\)/);
-  assert.equal((ops.match(/collection\(\s*"notificationDispatchLog"\s*\)/g) ?? []).length, 1);
+  assert.equal((ops.match(COLLECTION_USE) ?? []).length, 1);
+  const start = ops.indexOf("export async function loadBlindMeetingDispatches(");
+  assert.notEqual(start, -1);
+  const fn = ops.slice(start, ops.indexOf("\n}\n", start));
+  assert.match(fn, /\.where\("meetingId", "==", meetingId\)\s*\.orderBy\(FieldPath\.documentId\(\)\)\s*\.limit\(DISPATCH_VIEW_PAGE_SIZE\)/);
+  assert.match(fn, /\.orderBy\(FieldPath\.documentId\(\)\)\s*\.startAt\(base\)\s*\.endAt\(`\$\{base\}\\uf8ff`\)\s*\.limit\(DISPATCH_VIEW_PAGE_SIZE\)/);
+  assert.doesNotMatch(fn, /orderBy\(\s*"createdAt"/);
+  assert.doesNotMatch(ops, /doc\.id\.includes\(meetingId\)/);
+  assert.match(fn, /DISPATCH_VIEW_MAX_RECORDS/);
+});
+
+test("FND-SCHED2-3: the deletion module finds records by uid (two array-contains queries and one id range) and never drops one", () => {
+  const source = read("notificationDispatchLogAccountDeletion.ts");
+  assert.equal((source.match(COLLECTION_USE) ?? []).length, 2);
+  assert.match(source, /for \(const field of \["userIds", "relatedUserIds"\] as const\)/);
+  assert.match(source, /log\.where\(field, "array-contains", uid\)\.limit\(pageSize\)\.get\(\)/);
+  assert.match(source, /\.startAt\(likePrefix\)\s*\.endAt\(`\$\{likePrefix\}\\uf8ff`\)\s*\.limit\(pageSize\)/);
+  // Only these ways of reading: no unfiltered read of the log.
+  assert.equal((source.match(/\.get\(\)/g) ?? []).length, 2);
+  // A delete only ever follows the set of the same record under its new id.
+  const deletes = [...source.matchAll(/tx\.delete\(ref\)/g)].length;
+  assert.equal(deletes, 1);
+  assert.match(source, /tx\.set\(log\.doc\(targetId\), record\);\s*tx\.delete\(ref\);/);
+  assert.doesNotMatch(source, /batch\.delete\(|\.recursiveDelete\(|expireAt/);
+  // Called from exactly one place: the account-deletion executor.
+  const callers = productionSources().filter(
+    (rel) => rel !== "notificationDispatchLogAccountDeletion.ts" && read(rel).includes("neutraliseNotificationDispatchLogOrThrow(")
+  );
+  assert.deepEqual(callers, ["avatarCleanup.ts"]);
 });

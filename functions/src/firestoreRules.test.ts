@@ -60,8 +60,17 @@ test("optional session claims use fail-closed defaults", () => {
 test("owner private collections and app feedback rules fail closed", () => {
   assertContains(
     "device tokens must be owner-scoped with token/doc binding",
-    "match /deviceTokens/{token} { allow get, list: if isSelf(kakaoUserId); allow create, update: if isSelf(kakaoUserId) && request.resource.data.userId is string && request.resource.data.userId == kakaoUserId && request.resource.data.token is string && request.resource.data.token == token; allow delete: if isSelf(kakaoUserId); }"
+    "allow create, update: if isSelf(kakaoUserId) && request.resource.data.userId is string && request.resource.data.userId == kakaoUserId && request.resource.data.token is string && request.resource.data.token == token && callerMayWriteDatingContent();"
   );
+  // NEW-24: registering a device is gated on the account state; reading and
+  // removing one's own token stay owner-only and open in every state.
+  const tokenBlock = compactRules.slice(
+    compactRules.indexOf("match /deviceTokens/{token} {"),
+    compactRules.indexOf("match /notifications/{notificationId} {")
+  );
+  assert.ok(tokenBlock.includes("allow get, list: if isSelf(kakaoUserId);"));
+  assert.ok(tokenBlock.includes("allow delete: if isSelf(kakaoUserId); }"));
+  assert.equal(tokenBlock.split("allow ").length - 1, 3, "three statements: read, create/update, delete");
   assertContains(
     "notifications must be owner-readable and client read-status only",
     "match /notifications/{notificationId} { allow get, list: if isSelf(kakaoUserId); allow create: if false; allow update: if isSelf(kakaoUserId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly([ 'isRead', 'readAt' ]); allow delete: if false; }"
@@ -82,11 +91,11 @@ test("blocks and user reports are server-written only", () => {
   // reportAndBlockUser / syncContactBlocks.
   assertContains(
     "block docs must deny client create/update",
-    "match /blocks/{viewerUid} { allow read: if isSelf(viewerUid); allow create, update: if false; allow delete: if isSelf(viewerUid);"
+    "match /blocks/{viewerUid} { allow read: if isSelf(viewerUid); allow create, update: if false; allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent();"
   );
   assertContains(
     "block targets must deny client create/update",
-    "match /targets/{targetUid} { allow read: if isSelf(viewerUid); allow create, update: if false; allow delete: if isSelf(viewerUid);"
+    "match /targets/{targetUid} { allow read: if isSelf(viewerUid); allow create, update: if false; allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent(); } }"
   );
   assertContains(
     "user reports must deny every client operation",
@@ -220,7 +229,7 @@ test("matching and recommendation rules are participant or owner scoped", () => 
   );
   assertContains(
     "matches can only be unmatched by a participant",
-    "allow update: if isMatchParticipant(resource.data) && matchStatusOnlyMovesToUnmatched(); allow delete: if false;"
+    "allow update: if isMatchParticipant(resource.data) && matchStatusOnlyMovesToUnmatched() && callerMayWriteDatingContent(); allow delete: if false;"
   );
 });
 
@@ -249,19 +258,29 @@ test("canonical app session gates the interactive surfaces (auth re-architecture
   );
   assertContains(
     "bamboo post create is server-only so moderation cannot be bypassed",
-    "match /bamboo_posts/{postId} { allow get, list: if isSignedIn() && !isPlayReviewSession(); allow create, delete: if false;"
+    "match /bamboo_posts/{postId} { allow get: if isSignedIn() && !isPlayReviewSession() && bambooDocVisible(); allow list: if isSignedIn() && !isPlayReviewSession() && resource.data.isDeleted == false; allow create, delete: if false;"
   );
 });
 
 test("Google Play review Bamboo Forest has a separate root and review-only gate", () => {
   assertContains(
     "production Bamboo remains unavailable to Play Review sessions",
-    "match /bamboo_posts/{postId} { allow get, list: if isSignedIn() && !isPlayReviewSession();"
+    "match /bamboo_posts/{postId} { allow get: if isSignedIn() && !isPlayReviewSession() && bambooDocVisible(); allow list: if isSignedIn() && !isPlayReviewSession() && resource.data.isDeleted == false;"
   );
   assertContains(
     "review Bamboo uses its own root collection",
-    "match /playReviewBambooPosts/{postId} { allow get, list: if isPlayReviewSession();"
+    "match /playReviewBambooPosts/{postId} { allow get: if isPlayReviewSession() && bambooDocVisible(); allow list: if isPlayReviewSession() && resource.data.isDeleted == false;"
   );
+  // FND-MOD2-2: a removed document (deleted by its author or hidden by an
+  // operator — one answer for both) is unreadable in either partition, and
+  // no Bamboo read rule is left without that condition.
+  assertContains(
+    "one visibility predicate for posts and comments of both partitions",
+    "function bambooDocVisible() { return resource == null || ( resource.data.get('isDeleted', false) != true && resource.data.get('moderationHidden', false) != true ); }"
+  );
+  assert.equal((compactRules.match(/allow get: if [^;]*bambooDocVisible\(\);/g) ?? []).length, 4);
+  assert.equal((compactRules.match(/allow list: if [^;]*resource\.data\.isDeleted == false;/g) ?? []).length, 4);
+  assert.doesNotMatch(compactRules, /allow get, list: if (isSignedIn\(\) && !isPlayReviewSession\(\)|isPlayReviewSession\(\));/);
   assertContains(
     "review like creation requires the review partition marker",
     "request.resource.data.dataPartition == 'play_review' && likeParentMoves(reviewBambooPostPath(postId), 1);"
@@ -287,12 +306,22 @@ test("F8: users create has no email-verified branch (account creation is server-
   // terms-gate-contract §0 F8 / §8. The removed branch let ANY session with a
   // {email, email_verified:true} Yonsei claim create users/{ARBITRARY_ID} with
   // isStudentVerified:true — no doc-id<->uid binding, no callable, no terms.
-  // The single surviving create branch is the Kakao-bridged self shell, which
-  // may NOT self-assert student verification.
+  // FND-HIDE-3: the Kakao-bridged self-shell branch is gone too. A create
+  // cannot read an account state, so a still-valid token of a just-deleted
+  // account could re-create its document; every session-minting server path
+  // writes or requires the document first, so no client needs the branch.
   assertContains(
-    "the only users create branch must be the self-owned, non-self-verifying shell",
-    "allow create: if onboardingAvatarPhotoFieldsAbsent(request.resource.data) && campusLifeZonesCreateOk(request.resource.data) && ( ( // Kakao-bridged app session creating its own shell document. // It may not assert student verification for itself. isSelf(kakaoUserId) && doesNotSelfAssertStudentVerification(request.resource.data) && usersDocKakaoIdOk(request.resource.data, kakaoUserId)"
+    "users/{uid} has no client create branch at all",
+    "allow create: if false; allow update: if onboardingAvatarPhotoFieldsUnchanged() && reviewAuthorityFieldsUnchanged() && ("
   );
+  assert.equal(
+    (compactRules.match(/match \/users\/\{kakaoUserId\} \{/g) ?? []).length,
+    1,
+    "one users match block"
+  );
+  for (const removed of ["doesNotSelfAssertStudentVerification", "campusLifeZonesCreateOk", "allow create: if onboardingAvatarPhotoFieldsAbsent"]) {
+    assert.ok(!compactRules.includes(removed), `${removed} belonged to the removed client create branch`);
+  }
   // hasVerifiedYonseiEmail() must survive ONLY in the update branch (legacy
   // hosted page stamping verification onto a server-created doc). Exactly one
   // call site remains; a second one means the create branch came back.
@@ -413,8 +442,9 @@ test("chat rooms keep participantIds immutable and message updates scoped", () =
     "isChatRoomParticipantAfter() && chatRoomParticipantIdsUnchanged() && chatRoomDoesNotPersistPrivateMedia(request.resource.data) && chatRoomActivePromiseHasNoStamp(changed) && chatRoomKindUpdateAllowed(changed) && !hasOneToOneChatBlock(resource.data) && isAdultVerifiedCaller(); }",
     "resource.data.writable == true && request.resource.data.roomType == resource.data.roomType && request.resource.data.writable == resource.data.writable && request.resource.data.status == resource.data.status && request.resource.data.meetingId == resource.data.meetingId",
     "function chatRoomClientMutableOnly(changed) { return changed.hasOnly(chatRoomClientMutableKeys()); }",
-    // The account gate of the room rules is unchanged in substance.
-    "function chatAccountDataIsActive(data) { return data.get('loginDisabled', false) != true && data.get('isActive', true) != false && !['banned', 'blocked', 'deleted', 'suspended', 'withdrawn'] .hasAny([data.get('status', 'active')]); }",
+    // NEW-24: the room rules use the one account-state predicate (the former
+    // chat-only list missed `deleting` and the legacy flags).
+    "function hasActiveChatAccount() { return callerAccountIsActive(); }",
     "function isChatRoomParticipant() {",
     "return hasActiveChatAccount() && request.auth.uid in resource.data.participantIds;",
   ]) {
@@ -463,7 +493,7 @@ test("chat rooms keep participantIds immutable and message updates scoped", () =
 test("recEvents are append-only with a typed whitelist", () => {
   assertContains(
     "recEvent creates must pass isValidRecEventCreate",
-    "allow create: if isSelf(userId) && !isPlayReviewSession() && isValidRecEventCreate(userId);"
+    "allow create: if isSelf(userId) && !isPlayReviewSession() && isValidRecEventCreate(userId) && callerAccountIsActive();"
   );
   assertContains(
     "recEvent updates and deletes are denied",
@@ -574,12 +604,18 @@ test("team meeting request service maps function errors to fixed safe messages",
 test("RES-05: likes, asks and the ask read-mark read the caller's account state", () => {
   assertContains(
     "the rules mirror of classifyAccountState",
-    "function accountDataIsActive(data) { return !accountStatusIsRestricted(data.get('status', null)) && !accountStatusIsRestricted(data.get('accountStatus', null)) && data.get('isBanned', false) != true && data.get('isSuspended', false) != true && data.get('isWithdrawn', false) != true && data.get('isDeleted', false) != true && data.get('loginDisabled', false) != true && data.get('isActive', true) != false; }"
+    "function accountDataIsActive(data) { return !accountStatusIsRestricted(data.get('status', null)) && data.get('loginDisabled', false) != true && data.get('isActive', true) != false && data.get('isWithdrawn', false) != true && ( !data.keys().hasAny(['accountStatus', 'isBanned', 'isSuspended', 'isDeleted']) || ( !accountStatusIsRestricted(data.get('accountStatus', null)) && data.get('isBanned', false) != true && data.get('isSuspended', false) != true && data.get('isDeleted', false) != true ) ); }"
   );
   assertContains(
     "restricted statuses, normalised like the server classifier",
-    "['banned', 'suspended', 'blocked', 'withdrawn', 'deleting', 'deleted', 'restricted_rejoin', 'disabled', 'inactive'] .hasAny([value.trim().lower()]);"
+    "function accountStatusIsRestricted(value) { return value is string && value.trim().lower().matches( '^(banned|suspended|blocked|withdrawn|deleting|deleted|restricted_rejoin|disabled|inactive)$'); }"
   );
+  // NEW-24: one predicate for every gated direct write — no second list.
+  assert.equal((compactRules.match(/function \w*[aA]ccount\w*IsActive\(/g) ?? []).length, 2, "accountDataIsActive + callerAccountIsActive only");
+  assert.doesNotMatch(compactRules, /chatAccountDataIsActive/);
+  // Rules never decide that a suspension has ended: no account-state helper
+  // compares a stored end time with request.time (fail-closed on the status).
+  assert.doesNotMatch(compactRules, /suspensionEndsAt/);
   assertContains(
     "the state comes from the caller's own users document, never from the token",
     "function callerAccountIsActive() { return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && accountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data); }"
@@ -601,20 +637,24 @@ test("RES-05: likes, asks and the ask read-mark read the caller's account state"
     "callerMayWriteDatingContent(); allow delete: if false; }"
   );
   assertContains(
-    "like / super_like creation is gated, nothing else",
-    "(!(request.resource.data.action in ['like', 'super_like']) || callerMayWriteDatingContent()) && interactionPartitionIsValid() &&"
+    "NEW-24: every interaction is gated, not only like / super_like",
+    "are gated the same way now. callerMayWriteDatingContent() && interactionPartitionIsValid() &&"
   );
   // The server classifier and the rules list must not drift apart.
   const policy = readFileSync(resolve(__dirname, "../src/accountStatePolicy.ts"), "utf8");
   for (const status of ["banned", "suspended", "blocked", "withdrawn", "deleting", "deleted", "restricted_rejoin", "disabled", "inactive"]) {
     assert.ok(policy.includes(`"${status}"`), `accountStatePolicy.ts no longer lists ${status}`);
   }
-  const serverStatuses = [...policy.matchAll(/new Set\(\[([^\]]*)\]\)/g)]
+  const rulesStatuses = (rules.match(/'\^\(([a-z_|]+)\)\$'/)?.[1] ?? "").split("|").sort();
+  // The four status sets of the classifier (other sets in the file, e.g. the
+  // timed-suspension action types, are not account statuses).
+  const serverStatuses = [...policy.matchAll(/_STATUSES = new Set\(\[([^\]]*)\]\)/g)]
     .flatMap((match) => match[1].split(","))
     .map((value) => value.trim().replace(/"/g, ""))
     .filter(Boolean)
     .sort();
   assert.deepEqual(serverStatuses, ["banned", "blocked", "deleted", "deleting", "disabled", "inactive", "restricted_rejoin", "suspended", "withdrawn"]);
+  assert.deepEqual(rulesStatuses, serverStatuses, "the rules pattern and the server classifier list the same statuses");
 });
 
 test("RES-02: the sanction identity registry is closed to every client", () => {
@@ -635,10 +675,18 @@ test("zone hardening: onboarding.campusLifeZones is validated whenever it is wri
   );
   assertContains(
     "every users update branch is covered",
-    "'updatedAt' ]) ) ) && // Zone hardening: applies to every branch above. campusLifeZonesUpdateOk();"
+    "'updatedAt' ]) ) ) && // Zone hardening: applies to every branch above. campusLifeZonesUpdateOk() &&"
   );
   assertContains(
-    "the self-created shell is covered",
-    "campusLifeZonesCreateOk(request.resource.data) && ("
+    "NEW-24: every users update branch also reads the account state of the document itself",
+    "(isPlayReviewSession() || accountDataIsActive(resource.data) || restrictedAccountOwnDocUpdateOnly());"
+  );
+  assertContains(
+    "a restricted account keeps its personal-data choices only",
+    "function restrictedAccountOwnDocUpdateOnly() { return request.resource.data.diff(resource.data).affectedKeys().hasOnly([ 'legalConsents', 'privacySettings', 'privacySettingsUpdatedAt', 'notificationSettings', 'notificationSettingsUpdatedAt', 'updatedAt' ]); }"
+  );
+  assertContains(
+    "there is no client create left to cover (FND-HIDE-3): the server creates the document",
+    "allow create: if false; allow update: if onboardingAvatarPhotoFieldsUnchanged() && reviewAuthorityFieldsUnchanged() && ("
   );
 });

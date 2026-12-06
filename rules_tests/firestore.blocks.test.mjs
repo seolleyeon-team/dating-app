@@ -7,7 +7,8 @@ import {
   anon,
   getTestEnv,
   kakaoSession,
-  withClearedDb,
+  seedActiveUser,
+  withClearedDb as clearDb,
 } from "./helpers.mjs";
 
 import {
@@ -21,6 +22,16 @@ import {
 
 const ALICE = "kakao_alice";
 const BOB = "kakao_bob";
+
+// NEW-24: removing a block edge reads the caller's account state, so every principal of this file
+// is an account in good standing. Denials below are then the rule under test,
+// not a missing users document.
+async function withClearedDb(seed) {
+  return clearDb(async (db) => {
+    for (const uid of [ALICE, BOB]) await seedActiveUser(db, uid);
+    if (seed) await seed(db);
+  });
+}
 
 // node --test runs each file in its own process, so this file needs its own
 // teardown or the run hangs holding an emulator connection.

@@ -125,6 +125,59 @@ export function teamMeetingMatchId(requestId: string): string {
   return stableHashId("tmm", requestId);
 }
 
+/**
+ * FND-ZONE-9: the per-team "active match" lock. It lives in the same
+ * server-only collection as the pair locks (eventTeamMeetingRequestLocks) and
+ * names the match the team was last accepted into. Every fresh accept reads
+ * and writes the lock of BOTH teams, so two accepts that share a team
+ * serialise on one document and the later one sees the earlier match. The
+ * lock is never released: it is only a pointer, and the match document it
+ * names says whether that match is still active.
+ */
+export function teamActiveMatchLockId(teamId: string): string {
+  return stableHashId("tmtl", teamId);
+}
+
+const INACTIVE_MATCH_STATUSES = ["cancelled", "canceled", "expired"];
+
+/** A match that still occupies its teams (the predicate of the accept guard). */
+export function isOccupyingTeamMatch(data: Record<string, unknown>): boolean {
+  const phase = asString(data.seasonPhase);
+  return (
+    !INACTIVE_MATCH_STATUSES.includes(asString(data.status).toLowerCase()) &&
+    phase !== "cancelled" &&
+    phase !== "completed"
+  );
+}
+
+/**
+ * Matches that occupied one of `teamIds` when this was called. A QUERY, so it
+ * runs BEFORE the accept transaction; the transaction re-reads the returned
+ * ids by id. It exists for matches created before team locks were written —
+ * a match accepted concurrently is found through the team lock instead.
+ */
+export async function findOccupyingTeamMatchIds(
+  firestore: Firestore,
+  teamIds: readonly string[]
+): Promise<string[]> {
+  const matches = firestore.collection("eventThreeVsThreeMatches");
+  const snapshots = await Promise.all(
+    teamIds.flatMap((teamId) => [
+      matches.where("leftTeamId", "==", teamId).get(),
+      matches.where("rightTeamId", "==", teamId).get(),
+    ])
+  );
+  const ids = new Set<string>();
+  for (const snapshot of snapshots) {
+    for (const doc of snapshot.docs) {
+      if (isOccupyingTeamMatch((doc.data() ?? {}) as Record<string, unknown>)) {
+        ids.add(doc.id);
+      }
+    }
+  }
+  return [...ids];
+}
+
 export function isPendingTeamPairRequest(
   requestData: Record<string, unknown>,
   leftTeamId: string,
@@ -368,7 +421,8 @@ async function findCrossTeamBlockedPair(
     }
   }
   if (refs.length === 0) return false;
-  const snaps = await Promise.all(refs.map((ref) => tx.get(ref)));
+  // One getAll: parallel tx.get calls take their locks in no fixed order.
+  const snaps = await tx.getAll(...refs);
   return snaps.some((snap) => snap.exists);
 }
 
@@ -665,6 +719,27 @@ export function createRespondTeamMeetingRequestFunction(
       const requestId = requireSafePathSegment(data.requestId, "requestId");
       const accept = requireBoolean(data.accept, "accept");
       const requestRef = firestore.collection("eventTeamMeetingRequests").doc(requestId);
+      const locks = firestore.collection("eventTeamMeetingRequestLocks");
+
+      // FND-ZONE-9: "one active match per team" used to be four queries inside
+      // the transaction. The queries now run here; the transaction re-reads
+      // their results by id and serialises concurrent accepts on the two team
+      // locks. The team ids come from a plain read of the request and are
+      // checked against the transactional read below.
+      let knownFromTeamId = "";
+      let knownToTeamId = "";
+      let knownOccupyingMatchIds: string[] = [];
+      if (accept) {
+        const known = ((await requestRef.get()).data() ?? {}) as Record<string, unknown>;
+        knownFromTeamId = asString(known.fromTeamId);
+        knownToTeamId = asString(known.toTeamId);
+        if (knownFromTeamId && knownToTeamId) {
+          knownOccupyingMatchIds = await findOccupyingTeamMatchIds(firestore, [
+            knownFromTeamId,
+            knownToTeamId,
+          ]);
+        }
+      }
 
       return firestore.runTransaction(async (tx: Transaction) => {
         const requestSnap = await tx.get(requestRef);
@@ -688,6 +763,7 @@ export function createRespondTeamMeetingRequestFunction(
 
         // 신규 accept에 한해 (idempotent replay 제외) 추가 재검증을 수행한다.
         const isFreshAccept = plan.status === "accepted" && plan.matchData != null;
+        let teamLockRefs: DocumentReference[] = [];
         if (isFreshAccept) {
           const guardLockData =
             (pairLockSnap?.data() ?? {}) as Record<string, unknown>;
@@ -711,10 +787,10 @@ export function createRespondTeamMeetingRequestFunction(
             SAFE_PATH_SEGMENT.test(fromTeamId) &&
             SAFE_PATH_SEGMENT.test(toTeamId)
           ) {
-            const [fromGroupSnap, toGroupSnap] = await Promise.all([
-              tx.get(firestore.collection("meetingGroups").doc(fromTeamId)),
-              tx.get(firestore.collection("meetingGroups").doc(toTeamId)),
-            ]);
+            const [fromGroupSnap, toGroupSnap] = await tx.getAll(
+              firestore.collection("meetingGroups").doc(fromTeamId),
+              firestore.collection("meetingGroups").doc(toTeamId)
+            );
             assertGroupMembersUnchanged(fromGroupSnap, fromTeamMemberUids, "from");
             assertGroupMembersUnchanged(toGroupSnap, toTeamMemberUids, "to");
             fromGroupData = (fromGroupSnap.data() ?? {}) as Record<string, unknown>;
@@ -785,29 +861,45 @@ export function createRespondTeamMeetingRequestFunction(
           }
 
           // 한 팀은 동시에 하나의 활성 match만 가질 수 있다.
-          // 트랜잭션 내 쿼리는 serializable 하므로 A-B / A-C 동시 수락이나
-          // 양방향(legacy) 요청 동시 수락에서도 정확히 하나만 커밋된다.
+          // A-B / A-C 동시 수락이나 양방향(legacy) 요청 동시 수락에서도 정확히
+          // 하나만 커밋된다: both accepts read and write the lock of the team
+          // they share, so the later one re-runs and finds the earlier match
+          // through that lock. No query runs inside the transaction.
+          if (fromTeamId !== knownFromTeamId || toTeamId !== knownToTeamId) {
+            // The request named other teams a moment ago; the lookup above
+            // was made for the wrong teams. Nothing was written.
+            throw new HttpsError(
+              "aborted",
+              "요청 정보가 변경되었어요. 다시 시도해 주세요."
+            );
+          }
+          teamLockRefs = [fromTeamId, toTeamId].map((teamId) =>
+            locks.doc(teamActiveMatchLockId(teamId))
+          );
+          const teamLockSnaps = await tx.getAll(...teamLockRefs);
+          const candidateMatchIds = new Set(knownOccupyingMatchIds);
+          for (const lockSnap of teamLockSnaps) {
+            const lockedMatchId = asString(lockSnap.get("matchId"));
+            if (SAFE_PATH_SEGMENT.test(lockedMatchId)) {
+              candidateMatchIds.add(lockedMatchId);
+            }
+          }
+          if (plan.matchId) candidateMatchIds.delete(plan.matchId);
           const matches = firestore.collection("eventThreeVsThreeMatches");
-          const [fromLeft, fromRight, toLeft, toRight] = await Promise.all([
-            tx.get(matches.where("leftTeamId", "==", fromTeamId)),
-            tx.get(matches.where("rightTeamId", "==", fromTeamId)),
-            tx.get(matches.where("leftTeamId", "==", toTeamId)),
-            tx.get(matches.where("rightTeamId", "==", toTeamId)),
-          ]);
-          const conflictingMatch = [
-            ...fromLeft.docs,
-            ...fromRight.docs,
-            ...toLeft.docs,
-            ...toRight.docs,
-          ].find((doc) => {
-            if (doc.id === plan.matchId) return false;
+          const candidateMatchSnaps =
+            candidateMatchIds.size === 0
+              ? []
+              : await tx.getAll(
+                  ...[...candidateMatchIds].map((id) => matches.doc(id))
+                );
+          const pairTeamIds = [fromTeamId, toTeamId];
+          const conflictingMatch = candidateMatchSnaps.find((doc) => {
+            if (!doc.exists) return false;
             const docData = (doc.data() ?? {}) as Record<string, unknown>;
-            const docStatus = asString(docData.status).toLowerCase();
-            const docPhase = asString(docData.seasonPhase);
             return (
-              !["cancelled", "canceled", "expired"].includes(docStatus) &&
-              docPhase !== "cancelled" &&
-              docPhase !== "completed"
+              (pairTeamIds.includes(asString(docData.leftTeamId)) ||
+                pairTeamIds.includes(asString(docData.rightTeamId))) &&
+              isOccupyingTeamMatch(docData)
             );
           });
           if (conflictingMatch != null) {
@@ -962,6 +1054,14 @@ export function createRespondTeamMeetingRequestFunction(
               },
               { merge: false }
             );
+          }
+          // Both teams now point at this match (see teamActiveMatchLockId).
+          for (const teamLockRef of teamLockRefs) {
+            tx.set(teamLockRef, {
+              kind: "team_active_match",
+              matchId: plan.matchId,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
           }
           tx.set(
             matchRef,

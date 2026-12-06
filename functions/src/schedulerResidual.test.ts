@@ -94,7 +94,9 @@ test("the Bamboo like notification is idempotent on the event id and never keyed
     "\nexport const onAskCreated ="
   );
   assert.match(trigger, /sha256Hex\(`bamboo_post_like:\$\{event\.id\}`\)/);
-  assert.match(trigger, /await sendPushOnce\(/);
+  // FND-SCHED2-2: the idempotent sender whose record stores no recipient uid.
+  assert.match(trigger, /await sendBambooPushOnce\(/);
+  assert.doesNotMatch(trigger, /await sendPushOnce\(/);
   assert.doesNotMatch(trigger, /await sendPushToUsers\(/, "push must go through the idempotent sender");
   // likerUserId is used for the self-like check and nothing else.
   const uses = trigger.match(/likerUserId/g) ?? [];

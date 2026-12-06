@@ -319,13 +319,22 @@ export async function applyMeetingCleanupOperation(
     case "closeBlindMeetingApplication":
       await closeApplicationAndReleaseSeats(firestore, safeUid, operation.seatMeetingIds ?? []);
       return;
-    case "scrubBlindMeetingPublicProfile":
-      await firestore
+    case "scrubBlindMeetingPublicProfile": {
+      // RES-21: the seat release (closeBlindMeetingApplication, earlier in
+      // the plan) now deletes the snapshot of a seat it vacates. A set-merge
+      // here would bring the document back as a stub keyed by the deleted
+      // uid, so only a snapshot that still exists (a seat that was not
+      // released: attended / completed meeting) is anonymised in place.
+      const profileRef = firestore
         .collection("blindMeetings")
         .doc(requirePathSegment(operation.meetingId, "meetingId"))
         .collection("publicProfiles")
-        .doc(safeUid)
-        .set(
+        .doc(safeUid);
+      await firestore.runTransaction(async (tx) => {
+        const profileSnap = await tx.get(profileRef);
+        if (!profileSnap.exists) return;
+        tx.set(
+          profileRef,
           {
             nickname: DELETED_USER_DISPLAY_NAME,
             department: null,
@@ -337,7 +346,9 @@ export async function applyMeetingCleanupOperation(
           },
           { merge: true }
         );
+      });
       return;
+    }
     case "scrubBlindMeetingPartyMember": {
       const partyId = requirePathSegment(operation.partyId, "partyId");
       // RES-10: dissolve the party when it can no longer hold (not matched

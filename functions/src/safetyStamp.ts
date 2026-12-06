@@ -14,18 +14,32 @@
  *   participantIds    → 방 문서에서 읽는다 (약속 문서의 사본을 믿지 않는다)
  *   idempotency       → 같은 사람이 같은 단계를 다시 눌러도 side effect 1회
  *
- * 보장 범위: SERVER_AUTHENTICATED_SELF_ATTESTATION.
- * 서버는 "이 도장을 찍은 사람이 인증된 방 참가자 본인"임을 보장한다.
- * 두 사람이 실제로 같은 장소에서 만났는지는 보장하지 않는다 (근접 검증은
- * 단말에서 수행되며 서버가 재현할 수 없다). 이를 대면 증명으로 표현하지 않는다.
+ * 보장 범위: SERVER_AUTHENTICATED + OPPOSING_SIDE_BEACON_EVIDENCE.
+ * 서버는 "이 도장을 찍은 사람이 인증된 방 참가자 본인"임을 보장하고,
+ * 호출자가 제출한 근접 증거(관측한 비콘)가 같은 약속의 상대편 참가자에게
+ * 서버가 발급한 값인지 확인한다 (safetyStampProximity.ts). 서버는 거리를
+ * 재지 않는다: 중계(relay)와 참가자 간 공모는 막지 못한다. 이를 대면 증명으로
+ * 표현하지 않는다.
  */
 
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
-import { requireActiveAccount } from "./accountStatePolicy";
+import { isRestrictedAccountData, requireActiveAccount } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
+import {
+  SAFETY_STAMP_LEGACY_CLIENT_POLICY,
+  blindSeatRefs,
+  decideLegacySubmission,
+  evaluateProximityEvidence,
+  proximityStateRef,
+  readProximityClaim,
+  readProximitySecret,
+  resolveSafetyStampSides,
+  seatStatusOf,
+  sidesSourceRef,
+} from "./safetyStampProximity";
 import { isSingleDocumentId } from "./shared/docId";
 import {
   SEASON_MATCHES,
@@ -177,11 +191,17 @@ export const SAFETY_STAMP_CLOCK_SKEW_GRACE_MS = 5 * 60 * 1000;
 // minute before the meeting.
 //
 // For a season room only, and only for the promise the server lock was
-// observed on, the ARRIVAL stamp follows the lock: the window is computed from
-// the lock's time and the stamp is recorded for that time. Nothing else
-// changes: the promise status is not advanced, the goodbye stamp still needs a
-// confirmed promise, and an ordinary (1:1 / blind) promise never takes this
+// observed on, the stamps follow the lock: the arrival window is computed from
+// the lock's time and the stamp is recorded for that time. The promise status
+// is not advanced, and an ordinary (1:1 / blind) promise never takes this
 // path — it has no lock. The lock is server-written and unreadable to clients.
+//
+// The GOODBYE stamp follows the lock as well. It used to need a confirmed
+// promise, so a meeting held on the active schedule while the replacement was
+// never answered (or was rejected / withdrawn) could be checked in but never
+// be closed: the goodbye stamp was refused for good. Its own preconditions are
+// unchanged — everybody's arrival stamp for the active time, within 24 hours
+// of the server-recorded arrival completion.
 // ---------------------------------------------------------------------------
 const SEASON_ROOM_PREFIX = "season_";
 const SEASON_PENDING_REPLACEMENT_STATUSES = ["requested", "rejected", "cancelled", "canceled"];
@@ -206,7 +226,6 @@ export function resolveSafetyStampSchedule(params: {
   }
   if (
     params.isSeasonRoom &&
-    params.phase === "meetup" &&
     lock != null &&
     lock.promiseId === params.promiseId &&
     SEASON_PENDING_REPLACEMENT_STATUSES.includes(promiseStatus)
@@ -275,6 +294,21 @@ function safetyStampWindowError(
   return new HttpsError("failed-precondition", message, { reason });
 }
 
+export type SafetyStampProximityRefusal =
+  | "proximity_evidence_required"
+  | "proximity_not_verified"
+  | "proximity_sides_unavailable";
+
+function safetyStampProximityError(reason: SafetyStampProximityRefusal): HttpsError {
+  const message =
+    reason === "proximity_evidence_required"
+      ? "안전도장을 찍으려면 앱을 최신 버전으로 업데이트해주세요."
+      : reason === "proximity_not_verified"
+        ? "상대방이 가까이 있는 것이 확인되지 않았어요. 휴대폰을 가까이 두고 다시 시도해주세요."
+        : "지금은 안전도장을 찍을 수 없어요.";
+  return new HttpsError("failed-precondition", message, { reason });
+}
+
 export type SafetyStampResult = {
   ok: true;
   /** 이미 찍혀 있어 side effect 없이 끝난 경우. */
@@ -307,6 +341,9 @@ export const submitSafetyStamp = onCall(
     // 근접 검증 결과는 단말이 만든 불투명한 기록이다. 서버는 재현할 수 없으므로
     // 내용을 신뢰하지 않고, 호출자 본인 키 아래에만 그대로 보관한다.
     const verification = isRecord(data.verification) ? data.verification : null;
+    // The advertisement the caller says it observed. This — not the blob
+    // above — is what the server checks (safetyStampProximity.ts).
+    const proximityClaim = readProximityClaim(data.proximity);
 
     if (!isSingleDocumentId(roomId) || !isSingleDocumentId(promiseId) || phase == null) {
       throw new HttpsError("invalid-argument", "요청 정보가 올바르지 않아요.");
@@ -328,12 +365,16 @@ export const submitSafetyStamp = onCall(
           .doc(SEASON_SCHEDULE_LOCK_DOC)
       : null;
 
+    const proximityRef = proximityStateRef(roomId, promiseId);
+
     return db().runTransaction<SafetyStampResult>(async (tx) => {
-      const [roomSnap, promiseSnap, seasonLockSnap] = await Promise.all([
-        tx.get(roomRef),
-        tx.get(promiseRef),
-        seasonLockRef ? tx.get(seasonLockRef) : Promise.resolve(null),
-      ]);
+      // One batched read (no lock-order differences between concurrent runs).
+      const [roomSnap, promiseSnap, proximitySnap, seasonLockSnap] = await tx.getAll(
+        roomRef,
+        promiseRef,
+        proximityRef,
+        ...(seasonLockRef ? [seasonLockRef] : []),
+      );
 
       if (!roomSnap.exists) {
         throw new HttpsError("not-found", "채팅방이 존재하지 않습니다.");
@@ -467,8 +508,10 @@ export const submitSafetyStamp = onCall(
         phase,
         nowMs: Date.now(),
         promiseDateTime: stampDateTime,
-        meetupCompletedAt:
-          safetyStamp.meetupCompletedAt ?? promise.meetupCompletedAt,
+        // Active-lock path: only the completion recorded for the active time.
+        meetupCompletedAt: onActiveLock
+          ? safetyStamp.meetupCompletedAt
+          : safetyStamp.meetupCompletedAt ?? promise.meetupCompletedAt,
       });
       if (!window.ok) {
         logger.info("safety stamp refused: outside server time window", {
@@ -478,6 +521,110 @@ export const submitSafetyStamp = onCall(
           reason: window.reason,
         });
         throw safetyStampWindowError(window.reason);
+      }
+
+      // Owner policy: a new stamp needs an eligible participant of the OTHER
+      // side nearby. Sides and eligibility come from server records; the
+      // caller only supplies what it observed.
+      const sidesSource = sidesSourceRef(roomId, room);
+      const sidesSnap = sidesSource.ref ? await tx.get(sidesSource.ref) : null;
+      const sidesData = sidesSnap?.exists
+        ? (sidesSnap.data() as Record<string, unknown>)
+        : null;
+      let blindSeatStatuses: Record<string, string | null> | undefined;
+      if (
+        sidesSource.classified.kind === "blind_team" &&
+        sidesData != null &&
+        sidesSource.classified.blindMeetingId
+      ) {
+        const seats = blindSeatRefs(sidesSource.classified.blindMeetingId, sidesData);
+        const seatSnaps =
+          seats.length > 0 ? await tx.getAll(...seats.map((seat) => seat.ref)) : [];
+        const statuses: Record<string, string | null> = {};
+        seats.forEach((seat, index) => {
+          statuses[seat.uid] = seatStatusOf(seatSnaps[index]?.data());
+        });
+        blindSeatStatuses = statuses;
+      }
+      const sides = resolveSafetyStampSides({
+        callerUid: uid,
+        roomId,
+        room,
+        seasonMatch: sidesSource.classified.kind === "season_team" ? sidesData : null,
+        blindMeeting: sidesSource.classified.kind === "blind_team" ? sidesData : null,
+        blindSeatStatuses,
+      });
+      if (!sides.ok) {
+        logger.info("safety stamp refused: sides unavailable", {
+          roomId,
+          promiseId,
+          reason: sides.reason,
+        });
+        throw safetyStampProximityError("proximity_sides_unavailable");
+      }
+      let proximityEvidence: string;
+      if (proximityClaim == null) {
+        // A client built before the evidence contract (or one that observed
+        // nothing it can prove).
+        const legacy = decideLegacySubmission({
+          policy: SAFETY_STAMP_LEGACY_CLIENT_POLICY,
+          mode: sides.mode,
+        });
+        if (legacy === "refuse") {
+          logger.info("safety stamp refused: no proximity evidence", {
+            roomId,
+            promiseId,
+            phase,
+          });
+          throw safetyStampProximityError("proximity_evidence_required");
+        }
+        proximityEvidence = "legacy_client_unverified";
+      } else {
+        const proximityState = proximitySnap.exists
+          ? (proximitySnap.data() as Record<string, unknown>)
+          : null;
+        const secret = readProximitySecret(proximityState);
+        const decision =
+          secret == null
+            ? ({ ok: false, reason: "unknown_beacon" } as const)
+            : evaluateProximityEvidence({
+                nowMs: Date.now(),
+                phase,
+                secret,
+                scope: { roomId, promiseId },
+                callerUid: uid,
+                participants: sides.participants,
+                opposing: sides.opposing,
+                claim: proximityClaim,
+                state: proximityState,
+                scheduleStartMs: promiseDateTimeMs(stampDateTime),
+              });
+        if (!decision.ok) {
+          logger.info("safety stamp refused: proximity evidence", {
+            roomId,
+            promiseId,
+            phase,
+            reason: decision.reason,
+          });
+          throw safetyStampProximityError("proximity_not_verified");
+        }
+        // The counterpart must still hold a usable account (withdrawn,
+        // suspended and banned accounts are not valid counterparts).
+        const counterpartSnap = await tx.get(
+          db().collection("users").doc(decision.counterpartUid)
+        );
+        if (
+          !counterpartSnap.exists ||
+          isRestrictedAccountData(counterpartSnap.data() as Record<string, unknown>)
+        ) {
+          logger.info("safety stamp refused: counterpart account not eligible", {
+            roomId,
+            promiseId,
+            phase,
+          });
+          throw safetyStampProximityError("proximity_not_verified");
+        }
+        proximityEvidence = decision.evidence;
       }
       target.add(uid);
 
@@ -490,7 +637,7 @@ export const submitSafetyStamp = onCall(
       if (currentDateTimeMs != null) {
         nextSafetyStamp.stampedForDateTimeMs = currentDateTimeMs;
       }
-      if (verification != null) {
+      {
         const recordKey =
           phase === "goodbye"
             ? "goodbyeVerificationByUserId"
@@ -501,7 +648,13 @@ export const submitSafetyStamp = onCall(
         // 본인 키만 쓴다. 다른 참가자의 검증 기록은 건드리지 않는다.
         // blob 안의 verifierUserId 는 클라이언트가 채운 값이므로,
         // 귀속이 어긋나지 않도록 서버가 인증된 uid 로 덮어쓴다.
-        existing[uid] = { ...verification, verifierUserId: uid };
+        // proximityEvidence is the SERVER's verdict on the evidence (which
+        // kind was accepted); a value the client put there is overwritten.
+        existing[uid] = {
+          ...(verification ?? {}),
+          verifierUserId: uid,
+          proximityEvidence,
+        };
         nextSafetyStamp[recordKey] = existing;
       }
       // legacy 배열은 meetupStampedUserIds 로 흡수됐으므로 남기지 않는다.
@@ -522,14 +675,15 @@ export const submitSafetyStamp = onCall(
       };
 
       if (onActiveLock && phaseCompleted) {
-        // Everybody arrived at the active time while the replacement was
-        // still unanswered. Record that on the stamp (it is tied to
-        // stampedForDateTimeMs, so it only counts for the active schedule);
-        // the promise is NOT advanced to in_progress — it is not confirmed,
-        // and its dateTime is the proposed time.
+        // Everybody arrived at (or left after) the active time while the
+        // replacement was still unanswered. Record that on the stamp (it is
+        // tied to stampedForDateTimeMs, so it only counts for the active
+        // schedule); the promise is NOT advanced to in_progress / completed —
+        // it is not confirmed, and its dateTime is the proposed time.
         const completedStamp = {
           ...nextSafetyStamp,
-          meetupCompletedAt: FieldValue.serverTimestamp(),
+          [phase === "goodbye" ? "completedAt" : "meetupCompletedAt"]:
+            FieldValue.serverTimestamp(),
         };
         mirror.safetyStamp = completedStamp;
         promisePatch.safetyStamp = completedStamp;

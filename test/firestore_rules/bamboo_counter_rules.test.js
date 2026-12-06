@@ -61,6 +61,12 @@ beforeEach(async () => {
   await testEnv.clearFirestore();
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
+    // NEW-24: a Bamboo reaction reads the caller's account state. Every
+    // principal is an account in good standing, so each refusal below still
+    // comes from the counter rule under test, not from the account gate.
+    for (const uid of [AUTHOR, LIKER, ATTACKER]) {
+      await setDoc(doc(db, "users", uid), { status: "active", isActive: true });
+    }
     await setDoc(doc(db, "bamboo_posts", POST), {
       postId: POST,
       authorId: AUTHOR,

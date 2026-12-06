@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { initializeApp } from "firebase-admin/app";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error("FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec`.");
@@ -80,7 +80,12 @@ test("L2 stamps / repeats keep the first observation; a moved time is a new one;
   const moved = await lockOf(s.matchId);
   assert.equal(moved?.version, 2);
   assert.equal(moved?.meetupStartAtMs, start + HOUR);
+  // FND-ZONE-7: cancelling the confirmed promise outright keeps the schedule
   await promiseRef(s).set({ status: "cancelled" }, { merge: true });
+  assert.equal(await reconcileSeasonScheduleLock(db, s.roomId, s.promiseId), "kept");
+  assert.equal((await lockOf(s.matchId))?.meetupStartAtMs, start + HOUR);
+  // only a promise document that no longer exists releases it (Admin SDK)
+  await promiseRef(s).delete();
   assert.equal(await reconcileSeasonScheduleLock(db, s.roomId, s.promiseId), "released");
   assert.equal(await lockOf(s.matchId), undefined);
 });
@@ -234,16 +239,19 @@ test("R4 a withdrawn replacement (cancelled while pending) keeps the old schedul
   assert.equal(await reconcileSeasonScheduleLock(db, withdrawn.roomId, withdrawn.promiseId), "kept");
   assert.deepEqual(await lockOf(withdrawn.matchId), kept);
 
-  // genuine: cancelled while confirmed -> released (the P1-13 behaviour, kept)
+  // FND-ZONE-7: cancelled outright while confirmed -> the schedule stays in
+  // force as well (this used to release the lock: the same bypass as the
+  // re-request, by one write)
   const genuine = await confirmedSeed(start);
   await write(genuine, { status: "cancelled" });
-  assert.equal(await lockOf(genuine.matchId), undefined);
-  // a replacement that was accepted and THEN genuinely cancelled also releases
+  assert.equal((await lockOf(genuine.matchId))?.meetupStartAtMs, start);
+  assert.equal((await lockOf(genuine.matchId))?.pending, undefined);
+  // a replacement that was accepted and THEN cancelled keeps the NEW schedule
   const cycled = await confirmedSeed(start);
   await write(cycled, { status: "requested", dateTime: Timestamp.fromMillis(start + HOUR) });
   await write(cycled, { status: "confirmed" });
   await write(cycled, { status: "cancelled" });
-  assert.equal(await lockOf(cycled.matchId), undefined);
+  assert.equal((await lockOf(cycled.matchId))?.meetupStartAtMs, start + HOUR);
 });
 
 test("R5 the trigger never saw the requested state: the event's own transition decides", async () => {
@@ -293,10 +301,11 @@ test("R6 a stale event from an earlier cycle cannot turn a genuine cancellation 
   await trigger.run(staleConfirmOfOld);
   assert.deepEqual(await lockOf(s.matchId), current);
 
-  // genuine cancellation, but the stale re-request event is delivered first
+  // cancelled outright, and the stale re-request event is delivered first:
+  // the newer schedule stays in force either way (FND-ZONE-7)
   await promiseRef(s).set({ status: "cancelled" }, { merge: true });
   await trigger.run(staleReRequest);
-  assert.equal(await lockOf(s.matchId), undefined, "a hint older than the active schedule is ignored");
+  assert.equal((await lockOf(s.matchId))?.meetupStartAtMs, next, "a stale event changes nothing");
 });
 
 test("R7 concurrent schedule changes converge on the promise's final state", async () => {
@@ -368,4 +377,110 @@ test("R8 [end to end] no-show and cancel during a re-request are judged against 
   const audit = await db.collection("seasonMeetingCancelAudit").where("meetingId", "==", c.matchId).get();
   assert.equal(audit.size, 1);
   assert.equal(audit.docs[0].get("window"), "day_of_meetup");
+});
+
+// ---------------------------------------------------------------------------
+// FND-ZONE-7 — an outright cancel of the confirmed promise on the day.
+// ---------------------------------------------------------------------------
+test("Z1 [end to end] cancelling the confirmed promise on the day does not release the schedule: no-show and the cancel window still use it", async () => {
+  const s = await confirmedSeed(Date.now() + 3 * HOUR);
+  const shifted = Date.now() - 20 * MIN;
+  await promiseRef(s).set({ dateTime: Timestamp.fromMillis(shifted) }, { merge: true });
+  await lockDocRef(s.matchId).update({ meetupStartAtMs: shifted, observedAt: Timestamp.fromMillis(shifted - HOUR) });
+  // a party cancels the confirmed promise outright (one write, no re-request)
+  await write(s, { status: "cancelled", cancelledReason: "user" });
+  assert.equal((await lockOf(s.matchId))?.meetupStartAtMs, shifted, "the active schedule is still in force");
+  const result = (await noShowFn.run({ data: { meetingId: s.matchId, accusedUid: s.right[0] }, auth: { uid: s.left[1], token: {} }, rawRequest: {} })) as Record<string, unknown>;
+  assert.equal(result.status, "no_show_reported", "a no-show can still be reported");
+
+  // the client's stamp-timeout cancel (promise time + 1 hour) is the same write
+  const t = await confirmedSeed(Date.now() + 3 * HOUR);
+  const tStart = Date.now() - 70 * MIN;
+  await promiseRef(t).set({ dateTime: Timestamp.fromMillis(tStart) }, { merge: true });
+  await lockDocRef(t.matchId).update({ meetupStartAtMs: tStart, observedAt: Timestamp.fromMillis(tStart - HOUR) });
+  await write(t, { status: "cancelled", cancelledReason: "safety_stamp_timeout" });
+  await db.collection("chat_rooms").doc(t.roomId).update({ activePromise: null });
+  const late = (await noShowFn.run({ data: { meetingId: t.matchId, accusedUid: t.right[1] }, auth: { uid: t.left[0], token: {} }, rawRequest: {} })) as Record<string, unknown>;
+  assert.equal(late.status, "no_show_reported", "the timeout cancel does not erase the schedule either");
+
+  // whole-meeting cancel after the promise was cancelled on the day
+  const c = await confirmedSeed(Date.now() + 2 * MIN);
+  const cStart = Date.now() - 3 * MIN;
+  await promiseRef(c).set({ dateTime: Timestamp.fromMillis(cStart) }, { merge: true });
+  await lockDocRef(c.matchId).update({ meetupStartAtMs: cStart, observedAt: Timestamp.fromMillis(cStart - HOUR) });
+  await write(c, { status: "cancelled" });
+  for (const [teamId, leader, members] of [["tl" + c.matchId, c.left[0], c.left], ["tr" + c.matchId, c.right[0], c.right]] as const) {
+    await db.collection("meetingGroups").doc(teamId).set({ leaderUid: leader, memberUids: members });
+  }
+  await db.collection("eventThreeVsThreeMatches").doc(c.matchId).update({ leftTeamId: "tl" + c.matchId, rightTeamId: "tr" + c.matchId });
+  const cancelFn = createSeasonMeetingCancelFunction(db, async (auth) => ({ userId: auth?.uid ?? "" })) as unknown as Runner;
+  await cancelFn.run({ data: { meetingId: c.matchId }, auth: { uid: c.left[0], token: {} }, rawRequest: {} });
+  const audit = await db.collection("seasonMeetingCancelAudit").where("meetingId", "==", c.matchId).get();
+  assert.equal(audit.docs[0].get("window"), "day_of_meetup", "not after_match_before_schedule");
+});
+
+test("Z2 after a cancelled promise a NEW promise replaces the schedule only when it is confirmed", async () => {
+  const start = Date.now() + 3 * HOUR;
+  const s = await confirmedSeed(start);
+  await write(s, { status: "cancelled" });
+  const next = { roomId: s.roomId, promiseId: fresh("p") };
+  await write(next, { status: "requested", dateTime: Timestamp.fromMillis(start + DAY_MS) }, { merge: false });
+  assert.equal((await lockOf(s.matchId))?.meetupStartAtMs, start, "a proposal is not a schedule");
+  assert.equal(((await lockOf(s.matchId))?.pending as Record<string, unknown>).promiseId, next.promiseId);
+  await db.collection("chat_rooms").doc(s.roomId).update({ activePromise: { promiseId: next.promiseId } });
+  await write(next, { status: "confirmed" });
+  const lock = await lockOf(s.matchId);
+  assert.equal(lock?.promiseId, next.promiseId);
+  assert.equal(lock?.meetupStartAtMs, start + DAY_MS);
+});
+
+// ---------------------------------------------------------------------------
+// S3 — the client-readable mirror on the match document.
+// ---------------------------------------------------------------------------
+const mirrorOf = async (matchId: string) =>
+  (await db.collection("eventThreeVsThreeMatches").doc(matchId).get()).get("activeSchedule");
+
+test("M1 the mirror is written with the lock, in every state, and never by itself", async () => {
+  const start = Date.now() + 3 * HOUR;
+  const s = await seed();
+  assert.equal(await mirrorOf(s.matchId), undefined, "a match the server never reconciled has no mirror field");
+  // requested, never confirmed: the server now says explicitly "nothing in force"
+  await write(s, { status: "requested", dateTime: Timestamp.fromMillis(start) }, { merge: false });
+  assert.equal(await mirrorOf(s.matchId), null);
+  await write(s, { status: "confirmed" });
+  assert.deepEqual(await mirrorOf(s.matchId), { promiseId: s.promiseId, meetupStartAtMs: start, pendingPromiseId: null });
+  // re-request: same active time, the proposal is only named
+  await write(s, { status: "requested", dateTime: Timestamp.fromMillis(start + DAY_MS) });
+  assert.deepEqual(await mirrorOf(s.matchId), { promiseId: s.promiseId, meetupStartAtMs: start, pendingPromiseId: s.promiseId });
+  // rejected: active stays, nothing pending
+  await write(s, { status: "rejected" });
+  assert.deepEqual(await mirrorOf(s.matchId), { promiseId: s.promiseId, meetupStartAtMs: start, pendingPromiseId: null });
+  assert.equal((await lockOf(s.matchId))?.meetupStartAtMs, start);
+
+  // a new schedule replaces lock and mirror in the same commit
+  const n = await confirmedSeed(start);
+  await write(n, { status: "requested", dateTime: Timestamp.fromMillis(start + HOUR) });
+  await write(n, { status: "confirmed" });
+  assert.deepEqual(await mirrorOf(n.matchId), { promiseId: n.promiseId, meetupStartAtMs: start + HOUR, pendingPromiseId: null });
+  // cancelled outright (FND-ZONE-7): still in force, still mirrored
+  await write(n, { status: "cancelled" });
+  assert.deepEqual(await mirrorOf(n.matchId), { promiseId: n.promiseId, meetupStartAtMs: start + HOUR, pendingPromiseId: null });
+  // document gone: lock released, mirror says null
+  await promiseRef(n).delete();
+  await reconcileSeasonScheduleLock(db, n.roomId, n.promiseId);
+  assert.equal(await mirrorOf(n.matchId), null);
+});
+
+test("M2 a lock written before the mirror existed is mirrored by the next reconcile, without touching the lock", async () => {
+  const start = Date.now() + 3 * HOUR;
+  const s = await confirmedSeed(start);
+  await db.collection("eventThreeVsThreeMatches").doc(s.matchId).update({ activeSchedule: FieldValue.delete() });
+  const before = await lockOf(s.matchId);
+  assert.equal(await reconcileSeasonScheduleLock(db, s.roomId, s.promiseId), "unchanged");
+  assert.deepEqual(await lockOf(s.matchId), before);
+  assert.deepEqual(await mirrorOf(s.matchId), { promiseId: s.promiseId, meetupStartAtMs: start, pendingPromiseId: null });
+  // a forged mirror (only the Admin SDK could write one) is put back
+  await db.collection("eventThreeVsThreeMatches").doc(s.matchId).update({ activeSchedule: { promiseId: "x", meetupStartAtMs: 1 } });
+  await reconcileSeasonScheduleLock(db, s.roomId, s.promiseId);
+  assert.deepEqual(await mirrorOf(s.matchId), { promiseId: s.promiseId, meetupStartAtMs: start, pendingPromiseId: null });
 });

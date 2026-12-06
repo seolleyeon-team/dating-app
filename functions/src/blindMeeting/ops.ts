@@ -9,10 +9,12 @@
  * docs/blind_meeting_operations.md 를 참고한다.
  */
 
-import { FieldValue, Timestamp } from "firebase-admin/firestore";
+import { FieldPath, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
+import { NOTIFICATION_DISPATCH_LOG_COLLECTION } from "../shared/notify";
+import { BLIND_MEETING_NOTIFICATION_TEMPLATES } from "./notifications";
 import { BLIND_MEETING_CALLABLE_OPTIONS } from "./runtime";
 import {
   applyRestriction,
@@ -234,31 +236,106 @@ async function resolveBlindMeetingOpsReviewHandler(request: AdminRequest) {
   return { ok: true };
 }
 
+/** Dispatch records read per query page of the ops view. */
+export const DISPATCH_VIEW_PAGE_SIZE = 200;
+/** Records of one meeting the ops view returns at most (`truncated` says so). */
+export const DISPATCH_VIEW_MAX_RECORDS = 1000;
+/**
+ * Kinds that no longer have a template but whose records exist
+ * (LEGACY_COMPATIBILITY_ONLY: the acceptance step removed on 2026-09-03).
+ */
+const LEGACY_DISPATCH_KINDS = ["acceptance_request"];
+
+export type BlindMeetingDispatchView = {
+  dispatches: { key: string; type: string; createdAtMs: number | null }[];
+  truncated: boolean;
+};
+
+/**
+ * FND-SCHED2-1 — every push dispatch recorded for one meeting, newest first.
+ *
+ * This used to read the newest 200 records of the WHOLE log (every chat
+ * message push included) and keep the ones whose id contained the meeting
+ * id: once 200 newer records of any kind existed, the meeting's dispatches
+ * silently disappeared from the view. Now the meeting's own records are
+ * queried:
+ *  1. `meetingId == <id>` (written by notifyBlindMeeting since this change),
+ *     paged by document id — an equality filter ordered by document id is
+ *     served by the automatic single-field index, no composite index;
+ *  2. records written before the field existed, by their id: a blind-meeting
+ *     push key is `blind_meeting_push_<kind>_<meetingId>[_...]`, so one
+ *     document-id range per kind finds them (default index). A range matches
+ *     by prefix, so the id is checked again before it is accepted.
+ * Both are bounded by the meeting's own volume (kinds x re-sends), not by
+ * the size of the log.
+ */
+export async function loadBlindMeetingDispatches(
+  meetingId: string
+): Promise<BlindMeetingDispatchView> {
+  const log = db().collection(NOTIFICATION_DISPATCH_LOG_COLLECTION);
+  const found = new Map<string, { key: string; type: string; createdAtMs: number | null }>();
+  let truncated = false;
+  const add = (doc: FirebaseFirestore.QueryDocumentSnapshot) => {
+    if (found.size >= DISPATCH_VIEW_MAX_RECORDS) {
+      truncated = true;
+      return;
+    }
+    const createdAt = doc.data().createdAt;
+    found.set(doc.id, {
+      key: doc.id,
+      type: asStr(doc.data().type, ""),
+      createdAtMs: createdAt instanceof Timestamp ? createdAt.toMillis() : null,
+    });
+  };
+
+  let cursor: string | null = null;
+  while (!truncated) {
+    let page = log
+      .where("meetingId", "==", meetingId)
+      .orderBy(FieldPath.documentId())
+      .limit(DISPATCH_VIEW_PAGE_SIZE);
+    if (cursor != null) page = page.startAfter(cursor);
+    const snap = await page.get();
+    snap.docs.forEach(add);
+    if (snap.docs.length < DISPATCH_VIEW_PAGE_SIZE) break;
+    cursor = snap.docs[snap.docs.length - 1].id;
+  }
+
+  const kinds = [
+    ...Object.keys(BLIND_MEETING_NOTIFICATION_TEMPLATES),
+    ...LEGACY_DISPATCH_KINDS,
+  ];
+  for (const kind of kinds) {
+    if (truncated) break;
+    const base = `blind_meeting_push_${kind}_${meetingId}`;
+    const snap = await log
+      .orderBy(FieldPath.documentId())
+      .startAt(base)
+      .endAt(`${base}\uf8ff`)
+      .limit(DISPATCH_VIEW_PAGE_SIZE)
+      .get();
+    for (const doc of snap.docs) {
+      if (doc.id === base || doc.id.startsWith(`${base}_`)) add(doc);
+    }
+  }
+
+  return {
+    dispatches: [...found.values()].sort(
+      (a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0) || a.key.localeCompare(b.key)
+    ),
+    truncated,
+  };
+}
+
 /** 알림 발송 상태 확인 */
 async function listBlindMeetingNotificationDispatchesHandler(request: AdminRequest) {
     requireAdmin(request);
     const data = getData(request);
     const meetingId = asTrimmedOrNull(data.meetingId);
-    if (!meetingId) {
+    if (!meetingId || !/^[A-Za-z0-9_-]{1,128}$/.test(meetingId)) {
       throw new HttpsError("invalid-argument", "meetingId가 필요해요.");
     }
-    const snap = await db()
-      .collection("notificationDispatchLog")
-      .orderBy("createdAt", "desc")
-      .limit(200)
-      .get();
-    const dispatches = snap.docs
-      .filter((doc) => doc.id.includes(meetingId))
-      .map((doc) => {
-        const createdAt = doc.data().createdAt;
-        return {
-          key: doc.id,
-          type: asStr(doc.data().type, ""),
-          createdAtMs:
-            createdAt instanceof Timestamp ? createdAt.toMillis() : null,
-        };
-      });
-    return { dispatches };
+    return loadBlindMeetingDispatches(meetingId);
 }
 
 // -----------------------------------------------------------------------------

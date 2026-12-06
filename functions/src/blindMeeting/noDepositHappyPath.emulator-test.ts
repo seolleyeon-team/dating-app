@@ -35,7 +35,7 @@ initializeApp({ projectId: "demo-blind-nodeposit" });
 
 import {
   confirmAttendance,
-  markSafetyStamp,
+  markSafetyStamp as markSafetyStampWithEvidence,
   openGroupChatForConfirmedMeeting,
   requestCancellation,
   respondReplacementOffer,
@@ -51,12 +51,30 @@ import {
   createPaidBlindMeetingApplication,
 } from "./store";
 import { readBlindMeetingGender } from "./genderBalance";
+import { opposingBeaconFor } from "./testing/emulatorFixtures";
 import { LEGACY_DEPOSIT_LEDGER_COLLECTION } from "./legacyDepositStatus";
 
 let db: Firestore;
 before(() => {
   db = getFirestore();
 });
+
+/**
+ * FND-STAMP-1: a stamp needs server-checked proximity to a member of the
+ * opposing team. The tests of this file are about what a stamp does
+ * afterwards, so every call presents what a device next to an opposing
+ * member observes — that member's beacon as the server issued it. The
+ * refusals (teammate only, vacated seat, other meeting, old client) are in
+ * stampProximity.emulator-test.ts.
+ */
+async function markSafetyStamp(
+  params: Omit<Parameters<typeof markSafetyStampWithEvidence>[0], "proximity">
+): Promise<void> {
+  await markSafetyStampWithEvidence({
+    ...params,
+    proximity: await opposingBeaconFor(params.meetingId, params.userId),
+  });
+}
 
 const DEPOSIT_FIELD_PATTERN = /deposit|refund/i;
 

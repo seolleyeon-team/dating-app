@@ -60,6 +60,10 @@ before(async () => {
 
   await testEnv.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
+    // NEW-24: analytics appends read the caller's account state.
+    for (const uid of [OWNER, OTHER]) {
+      await setDoc(doc(db, "users", uid), { status: "active", isActive: true });
+    }
     await setDoc(doc(db, ...sessionPath), {
       sessionId: SESSION_ID,
       meetingType: "blindTasteMeeting",

@@ -101,6 +101,7 @@ import {
   transitionMeetingStatus,
   updateParticipant,
 } from "./store";
+import { verifyBlindMeetingStampProximity } from "./stampProximity";
 
 // 스케줄러(groupChatRepair)와 테스트가 기존 경로로 import 할 수 있게 re-export.
 export { openGroupChatForConfirmedMeeting };
@@ -1290,6 +1291,7 @@ export async function handleVacancy(params: {
       kind: "replacement_offer",
       deeplinkId: offerRef.id,
       dedupeSuffix: params.vacantUserId,
+      relatedUserIds: [params.vacantUserId],
       data: { offerId: offerRef.id },
     });
   }
@@ -1671,6 +1673,7 @@ async function finalizeCancellationWithoutReplacement(params: {
     bodyOverride:
       "참가자 한 분이 참석하지 못했어요. 다섯 명으로 진행할지 선택해주세요.",
     dedupeSuffix: params.userId,
+    relatedUserIds: [params.userId],
   });
 }
 
@@ -2023,6 +2026,13 @@ export async function markSafetyStamp(params: {
   userId: string;
   phase: "meetup" | "goodbye";
   verification: Record<string, unknown> | null;
+  /**
+   * FND-STAMP-1: the advertisement the caller's device observed
+   * ({serviceUuid, token}). The server maps it to an eligible member of the
+   * OPPOSING team or refuses (stampProximity.ts). Absent on a client built
+   * before the contract.
+   */
+  proximity?: unknown;
 }): Promise<void> {
   const meeting = await loadMeeting(params.meetingId);
   if (!meeting.participantIds.includes(params.userId)) {
@@ -2064,14 +2074,32 @@ export async function markSafetyStamp(params: {
         "지금은 도착 안전도장을 찍을 수 없어요."
       );
     }
-    await updateParticipant(params.meetingId, params.userId, {
-      status: "attended",
-      extra: {
-        checkInStatus: "completed",
-        checkInAt: FieldValue.serverTimestamp(),
-        checkInVerification: params.verification,
-      },
-    });
+    // FND-STAMP-1: a first stamp needs server-checked proximity to a member
+    // of the opposing team. A stamp that is already recorded is not written
+    // again (its time and the server's verdict stay); only the idempotent
+    // follow-ups below run, as before.
+    if (!stampParticipant.checkedIn) {
+      const proximityEvidence = await verifyBlindMeetingStampProximity({
+        meetingId: params.meetingId,
+        userId: params.userId,
+        phase: "meetup",
+        proximity: params.proximity,
+      });
+      await updateParticipant(params.meetingId, params.userId, {
+        status: "attended",
+        extra: {
+          checkInStatus: "completed",
+          checkInAt: FieldValue.serverTimestamp(),
+          // verifierUserId and proximityEvidence are the SERVER's: a value
+          // the client put there is overwritten.
+          checkInVerification: {
+            ...(params.verification ?? {}),
+            verifierUserId: params.userId,
+            proximityEvidence,
+          },
+        },
+      });
+    }
     // 재전송이면 카운터는 올리지 않는다 (공개 신뢰 지표라 두 번 오르면 안 된다).
     if (!stampParticipant.checkedIn) {
       await incrementStats(params.userId, { checkinCompleted: 1 });
@@ -2118,14 +2146,25 @@ export async function markSafetyStamp(params: {
     );
   }
 
-  await updateParticipant(params.meetingId, params.userId, {
-    extra: {
-      checkOutStatus: "completed",
-      checkOutAt: FieldValue.serverTimestamp(),
-      checkOutVerification: params.verification,
-    },
-  });
   if (!stampParticipant.checkedOut) {
+    // FND-STAMP-1: same rule as the arrival stamp.
+    const proximityEvidence = await verifyBlindMeetingStampProximity({
+      meetingId: params.meetingId,
+      userId: params.userId,
+      phase: "goodbye",
+      proximity: params.proximity,
+    });
+    await updateParticipant(params.meetingId, params.userId, {
+      extra: {
+        checkOutStatus: "completed",
+        checkOutAt: FieldValue.serverTimestamp(),
+        checkOutVerification: {
+          ...(params.verification ?? {}),
+          verifierUserId: params.userId,
+          proximityEvidence,
+        },
+      },
+    });
     await incrementStats(params.userId, { checkoutCompleted: 1 });
   }
   // 종료 안전도장 완료 → 해당 참가자 반복 알림 즉시 종료

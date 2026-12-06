@@ -20,6 +20,10 @@ if (getApps().length === 0) initializeApp();
 
 import { createCommunityModerationCallables } from "./communityModeration";
 
+// Sanction decisions go through the safety store, which keys a mailbox with this secret.
+// Test-only value, set here so the CI step needs no environment variable.
+process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-only-sanction-identity-key-0123456789";
+
 const db = getFirestore();
 const HOUR = 3600_000;
 let seq = 0;
@@ -217,7 +221,7 @@ test("M5 state transitions: reviewing, dismissal, and no way back from a decisio
   assert.ok(doc.reviewingAt instanceof Timestamp);
   assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "" }))).code, "invalid-argument");
   assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "delete_everything", reason: "x" }))).code, "invalid-argument");
-  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "not a violation" }), { ok: true, decision: "dismiss" });
+  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "not a violation" }), { ok: true, decision: "dismiss", finding: "unspecified" });
   doc = await reportDoc(id);
   assert.equal(doc.status, "dismissed");
   assert.equal(doc.dismissedBy, op);
@@ -291,7 +295,12 @@ test("M7 sanction + restore: account state, sign-in block, audit records; hidden
   // RES-12: the operator is on the audit record below, not on the owner-readable account
   assert.equal(account.moderationRestoredBy, undefined);
   assert.equal(account.moderationActionedBy, undefined);
-  assert.equal(account.moderationRestoreReason, "appeal accepted");
+  // FND-MOD2-5: the operator's words are on the audit record below, never on the account
+  assert.equal(account.moderationRestoreReason, undefined);
+  assert.equal(account.moderationActionReason, undefined);
+  assert.equal(account.moderationCategoryCode, undefined, "the sanction notice is gone with the sanction");
+  assert.equal(account.moderationAppealChannel, undefined);
+  assert.ok(!JSON.stringify(account).includes("appeal accepted"));
   assert.deepEqual(authCalls, [{ op: "updateUser", uid: author, disabled: false }]);
   const lifted = await auditOf("userId", author);
   assert.equal(lifted.length, 1);

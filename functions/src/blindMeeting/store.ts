@@ -69,6 +69,7 @@ import {
   canTransitionApplication,
   canTransitionMeeting,
   canTransitionParticipant,
+  hasVacatedSeat,
   holdsChatMembership,
   isMeetingSettled,
   isRecord,
@@ -2477,11 +2478,21 @@ export async function ensureGroupChat(params: {
           "채팅방 정보가 올바르지 않아요."
         );
       }
+      // RES-21: a merge of the six current entries removes nobody. An entry
+      // of somebody who is no longer a member (a room written before the
+      // seat release removed it) is deleted explicitly.
+      const existingInfo = isRecord(snap.data()?.participantInfo)
+        ? (snap.data()!.participantInfo as Record<string, unknown>)
+        : {};
+      const staleInfo: Record<string, unknown> = {};
+      for (const key of Object.keys(existingInfo)) {
+        if (!params.memberIds.includes(key)) staleInfo[key] = FieldValue.delete();
+      }
       tx.set(
         roomRef,
         {
           participantIds: params.memberIds,
-          participantInfo,
+          participantInfo: { ...staleInfo, ...participantInfo },
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
@@ -2533,28 +2544,104 @@ export async function appendSystemMessage(
   await batch.commit();
 }
 
-/** 참가자 교체 시 채팅 멤버십을 갱신한다. */
+/**
+ * 참가자 교체·취소·노쇼 시 채팅 멤버십과 프로필 사본을 좌석 상태에 맞춘다.
+ *
+ * RES-21: this used to rewrite `participantIds` only. The departed member's
+ * `participantInfo` entry (nickname, avatar seed) stayed in the room document
+ * and the `publicProfiles/{uid}` snapshot stayed under the meeting, both
+ * readable by the remaining members for as long as the documents exist. And
+ * a member who joined through the legacy replacement offer never got an
+ * entry. Now, in one transaction on the room:
+ *  - `participantIds` = the seats that hold chat membership (unchanged rule);
+ *  - every `participantInfo` key that is not one of them is removed with the
+ *    delete sentinel (a merge of a map that merely lacks the key removes
+ *    nothing; the keys are field NAMES under set({merge:true}), never paths);
+ *  - a member without an entry gets one (nickname + avatar seed, no photo).
+ * Entries of the members who stay are not rewritten, messages are not
+ * touched (the client renders a sender without an entry as "참여자").
+ *
+ * The profile snapshot of a vacated seat (types.VACATED_SEAT_STATUSES) is
+ * deleted under the meeting whether or not the meeting has a room.
+ */
 export async function syncGroupChatMembership(
   meetingId: string
 ): Promise<void> {
   const meeting = await loadMeeting(meetingId);
-  if (!meeting.groupChatId) return;
   const participants = await loadParticipants(meetingId);
+  await deletePublicProfilesOfVacatedSeats(
+    meetingId,
+    participants
+      .filter((p) => hasVacatedSeat(p.status))
+      .map((p) => p.userId)
+  );
+  if (!meeting.groupChatId) return;
   const memberIds = participants
     .filter((p) => holdsChatMembership(p.status))
     .map((p) => p.userId)
     .sort();
+  const memberSet = new Set(memberIds);
+  const roomRef = db().collection("chat_rooms").doc(meeting.groupChatId);
 
-  await db()
-    .collection("chat_rooms")
-    .doc(meeting.groupChatId)
-    .set(
+  // Profiles are built before the transaction (they read other documents);
+  // which of them is written is decided on the room read inside it.
+  const before = await roomRef.get();
+  const knownBefore = isRecord(before.data()?.participantInfo)
+    ? (before.data()!.participantInfo as Record<string, unknown>)
+    : {};
+  const joinerInfo = groupChatParticipantInfo(
+    await Promise.all(
+      memberIds
+        .filter((userId) => !isRecord(knownBefore[userId]))
+        .map((userId) => buildPublicProfile(userId))
+    )
+  );
+
+  await db().runTransaction(async (tx) => {
+    const roomSnap = await tx.get(roomRef);
+    const info = isRecord(roomSnap.data()?.participantInfo)
+      ? (roomSnap.data()!.participantInfo as Record<string, unknown>)
+      : {};
+    const infoPatch: Record<string, unknown> = {};
+    for (const key of Object.keys(info)) {
+      if (!memberSet.has(key)) infoPatch[key] = FieldValue.delete();
+    }
+    for (const userId of memberIds) {
+      if (!isRecord(info[userId]) && joinerInfo[userId] != null) {
+        infoPatch[userId] = joinerInfo[userId];
+      }
+    }
+    tx.set(
+      roomRef,
       {
         participantIds: memberIds,
+        ...(Object.keys(infoPatch).length > 0
+          ? { participantInfo: infoPatch }
+          : {}),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
+  });
+}
+
+/**
+ * RES-21: removes `blindMeetings/{meetingId}/publicProfiles/{uid}` of members
+ * whose seat is vacated. Deleting a document that is not there is a no-op, so
+ * this is idempotent. The snapshots of the members who stay are not read.
+ */
+export async function deletePublicProfilesOfVacatedSeats(
+  meetingId: string,
+  userIds: readonly string[]
+): Promise<void> {
+  if (userIds.length === 0) return;
+  const profiles = db()
+    .collection(BLIND_MEETING_COLLECTIONS.meetings)
+    .doc(meetingId)
+    .collection(BLIND_MEETING_COLLECTIONS.publicProfiles);
+  const batch = db().batch();
+  for (const userId of new Set(userIds)) batch.delete(profiles.doc(userId));
+  await batch.commit();
 }
 
 export async function setGroupChatWritable(

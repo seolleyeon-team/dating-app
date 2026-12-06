@@ -26,23 +26,36 @@
  * schedule is actually confirmed. A rejected, withdrawn (cancelled while
  * pending) or never-answered replacement leaves it in force.
  *
- * A GENUINE cancellation — the promise is cancelled while it is confirmed, or
- * its document disappears — still releases the lock, as before: the meeting
- * then has no schedule ("after_match_before_schedule", no-show
- * `schedule_unconfirmed`). Cancelling the WHOLE meeting is a different
- * operation (cancelSeasonMeeting) and reads the lock before any of this.
+ * FND-ZONE-7. Cancelling the confirmed promise outright does NOT release the
+ * lock either (it used to). The promise document is writable by its two
+ * parties, and one write `confirmed -> cancelled` — or the client's own
+ * stamp-timeout cancel an hour after the start — emptied the lock exactly like
+ * the re-request did: the leader's whole-meeting cancel then read
+ * "after_match_before_schedule" (full refund instead of the day-of-meetup
+ * review), and a no-show could no longer be reported. That is the same bypass
+ * by a shorter route, so it gets the same answer: the schedule the server
+ * observed stays in force until a NEW schedule is confirmed. Whether anybody
+ * may un-schedule a season meeting short of cancelling the whole meeting
+ * (cancelSeasonMeeting, team leader) is a product question this file does not
+ * answer. Only a promise document that no longer exists (an operator /
+ * Admin SDK deletion; rules deny deletes to clients) releases the lock.
+ *
+ * S3 — client-readable mirror. `serverState/**` is unreadable to clients, so
+ * the same transaction also writes the active schedule to the match document
+ * (participants can read it, nobody but the server can write it):
+ *
+ *   eventThreeVsThreeMatches/{matchId}.activeSchedule
+ *     { promiseId, meetupStartAtMs, pendingPromiseId } | null
+ *
+ * It is a copy for display. No server decision reads it.
  *
  * Ordering. The promise is one document that is edited in place, so the
  * reconcile reads its CURRENT state in a transaction: a repeated or
- * out-of-order event converges on what the promise says now. One decision
- * depends on history — was a cancelled promise cancelled while confirmed, or
- * while it was a pending replacement? — and that is carried by the lock
- * itself (`detached`: its own promise went back to `requested` at some point).
- * The event's own before/after status is used as a hint for the case where
- * the trigger never observed the `requested` state (two writes in quick
- * succession); a hint from a promise version older than the one the lock was
- * activated on is ignored (`promiseUpdateTimeMicros`), so a late event from an
- * earlier cycle cannot change the outcome.
+ * out-of-order event converges on what the promise says now. No decision
+ * depends on history any more (FND-ZONE-7: a cancelled promise keeps the lock
+ * whether it was cancelled while confirmed or as a pending replacement), so
+ * the event's before/after status is no longer consulted. `detached` still
+ * records that the lock's own promise left `confirmed`.
  *
  * The observation time only ever comes from the server clock. Re-confirming
  * the same time (or safety-stamp writes) keeps the original observation.
@@ -72,13 +85,49 @@ export type ScheduleLockOutcome =
   /** A newly confirmed schedule became the active one. */
   | "observed"
   | "unchanged"
-  /** Genuine cancellation: the active schedule was removed. */
+  /** The promise document no longer exists: the active schedule was removed. */
   | "released"
   /** A replacement was recorded; the active schedule stays in force. */
   | "pending"
   /** A replacement was rejected / withdrawn; the active schedule stays. */
   | "kept"
   | "noop";
+
+/** The client-readable copy of the lock on the match document (S3). */
+export const SEASON_ACTIVE_SCHEDULE_FIELD = "activeSchedule";
+
+export type SeasonActiveScheduleMirror = {
+  promiseId: string;
+  meetupStartAtMs: number;
+  /** The promise a not-yet-accepted replacement was proposed on, if any. */
+  pendingPromiseId: string | null;
+};
+
+/** The mirror a lock document stands for; null when nothing is in force. */
+export function activeScheduleMirrorOf(
+  lockData: Record<string, unknown> | null,
+): SeasonActiveScheduleMirror | null {
+  if (lockData == null) return null;
+  const promiseId = typeof lockData.promiseId === "string" ? lockData.promiseId : "";
+  const meetupStartAtMs = typeof lockData.meetupStartAtMs === "number" &&
+    Number.isFinite(lockData.meetupStartAtMs) ? lockData.meetupStartAtMs : null;
+  if (!promiseId || meetupStartAtMs == null) return null;
+  const pending = typeof lockData.pending === "object" && lockData.pending !== null
+    ? (lockData.pending as Record<string, unknown>) : null;
+  return {
+    promiseId,
+    meetupStartAtMs,
+    pendingPromiseId: pending && typeof pending.promiseId === "string" ? pending.promiseId : null,
+  };
+}
+
+function sameMirror(a: unknown, b: SeasonActiveScheduleMirror | null): boolean {
+  if (b == null) return a === null;
+  if (typeof a !== "object" || a === null) return false;
+  const current = a as Record<string, unknown>;
+  return current.promiseId === b.promiseId && current.meetupStartAtMs === b.meetupStartAtMs &&
+    (current.pendingPromiseId ?? null) === b.pendingPromiseId;
+}
 
 /** What the triggering event itself says (see "Ordering" above). */
 export type PromiseTransitionHint = {
@@ -102,7 +151,8 @@ export async function reconcileSeasonScheduleLock(
   db: Firestore,
   roomId: string,
   promiseId: string,
-  hint: PromiseTransitionHint = {},
+  // Kept for callers; no decision depends on it since FND-ZONE-7.
+  _hint: PromiseTransitionHint = {},
 ): Promise<ScheduleLockOutcome> {
   if (!roomId.startsWith(SEASON_ROOM_PREFIX)) return "not_season_room";
   const matchId = roomId.slice(SEASON_ROOM_PREFIX.length);
@@ -120,6 +170,18 @@ export async function reconcileSeasonScheduleLock(
       return "not_linked";
     }
     const lockData = lock.exists ? (lock.data() ?? {}) : null;
+    // S3: whatever this run decides, the match document's copy is brought in
+    // line with the lock as it will be after this transaction.
+    const finish = (
+      outcome: ScheduleLockOutcome,
+      lockAfter: Record<string, unknown> | null,
+    ): ScheduleLockOutcome => {
+      const mirror = activeScheduleMirrorOf(lockAfter);
+      if (!sameMirror(match.get(SEASON_ACTIVE_SCHEDULE_FIELD), mirror)) {
+        tx.update(matchRef, { [SEASON_ACTIVE_SCHEDULE_FIELD]: mirror });
+      }
+      return outcome;
+    };
     const status = lower(promise.exists ? promise.get("status") : "");
     const startMs = promise.exists ? timestampMs(promise.get("dateTime")) : null;
     const pending = lockData && typeof lockData.pending === "object" && lockData.pending !== null
@@ -131,10 +193,10 @@ export async function reconcileSeasonScheduleLock(
     if (promise.exists && SCHEDULED.has(status) && startMs != null) {
       const active = room.get("activePromise") as { promiseId?: unknown } | undefined;
       if (active && typeof active === "object" && active.promiseId !== promiseId) {
-        return "not_active_promise";
+        return finish("not_active_promise", lockData);
       }
       if (ownsLock && lockData.meetupStartAtMs === startMs) {
-        if (pending == null && lockData.detached !== true) return "unchanged";
+        if (pending == null && lockData.detached !== true) return finish("unchanged", lockData);
         // The replacement was dropped by re-confirming the SAME time: the
         // original observation stands, only the pending marker goes.
         tx.update(lockRef, {
@@ -142,7 +204,7 @@ export async function reconcileSeasonScheduleLock(
           detached: FieldValue.delete(),
           promiseUpdateTimeMicros: updateTimeMicros(promise),
         });
-        return "unchanged";
+        return finish("unchanged", { ...lockData, pending: null });
       }
       // Atomic replacement: the old schedule is in force until this write.
       tx.set(lockRef, {
@@ -152,16 +214,16 @@ export async function reconcileSeasonScheduleLock(
         version: (typeof lockData?.version === "number" ? lockData.version : 0) + 1,
         promiseUpdateTimeMicros: updateTimeMicros(promise),
       });
-      return "observed";
+      return finish("observed", { promiseId, meetupStartAtMs: startMs });
     }
 
-    if (lockData == null) return "noop"; // nothing is in force, nothing to keep
+    if (lockData == null) return finish("noop", null); // nothing is in force, nothing to keep
 
     // --- a replacement is being asked for -------------------------------------
     if (promise.exists && status === REQUESTED) {
       const samePending = pending != null && pending.promiseId === promiseId &&
         (pending.proposedStartAtMs ?? null) === startMs;
-      if (samePending && (!ownsLock || lockData.detached === true)) return "pending";
+      if (samePending && (!ownsLock || lockData.detached === true)) return finish("pending", lockData);
       tx.update(lockRef, {
         pending: samePending ? pending : {
           promiseId,
@@ -170,7 +232,7 @@ export async function reconcileSeasonScheduleLock(
         },
         ...(ownsLock ? { detached: true } : {}),
       });
-      return "pending";
+      return finish("pending", { ...lockData, pending: { promiseId } });
     }
 
     // --- the promise ended (rejected / cancelled / deleted) -------------------
@@ -179,32 +241,30 @@ export async function reconcileSeasonScheduleLock(
     // A scheduled status with an unusable time, or a status this trigger does
     // not know, is not evidence of anything: whatever is in force stays (the
     // readers fail closed on an invalid promise by themselves).
-    if (!ended) return "noop";
+    if (!ended) return finish("noop", lockData);
     const pendingIsThis = pending != null && pending.promiseId === promiseId;
     if (!ownsLock) {
       // Another promise holds the active schedule; this one was at most a
       // pending replacement.
-      if (!pendingIsThis) return "noop";
+      if (!pendingIsThis) return finish("noop", lockData);
       tx.update(lockRef, { pending: FieldValue.delete() });
-      return "kept";
+      return finish("kept", { ...lockData, pending: null });
     }
-    const activatedAt = typeof lockData.promiseUpdateTimeMicros === "number"
-      ? lockData.promiseUpdateTimeMicros : null;
-    const hintIsFresh = hint.afterUpdateTimeMicros != null &&
-      (activatedAt == null || hint.afterUpdateTimeMicros > activatedAt);
-    const hintedReplacement = hintIsFresh &&
-      (lower(hint.afterStatus) === REQUESTED || lower(hint.beforeStatus) === REQUESTED);
-    const wasReplacement = lockData.detached === true || pendingIsThis ||
-      status === "rejected" || // only reachable from `requested`
-      hintedReplacement;
-    if (wasReplacement) {
-      if (lockData.detached === true && pending == null) return "kept";
-      tx.update(lockRef, { detached: true, pending: FieldValue.delete() });
-      return "kept";
+    if (!promise.exists) {
+      // The document the schedule was observed on is gone (operator / Admin
+      // SDK; clients cannot delete a promise). Nothing is left to keep.
+      tx.delete(lockRef);
+      return finish("released", null);
     }
-    // Cancelled while confirmed (or the document is gone): genuine cancellation.
-    tx.delete(lockRef);
-    return "released";
+    // FND-ZONE-7: the promise that holds the active schedule ended — rejected
+    // or withdrawn as a replacement, or cancelled outright while confirmed
+    // (by a party, or by the client's stamp-timeout). Either way no NEW
+    // schedule was confirmed, so the observed one stays in force. How it got
+    // here no longer changes the outcome, which is why the event hint is not
+    // consulted any more.
+    if (lockData.detached === true && pending == null) return finish("kept", lockData);
+    tx.update(lockRef, { detached: true, pending: FieldValue.delete() });
+    return finish("kept", { ...lockData, pending: null });
   });
 }
 

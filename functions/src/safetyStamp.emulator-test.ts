@@ -27,6 +27,7 @@ if (getApps().length === 0) {
 }
 
 import { submitSafetyStamp } from "./safetyStamp";
+import { prepareSafetyStampProximity } from "./safetyStampProximity";
 import { createSeasonMeetingReportNoShowFunction } from "./seasonMeetingOperations";
 import { reconcileSeasonScheduleLock } from "./seasonMeetingScheduleLock";
 
@@ -38,15 +39,54 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 let seq = 0;
-const fresh = (p: string) => `${p}_${Date.now().toString(36)}_${++seq}`;
+const fresh = (p: string) => `${p}_b12_${Date.now().toString(36)}_${++seq}`;
 
 const A = "b12_a";
 const B = "b12_b";
 const OUTSIDER = "b12_outsider";
 
-function stamp(uid: string, data: Record<string, unknown>) {
+type Beacon = { serviceUuid: string; token: string };
+type Preparation = { self: Beacon; targets: string[] };
+
+function prepare(uid: string, roomId: string, promiseId: string) {
+  return (prepareSafetyStampProximity as unknown as Runnable).run({
+    data: { roomId, promiseId, platform: "android" },
+    auth: { uid, token: {} },
+    rawRequest: {},
+  }) as Promise<Preparation>;
+}
+
+/**
+ * What an honest phone standing next to an opposing-side participant reports:
+ * that participant's server-issued beacon. Undefined when there is nothing to
+ * observe (the caller or everybody else cannot get a beacon) — the stamp is
+ * then sent without evidence, as an old client would.
+ */
+async function observedOpposingBeacon(uid: string, roomId: string, promiseId: string): Promise<Beacon | undefined> {
+  try {
+    const mine = await prepare(uid, roomId, promiseId);
+    const room = await db.collection("chat_rooms").doc(roomId).get();
+    for (const other of (room.get("participantIds") ?? []) as string[]) {
+      if (other === uid) continue;
+      try {
+        const theirs = await prepare(other, roomId, promiseId);
+        if (mine.targets.includes(theirs.self.serviceUuid)) return theirs.self;
+      } catch {
+        // not somebody who can advertise
+      }
+    }
+  } catch {
+    // the caller cannot prepare: the stamp itself says why
+  }
+  return undefined;
+}
+
+async function stamp(uid: string, data: Record<string, unknown>) {
+  const proximity = "proximity" in data
+    ? data.proximity
+    : await observedOpposingBeacon(uid, String(data.roomId), String(data.promiseId));
   return (submitSafetyStamp as unknown as Runnable).run({
-    data,
+    data: { ...data, ...(proximity ? { proximity } : {}) },
     auth: { uid, token: {} },
     rawRequest: {},
   }) as Promise<StampResult>;

@@ -291,9 +291,12 @@ describe("B-12 submitSafetyStamp reads no client-supplied time", () => {
     const body = source.slice(source.indexOf("export const submitSafetyStamp"), source.indexOf("export const SAFETY_STAMP_FOLLOW_UP_REASONS"));
     assert.ok(body.includes("evaluateSafetyStampWindow("));
     assert.ok(body.includes("nowMs: Date.now()"));
-    // Request fields the handler reads: ids, the phase and the opaque blob.
+    // Request fields the handler reads: ids, the phase, the opaque blob and
+    // the observed advertisement (checked by safetyStampProximity.ts).
     const requestFields = [...body.matchAll(/\bdata\.([A-Za-z]+)/g)].map((m) => m[1]).sort();
-    assert.deepEqual([...new Set(requestFields)], ["phase", "promiseId", "roomId", "verification"]);
+    assert.deepEqual([...new Set(requestFields)], ["phase", "promiseId", "proximity", "roomId", "verification"]);
+    // No team id, side or counterpart uid is ever taken from the request.
+    assert.equal(/data\.(team|side|counterpart|partner)/i.test(body), false);
   });
 });
 
@@ -323,6 +326,24 @@ describe("safety stamp schedule source (RES-06 follow-up)", () => {
     }
   });
 
+  it("goodbye dead end: the goodbye stamp follows the active lock too (it used to be refused for good)", () => {
+    for (const promiseStatus of ["requested", "rejected", "cancelled"]) {
+      assert.deepEqual(
+        resolveSafetyStampSchedule({ ...base, phase: "goodbye", promiseStatus }),
+        { kind: "season_active_lock", startMs: lock.meetupStartAtMs }
+      );
+    }
+    // never without a lock that names this promise, never outside a season room
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, phase: "goodbye", promiseStatus: "requested", lock: null }),
+      { kind: "refused", reason: "not_confirmed" }
+    );
+    assert.deepEqual(
+      resolveSafetyStampSchedule({ ...base, phase: "goodbye", promiseStatus: "requested", isSeasonRoom: false }),
+      { kind: "refused", reason: "not_confirmed" }
+    );
+  });
+
   it("an ordinary promise never takes the lock path", () => {
     assert.deepEqual(
       resolveSafetyStampSchedule({ ...base, isSeasonRoom: false, promiseStatus: "requested" }),
@@ -345,10 +366,6 @@ describe("safety stamp schedule source (RES-06 follow-up)", () => {
     );
     assert.deepEqual(
       resolveSafetyStampSchedule({ ...base, promiseId: "p2", promiseStatus: "requested" }),
-      { kind: "refused", reason: "not_confirmed" }
-    );
-    assert.deepEqual(
-      resolveSafetyStampSchedule({ ...base, phase: "goodbye", promiseStatus: "requested" }),
       { kind: "refused", reason: "not_confirmed" }
     );
     for (const promiseStatus of ["completed", "expired"]) {

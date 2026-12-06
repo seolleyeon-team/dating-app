@@ -36,6 +36,10 @@ import { executeAccountDeletionSocialCleanup } from "./accountDeletionSocialClea
 import { BAMBOO_PUBLIC_IDENTITY_FIELDS } from "./bambooOwnership";
 
 type Runnable = { run: (request: unknown) => Promise<unknown> };
+// Sanction decisions go through the safety store, which keys a mailbox with this secret.
+// Test-only value, set here so the CI step needs no environment variable.
+process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-only-sanction-identity-key-0123456789";
+
 const db = getFirestore();
 let seq = 0;
 const fresh = (p: string) => `${p}_${Date.now().toString(36)}_${++seq}`;

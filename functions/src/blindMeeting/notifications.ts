@@ -191,6 +191,12 @@ export async function notifyBlindMeeting(params: {
   bodyOverride?: string;
   deeplinkId?: string;
   dedupeSuffix?: string;
+  /**
+   * FND-SCHED2-3: uids inside `dedupeSuffix` that are not recipients (the
+   * member who left, the vacant seat). Recorded on the dispatch record so the
+   * account deletion finds it.
+   */
+  relatedUserIds?: string[];
   data?: Record<string, string>;
 }): Promise<void> {
   const template = BLIND_MEETING_NOTIFICATION_TEMPLATES[params.kind];
@@ -241,7 +247,15 @@ export async function notifyBlindMeeting(params: {
         ...(params.data ?? {}),
       },
     },
-    pushKey
+    pushKey,
+    {
+      // FND-SCHED2-1: the ops view queries the dispatches of one meeting.
+      meetingId: params.meetingId,
+      relatedUserIds: params.relatedUserIds,
+      // The key lists every recipient: a record the account deletion moved
+      // (one of them left) must still suppress a re-run for the others.
+      checkRedactedAlias: true,
+    }
   );
 }
 
@@ -298,6 +312,7 @@ export async function notifyBlindMeetingParty(params: {
       params.partyId,
       params.userIds.slice().sort().join("-"),
       params.dedupeSuffix,
-    ])
+    ]),
+    { checkRedactedAlias: true }
   );
 }

@@ -7,6 +7,8 @@
  * 알림 설정(users/{uid}.notificationSettings)과 idempotency 규칙이 어긋나지 않는다.
  */
 
+import { createHash } from "node:crypto";
+
 import { getFirestore, FieldValue, Timestamp } from "firebase-admin/firestore";
 import {
   getMessaging,
@@ -589,6 +591,95 @@ export function buildNotificationIdempotencyKey(
  */
 export const NOTIFICATION_DISPATCH_LOG_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
+export const NOTIFICATION_DISPATCH_LOG_COLLECTION = "notificationDispatchLog";
+
+/**
+ * What a caller may add to the dispatch record of one push. None of it
+ * changes who receives the push.
+ */
+export type PushDispatchOptions = {
+  /**
+   * Blind-meeting pushes: stored as `meetingId` so the ops view can query the
+   * records of one meeting (FND-SCHED2-1) instead of filtering the newest N
+   * records of every kind in memory.
+   */
+  meetingId?: string;
+  /**
+   * Uids that are part of the key WITHOUT being recipients (a de-dup suffix
+   * naming the member who left, ...). Stored as `relatedUserIds` so the
+   * account deletion can find the record (FND-SCHED2-3).
+   */
+  relatedUserIds?: string[];
+  /**
+   * P0-3 / FND-SCHED2-2: the record stores no recipient uid (`userIds: []`
+   * and a `recipientCount`). For Bamboo pushes the recipient is the anonymous
+   * author; `{type: "community_comment", userIds: [author]}` next to a key or
+   * a timestamp that identifies the post was a second, never-cleaned copy of
+   * the private ownership mapping.
+   */
+  anonymousRecipients?: boolean;
+  /**
+   * Keys an earlier build wrote for the same event. One that exists
+   * suppresses the push exactly like the current key; they are never written.
+   */
+  legacyKeys?: string[];
+  /**
+   * Default true: also honour the id the account deletion moves a record to
+   * when its key embeds a deleted uid and other recipients remain
+   * (redactedDispatchLogId) — chat keys carry the room id, which for a direct
+   * room is made of both uids. One more document read in the same getAll.
+   * Pass false only for keys that can never embed a uid.
+   */
+  checkRedactedAlias?: boolean;
+};
+
+/**
+ * Where the account deletion moves a record whose id embeds the deleted uid
+ * while other recipients remain: a digest of the old key, so the key still
+ * suppresses a duplicate for them without the id naming anybody.
+ */
+export function redactedDispatchLogId(key: string): string {
+  return `rd_${createHash("sha256")
+    .update(`notification_dispatch_log:${key}`, "utf8")
+    .digest("hex")}`;
+}
+
+/**
+ * The stored dispatch record. No title, body, payload or device token.
+ * (Pure; pinned by notificationDispatchLogRetention.test.ts.)
+ */
+export function buildDispatchLogRecord(params: {
+  key: string;
+  type: string;
+  userIds: string[];
+  nowMs: number;
+  options?: PushDispatchOptions;
+}): Record<string, unknown> {
+  const options = params.options ?? {};
+  const related = [
+    ...new Set((options.relatedUserIds ?? []).filter((uid) => uid.length > 0)),
+  ];
+  return {
+    key: params.key,
+    type: params.type,
+    userIds: options.anonymousRecipients ? [] : params.userIds,
+    ...(options.anonymousRecipients
+      ? { recipientCount: params.userIds.length }
+      : {}),
+    ...(options.meetingId ? { meetingId: options.meetingId } : {}),
+    ...(related.length > 0 && !options.anonymousRecipients
+      ? { relatedUserIds: related }
+      : {}),
+    createdAt: FieldValue.serverTimestamp(),
+    // AUD-25: nothing ever removed these records. `expireAt` lets a Firestore
+    // TTL policy on this field (not configured from source) drop them once
+    // the dedupe window is long past.
+    expireAt: Timestamp.fromMillis(
+      params.nowMs + NOTIFICATION_DISPATCH_LOG_RETENTION_MS
+    ),
+  };
+}
+
 /**
  * idempotency key 기준으로 한 번만 푸시를 보낸다.
  *
@@ -603,39 +694,79 @@ export async function sendPushOnce(
     style?: PushDeliveryStyle;
     collapseKey?: string;
   },
-  idempotencyKey: string
+  idempotencyKey: string,
+  options: PushDispatchOptions = {}
 ): Promise<boolean> {
   if (!idempotencyKey) {
     await sendPushToUsers(userIds, payload);
     return true;
   }
 
-  const ref = db().collection("notificationDispatchLog").doc(idempotencyKey);
+  const log = db().collection(NOTIFICATION_DISPATCH_LOG_COLLECTION);
+  const ref = log.doc(idempotencyKey);
+  // Other ids under which this very dispatch may already be recorded: point
+  // lookups, read together with the key (one tx.getAll), never written.
+  const alsoSuppressedBy = [
+    ...new Set([
+      ...(options.legacyKeys ?? []),
+      ...(options.checkRedactedAlias === false
+        ? []
+        : [redactedDispatchLogId(idempotencyKey)]),
+    ]),
+  ]
+    .filter((key) => key.length > 0 && key !== idempotencyKey)
+    .map((key) => log.doc(key));
   const created = await db().runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
+    const [snap, ...others] = await tx.getAll(ref, ...alsoSuppressedBy);
     if (snap.exists) return false;
-    tx.set(ref, {
-      key: idempotencyKey,
-      type: asString(payload.data.type, ""),
-      userIds,
-      createdAt: FieldValue.serverTimestamp(),
-      // AUD-25: nothing ever removed these records. `expireAt` lets a Firestore
-      // TTL policy on this field (not configured from source) drop them once
-      // the dedupe window is long past.
-      expireAt: Timestamp.fromMillis(
-        Date.now() + NOTIFICATION_DISPATCH_LOG_RETENTION_MS
-      ),
-    });
+    if (others.some((other) => other.exists)) return false;
+    tx.set(
+      ref,
+      buildDispatchLogRecord({
+        key: idempotencyKey,
+        type: asString(payload.data.type, ""),
+        userIds,
+        nowMs: Date.now(),
+        options,
+      })
+    );
     return true;
   });
 
   if (!created) {
+    // The key is not logged: several key shapes embed uids.
     logger.info("Push already dispatched, skipping (idempotent)", {
-      idempotencyKey,
+      type: asString(payload.data.type, ""),
     });
     return false;
   }
 
   await sendPushToUsers(userIds, payload);
   return true;
+}
+
+/**
+ * P0-3 / FND-SCHED2-2 — a push to the anonymous author of a Bamboo post or
+ * comment. The dispatch record carries no uid at all: `key` is built by the
+ * caller from public ids only (post, comment, or a digest of the event id)
+ * and the recipient is not stored. De-duplication stays exact because the
+ * recipient is a function of those ids (a post has one author, a reply one
+ * parent author), so the uid never added information to the key.
+ *
+ * `legacyKey` is the key the previous build wrote for the same event (it
+ * ended in the author's uid). It is only looked up: an event first handled by
+ * that build and redelivered to this one is still not pushed twice. It can be
+ * dropped once no such redelivery is possible (Eventarc retries for 24 h).
+ */
+export async function sendBambooPushOnce(
+  ownerUid: string,
+  payload: Parameters<typeof sendPushOnce>[1],
+  dispatch: { key: string; legacyKey?: string }
+): Promise<boolean> {
+  return sendPushOnce([ownerUid], payload, dispatch.key, {
+    anonymousRecipients: true,
+    // The key names a post / comment / event digest, never a uid.
+    checkRedactedAlias: false,
+    legacyKeys: dispatch.legacyKey ? [dispatch.legacyKey] : [],
+  });
 }

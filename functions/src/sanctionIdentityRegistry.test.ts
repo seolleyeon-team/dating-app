@@ -1,5 +1,10 @@
 /**
- * RES-02 — pure contract of the sanction identity registry (no Firestore).
+ * Pure contract of the safety identity (no Firestore): keyring, hash,
+ * normalisation, document id and doc-borne sanction evidence are unchanged
+ * from RES-02 (read through the legacy names), and the registry's blocking /
+ * entry rules are replaced by the safety store's decisions. The retention
+ * periods are tested in safety/retentionPolicy.test.ts — no environment key
+ * carries one any more.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -9,12 +14,9 @@ import { Timestamp } from "firebase-admin/firestore";
 
 import {
   SanctionIdentityConfigError,
-  buildSanctionIdentityEntry,
   computeSanctionIdentityHmac,
-  isBlockingSanctionIdentity,
   normalizeSanctionIdentityMailbox,
   parseSanctionIdentityKeyring,
-  parseSanctionIdentityRetentionDays,
   sanctionEvidenceFromUserData,
   sanctionIdentityDocId,
   sanctionIdentityPartitionOf,
@@ -88,21 +90,32 @@ test("a configuration error never carries the configured value", () => {
   }
 });
 
-test("retention: required, positive integer, no default", () => {
-  assert.equal(parseSanctionIdentityRetentionDays("365"), 365);
-  assert.equal(parseSanctionIdentityRetentionDays(" 1 "), 1);
-  for (const missing of [undefined, null, "", "  "]) {
-    assert.equal(
-      configProblem(() => parseSanctionIdentityRetentionDays(missing)),
-      "SANCTION_IDENTITY_RETENTION_DAYS:missing"
-    );
+test("no retention period is read from the environment", () => {
+  const registry = require("./sanctionIdentityRegistry") as Record<string, unknown>;
+  const identity = require("./safety/identity") as Record<string, unknown>;
+  for (const module of [registry, identity]) {
+    for (const name of Object.keys(module)) {
+      assert.equal(/RETENTION_DAYS/i.test(name), false, name);
+    }
   }
-  for (const bad of ["0", "-1", "1.5", "forever", "1e3", "007", "999999"]) {
-    assert.equal(
-      configProblem(() => parseSanctionIdentityRetentionDays(bad)),
-      "SANCTION_IDENTITY_RETENTION_DAYS:malformed",
-      bad
-    );
+  const { readFileSync, readdirSync } = require("node:fs") as typeof import("node:fs");
+  const { join } = require("node:path") as typeof import("node:path");
+  const root = join(__dirname, "..", "src");
+  const files = [
+    "sanctionIdentityRegistry.ts",
+    "avatarCleanup.ts",
+    "accountDeletionRetentionPurge.ts",
+    ...readdirSync(join(root, "safety"))
+      .filter((file) => file.endsWith(".ts") && !file.includes("test"))
+      .map((file) => join("safety", file)),
+  ];
+  for (const file of files) {
+    const source = readFileSync(join(root, file), "utf8");
+    assert.equal(source.includes("SANCTION_IDENTITY_RETENTION_DAYS"), false, file);
+    // The key is the only thing the safety store takes from the environment.
+    if (file.startsWith("safety") && file !== join("safety", "identity.ts")) {
+      assert.equal(/process\.env/.test(source), false, `${file} reads no environment`);
+    }
   }
 });
 
@@ -249,8 +262,17 @@ test("evidence: the stamp written by the deletion lock decides, whatever moderat
       deletionLockSanction: "suspension",
       moderationActionedAt: ts(NOW - DAY),
       suspensionEndsAt: ts(NOW + DAY),
-    }),
+    }, NOW),
     { kind: "suspension", sanctionedAtMs: NOW - DAY, endsAtMs: NOW + DAY }
+  );
+  // …and a stamped timed suspension that has ended is no sanction any more.
+  assert.equal(
+    sanctionEvidenceFromUserData({
+      ...locked,
+      deletionLockSanction: "suspension",
+      suspensionEndsAt: ts(NOW + DAY),
+    }, NOW + DAY),
+    null
   );
   assert.equal(
     sanctionEvidenceFromUserData({ ...locked, deletionLockSanction: "permanent_ban" })?.kind,
@@ -307,118 +329,119 @@ test("evidence: ordinary withdrawal, restored account, inactive fixture and acti
   );
 });
 
-const baseEntry = (overrides: Record<string, unknown> = {}) => ({
-  status: "active",
-  sanctionKind: "permanent_ban",
-  sanctionEndsAt: null,
-  expiresAt: ts(NOW + 30 * DAY),
+// ---- decisions of the safety store (replace the registry's blocking rules) ---
+
+import {
+  effectiveRestriction,
+  guardStatusOf,
+  identityRetention,
+  newIdentityState,
+  parseIdentityState,
+  refusesRegistration,
+  serializeIdentityState,
+  type SanctionSummary,
+} from "./safety/store";
+
+const summary = (overrides: Partial<SanctionSummary> = {}): SanctionSummary => ({
+  kind: "permanent_ban",
+  categoryCode: "test",
+  confirmedAtMs: NOW - DAY,
+  endsAtMs: null,
+  liftedAtMs: null,
+  liftDisposition: null,
+  effect: null,
+  reviewRequiredAtMs: null,
+  reviewStatus: "none",
+  retentionEndedAtMs: null,
   ...overrides,
 });
 
-test("blocking: permanent ban until expiry, suspension until its end, never after a lift", () => {
-  assert.equal(isBlockingSanctionIdentity(null, NOW), false);
-  assert.equal(isBlockingSanctionIdentity(baseEntry(), NOW), true);
-  assert.equal(isBlockingSanctionIdentity(baseEntry(), NOW + 30 * DAY), false, "expired");
-  assert.equal(isBlockingSanctionIdentity(baseEntry({ status: "lifted" }), NOW), false);
-
-  const indefinite = baseEntry({ sanctionKind: "suspension" });
-  assert.equal(isBlockingSanctionIdentity(indefinite, NOW), true);
-  const fixedTerm = baseEntry({ sanctionKind: "suspension", sanctionEndsAt: ts(NOW + DAY) });
-  assert.equal(isBlockingSanctionIdentity(fixedTerm, NOW), true);
-  assert.equal(isBlockingSanctionIdentity(fixedTerm, NOW + DAY), false, "end reached");
-  // An end time on a permanent ban is ignored.
+test("registration: only an active permanent ban or a registration-refusing restriction refuses", () => {
+  assert.equal(refusesRegistration({}, NOW), false, "ordinary withdrawal: nothing refuses");
+  assert.equal(refusesRegistration({ a: summary() }, NOW), true);
+  assert.equal(refusesRegistration({ a: summary({ liftedAtMs: NOW - 1, liftDisposition: "clemency" }) }, NOW), false);
+  // a suspension never refuses: the account is created suspended instead
+  assert.equal(refusesRegistration({ a: summary({ kind: "suspension" }) }, NOW), false);
+  assert.equal(refusesRegistration({ a: summary({ kind: "suspension", endsAtMs: NOW + DAY }) }, NOW), false);
+  assert.equal(refusesRegistration({ a: summary({ kind: "warning" }) }, NOW), false);
+  assert.equal(refusesRegistration({ a: summary({ kind: "confirmed_violation" }) }, NOW), false);
+  const restriction = summary({ kind: "investigation_restriction", effect: "refuse_registration", endsAtMs: NOW + DAY });
+  assert.equal(refusesRegistration({ a: restriction }, NOW), true);
+  assert.equal(refusesRegistration({ a: restriction }, NOW + DAY), false, "ended at its end time");
   assert.equal(
-    isBlockingSanctionIdentity(baseEntry({ sanctionEndsAt: ts(NOW - DAY) }), NOW),
-    true
+    refusesRegistration({ a: summary({ kind: "investigation_restriction", effect: "suspend_account" }) }, NOW),
+    false,
   );
-  // Malformed but neither lifted nor provably expired: fail closed.
-  assert.equal(isBlockingSanctionIdentity({ sanctionKind: "suspension" }, NOW), true);
 });
 
-const ALLOWED_FIELDS = [
-  "dataPartition",
-  "deletedAt",
-  "expiresAt",
-  "identityHmac",
-  "keyVersion",
-  "liftedAt",
-  "sanctionEndsAt",
-  "sanctionKind",
-  "sanctionedAt",
-  "schemaVersion",
-  "source",
-  "status",
-  "updatedAt",
-];
-
-test("entry: exactly the allowed fields, expiry from the configured retention", () => {
-  const entry = buildSanctionIdentityEntry({
-    hmac: "b".repeat(64),
-    keyVersion: 1,
-    partition: "production",
-    evidence: { kind: "permanent_ban", sanctionedAtMs: NOW - DAY, endsAtMs: null },
-    deletedAtMs: NOW,
-    retentionDays: 90,
-    existing: null,
-  });
-  assert.deepEqual(Object.keys(entry).sort(), ALLOWED_FIELDS);
-  assert.equal(entry.schemaVersion, 1);
-  assert.equal(entry.source, "moderation");
-  assert.equal(entry.sanctionKind, "permanent_ban");
-  assert.equal(entry.status, "active");
-  assert.equal((entry.expiresAt as Timestamp).toMillis(), NOW + 90 * DAY);
-  assert.equal((entry.deletedAt as Timestamp).toMillis(), NOW);
-  assert.equal((entry.sanctionedAt as Timestamp).toMillis(), NOW - DAY);
-  assert.equal(entry.sanctionEndsAt, null);
+test("restriction: a ban outranks a suspension; the suspension that lasts longest wins; the ORIGINAL end time is kept", () => {
+  assert.deepEqual(effectiveRestriction({}, NOW), { state: "none" });
+  assert.deepEqual(effectiveRestriction({ w: summary({ kind: "warning" }) }, NOW), { state: "none" });
+  const timed = summary({ kind: "suspension", endsAtMs: NOW + 3 * DAY });
+  const longer = summary({ kind: "suspension", endsAtMs: NOW + 9 * DAY });
+  const indefinite = summary({ kind: "suspension" });
+  const one = effectiveRestriction({ t: timed }, NOW);
+  assert.equal(one.state, "suspended");
+  assert.equal(one.state === "suspended" && one.endsAtMs, NOW + 3 * DAY);
+  assert.equal(one.state === "suspended" && one.actionType, "temporary_suspension");
+  // exactly at the end: no longer in force
+  assert.deepEqual(effectiveRestriction({ t: timed }, NOW + 3 * DAY), { state: "none" });
+  assert.equal(effectiveRestriction({ t: timed }, NOW + 3 * DAY - 1).state, "suspended");
+  const two = effectiveRestriction({ t: timed, l: longer }, NOW);
+  assert.equal(two.state === "suspended" && two.sanctionId, "l");
+  const three = effectiveRestriction({ t: timed, l: longer, i: indefinite }, NOW);
+  assert.equal(three.state === "suspended" && three.sanctionId, "i");
+  assert.equal(three.state === "suspended" && three.actionType, "indefinite_suspension");
+  assert.equal(three.state === "suspended" && three.endsAtMs, null);
+  assert.equal(effectiveRestriction({ t: timed, b: summary() }, NOW).state, "banned");
+  assert.equal(
+    effectiveRestriction({ i: summary({ kind: "suspension", liftedAtMs: NOW - 1, liftDisposition: "clemency" }) }, NOW).state,
+    "none",
+  );
+  const restricted = effectiveRestriction(
+    { r: summary({ kind: "investigation_restriction", effect: "suspend_account" }) },
+    NOW,
+  );
+  assert.equal(restricted.state === "suspended" && restricted.actionType, "investigation_restriction");
 });
 
-test("entry: a fixed-term suspension is not kept past its own end", () => {
-  const entry = buildSanctionIdentityEntry({
-    hmac: "b".repeat(64),
-    keyVersion: 1,
-    partition: "production",
-    evidence: { kind: "suspension", sanctionedAtMs: null, endsAtMs: NOW + 7 * DAY },
-    deletedAtMs: NOW,
-    retentionDays: 90,
-    existing: null,
-  });
-  assert.equal((entry.expiresAt as Timestamp).toMillis(), NOW + 7 * DAY);
-  assert.equal((entry.sanctionEndsAt as Timestamp).toMillis(), NOW + 7 * DAY);
+test("identity document: exactly the allowed fields, no uid-independent personal data, round-trips", () => {
+  const state = newIdentityState({ identityHmac: "a".repeat(64), keyVersion: 1, partition: "production", nowMs: NOW });
+  state.priorUids = ["uid_1"];
+  state.withdrawalCount = 1;
+  state.lastWithdrawnAtMs = NOW;
+  state.sanctions = { s1: summary({ kind: "suspension", endsAtMs: NOW + DAY }) };
+  const doc = serializeIdentityState(state, NOW);
+  assert.deepEqual(Object.keys(doc).sort(), [
+    "blockCarryoverPendingUid", "createdAt", "currentUid", "dataPartition", "expiresAt", "hasBlockCarryover",
+    "identityHmac", "keyVersion", "lastWithdrawnAt", "legalHold", "legalHoldInfo", "obligations", "openCaseIds",
+    "openCaseSince", "priorUids", "purgeStatus", "retentionCategory", "retentionPurpose", "retentionStartedAt",
+    "reviewRequiredAt", "reviewStatus", "sanctions", "schemaVersion", "status", "updatedAt", "withdrawalCount",
+    "withdrawalStartedAt",
+  ]);
+  assert.equal(doc.status, "active");
+  assert.equal(doc.retentionCategory, "suspension_record");
+  assert.equal(guardStatusOf(state, NOW + DAY), "none", "the cached status is recomputed against the clock");
+  const back = parseIdentityState(doc, NOW);
+  assert.deepEqual(back, state);
+  // an ordinary withdrawal: 30 days, then nothing is left
+  const ordinary = newIdentityState({ identityHmac: "b".repeat(64), keyVersion: 1, partition: "production", nowMs: NOW });
+  ordinary.lastWithdrawnAtMs = NOW;
+  assert.equal(serializeIdentityState(ordinary, NOW).status, "none");
+  assert.equal(identityRetention(ordinary, NOW + 30 * DAY - 1)?.retentionCategory, "ordinary_withdrawal_identity");
+  assert.equal(identityRetention(ordinary, NOW + 30 * DAY), null);
 });
 
-test("entry: a blocking permanent ban is never weakened by a later suspension of the same mailbox", () => {
-  const existing = {
-    status: "active",
-    sanctionKind: "permanent_ban",
-    sanctionedAt: ts(NOW - 10 * DAY),
-    sanctionEndsAt: null,
-    expiresAt: ts(NOW + 200 * DAY),
-  };
-  const entry = buildSanctionIdentityEntry({
-    hmac: "b".repeat(64),
-    keyVersion: 1,
-    partition: "production",
-    evidence: { kind: "suspension", sanctionedAtMs: NOW, endsAtMs: NOW + DAY },
-    deletedAtMs: NOW,
-    retentionDays: 90,
-    existing,
-  });
-  assert.equal(entry.sanctionKind, "permanent_ban");
-  assert.equal(entry.sanctionEndsAt, null);
-  assert.equal((entry.expiresAt as Timestamp).toMillis(), NOW + 200 * DAY);
-
-  // A lifted entry is replaced wholesale.
-  const replaced = buildSanctionIdentityEntry({
-    hmac: "b".repeat(64),
-    keyVersion: 1,
-    partition: "production",
-    evidence: { kind: "suspension", sanctionedAtMs: NOW, endsAtMs: null },
-    deletedAtMs: NOW,
-    retentionDays: 90,
-    existing: { ...existing, status: "lifted" },
-  });
-  assert.equal(replaced.sanctionKind, "suspension");
-  assert.equal(replaced.status, "active");
-  assert.equal(replaced.liftedAt, null);
-  assert.equal((replaced.expiresAt as Timestamp).toMillis(), NOW + 90 * DAY);
+test("identity document: malformed sanction summaries and ids are dropped, a hold with unreadable details still holds", () => {
+  const parsed = parseIdentityState(
+    {
+      sanctions: { "bad id": { kind: "permanent_ban", confirmedAt: ts(NOW) }, ok: { kind: "nope", confirmedAt: ts(NOW) } },
+      priorUids: ["fine", "has space", 7, "fine"],
+      legalHold: true,
+    },
+    NOW,
+  );
+  assert.deepEqual(parsed.sanctions, {});
+  assert.deepEqual(parsed.priorUids, ["fine"]);
+  assert.ok(parsed.legalHold, "fail closed: purge stays blocked");
 });

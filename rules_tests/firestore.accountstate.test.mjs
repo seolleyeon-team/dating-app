@@ -3,9 +3,12 @@
  * writes for likes and asks while its ID token is still valid (≤ 1 h).
  *
  * The gate reads the caller's own users/{uid} (server-owned fields only) and
- * mirrors functions/src/accountStatePolicy.ts classifyAccountState. It is
- * deliberately narrow: like / super_like creation, ask creation and the ask
- * read-mark. nope / view / message interactions are NOT gated (pinned below).
+ * mirrors functions/src/accountStatePolicy.ts classifyAccountState.
+ *
+ * NEW-24 (2026-12-04): RES-05 gated like / super_like, ask creation and the
+ * ask read-mark only. Every interaction action is gated now (nope / view /
+ * message too); the other direct-write paths are pinned in
+ * firestore.directwrites.test.mjs.
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -140,13 +143,22 @@ test("the account-state fields are not client-writable: a sanctioned owner canno
   await assertFails(setDoc(doc(session, "interactions", "x"), like(ALICE, BOB)));
 });
 
-test("deliberately NOT gated: nope / view / message interactions keep their previous behaviour for a sanctioned account", async () => {
-  await withClearedDb((db) => seedPair(db, RESTRICTED.suspended));
+test("NEW-24: nope / view / message interactions are gated too (RES-05 had left them open)", async () => {
+  const actions = () => [
+    [`${ALICE}_${BOB}_nope`, like(ALICE, BOB, { action: "nope" })],
+    ["v1", like(ALICE, BOB, { action: "view", source: "home" })],
+    ["m1", like(ALICE, BOB, { action: "message", source: "chat", metadata: { messagePreview: "hi" } })],
+  ];
+  for (const state of ["suspended", "banned", "deletion_in_progress"]) {
+    await withClearedDb((db) => seedPair(db, RESTRICTED[state]));
+    const session = await kakaoSession(ALICE);
+    for (const [id, data] of actions()) await assertFails(setDoc(doc(session, "interactions", id), data));
+  }
+  // An account in good standing keeps all three, under every other condition
+  // (schema, sender, adult gate) as before.
+  await withClearedDb((db) => seedPair(db));
   const session = await kakaoSession(ALICE);
-  await assertSucceeds(setDoc(doc(session, "interactions", `${ALICE}_${BOB}_nope`), like(ALICE, BOB, { action: "nope" })));
-  await assertSucceeds(setDoc(doc(session, "interactions", "v1"), like(ALICE, BOB, { action: "view", source: "home" })));
-  await assertSucceeds(setDoc(doc(session, "interactions", "m1"), like(ALICE, BOB, { action: "message", source: "chat", metadata: { messagePreview: "hi" } })));
-  // …and they still obey every other condition (schema, sender, adult gate).
+  for (const [id, data] of actions()) await assertSucceeds(setDoc(doc(session, "interactions", id), data));
   await assertFails(setDoc(doc(session, "interactions", "v2"), like(BOB, ALICE, { action: "view" })));
   await assertFails(setDoc(doc(session, "interactions", "v3"), like(ALICE, BOB, { action: "poke" })));
 });

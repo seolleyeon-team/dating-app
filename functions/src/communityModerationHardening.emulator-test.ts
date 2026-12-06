@@ -23,7 +23,6 @@ if (getApps().length === 0) initializeApp();
 
 const HMAC_KEY = "emulator-only-sanction-identity-key-0123456789";
 process.env.SANCTION_IDENTITY_HMAC_KEY = HMAC_KEY;
-process.env.SANCTION_IDENTITY_RETENTION_DAYS = "30";
 
 import { createCommunityModerationCallables } from "./communityModeration";
 import {
@@ -189,13 +188,13 @@ test("H1 [RES-24] report counts: per partition, per kind and per status of that 
   const counts = async (reportId: string) =>
     ((await call("getCommunityModerationReport", asOperator(op), { reportId })).report as Result).account as Result;
   const productionAccount = await counts(ids.productionAccount);
-  assert.deepEqual(productionAccount.reportCounts, { pending: 2, reviewing: 1, actioned: 0, dismissed: 2, total: 5 });
+  assert.deepEqual(productionAccount.reportCounts, { pending: 2, reviewing: 1, actioned: 0, dismissed: 2, closed: 0, total: 5 });
   assert.equal(productionAccount.previousReportCount, 5);
   assert.equal(productionAccount.previousActionCount, 0, "the Bamboo and review-partition actions are not this queue's");
   assert.equal(productionAccount.reportCountsTruncated, false);
-  assert.deepEqual((await counts(ids.productionBamboo)).reportCounts, { pending: 2, reviewing: 0, actioned: 1, dismissed: 0, total: 3 });
-  assert.deepEqual((await counts(ids.reviewAccount)).reportCounts, { pending: 0, reviewing: 0, actioned: 1, dismissed: 0, total: 1 });
-  assert.deepEqual((await counts(ids.reviewBamboo)).reportCounts, { pending: 0, reviewing: 0, actioned: 0, dismissed: 1, total: 1 });
+  assert.deepEqual((await counts(ids.productionBamboo)).reportCounts, { pending: 2, reviewing: 0, actioned: 1, dismissed: 0, closed: 0, total: 3 });
+  assert.deepEqual((await counts(ids.reviewAccount)).reportCounts, { pending: 0, reviewing: 0, actioned: 1, dismissed: 0, closed: 0, total: 1 });
+  assert.deepEqual((await counts(ids.reviewBamboo)).reportCounts, { pending: 0, reviewing: 0, actioned: 0, dismissed: 1, closed: 0, total: 1 });
   // the list rows carry the same cells
   const rows = (await call("listCommunityModerationReports", asOperator(op), { scope: "all", queue: "account" })).reports as Result[];
   const row = rows.find((r) => r.reportId === ids.productionAccount) as Result;
@@ -313,7 +312,7 @@ test("H3 [RES-24] the sanction does not wait for the content: concurrent runners
   const bigContent = await seedContent(big, 1050, 10);
   const reportId = await seedReport(accountReport(big));
   const decided = await call("decideCommunityReport", asOperator(op), { reportId, decision: "suspend", reason: "abuse" });
-  assert.deepEqual(decided, { ok: true, decision: "suspend", hiddenPosts: 1050, hiddenComments: 10, contentHideComplete: true });
+  assert.deepEqual(decided, { ok: true, decision: "suspend", targetState: "live", identityBound: false, hiddenPosts: 1050, hiddenComments: 10, contentHideComplete: true });
   const stored = await reportDoc(reportId);
   assert.equal(stored.hideJobId, contentHideJobId(String(stored.sanctionId)));
   assert.deepEqual(stored.removedContent, { hiddenPosts: 1050, hiddenComments: 10 });
@@ -447,6 +446,7 @@ test("H4 [RES-24] restore lifts only a suspension a moderation decision applied 
   assert.deepEqual(await call("restoreCommunityAccount", asOperator(op), { userId: legacy, reason: "legacy appeal" }), { ok: true });
   assert.equal((await userDoc(legacy)).status, "active");
   assert.equal((await userDoc(legacy)).moderationActionedBy, undefined, "RES-12: the old operator uid is removed on the way");
+  assert.equal((await userDoc(legacy)).moderationActionReason, undefined, "FND-MOD2-5: so is the old free-text reason");
   assert.equal((await audits("userId", legacy)).length, 1);
 });
 

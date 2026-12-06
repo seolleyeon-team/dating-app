@@ -119,11 +119,36 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   deleteCommunityComment: reviewCapable("deletes the caller's Bamboo content"),
   reportBambooContent: reviewCapable("files a Bamboo report"),
   submitInquiry: appUser(
-    "support case of a verified, active account. A suspended account cannot " +
-      "file one in-app today (Firebase Auth is disabled as well); an in-app " +
-      "appeal path would be a product decision"
+    "support case of a verified, active account: it opens an operator chat " +
+      "room, which is part of the normal service surface, so it stays behind " +
+      "the active-account gate. A suspended / banned / restricted account " +
+      "uses submitSafetyAppeal instead"
   ),
   submitIssueReport: appUser("same as submitInquiry"),
+
+  submitSafetyAppeal: {
+    gate: "exempt",
+    reason:
+      "the appeal path (09 §2.5) must work for a suspended, banned, " +
+      "restricted, re-registration-refused or withdrawn user, so it is NOT " +
+      "behind the active-account gate. safety/appeals.ts identifies the " +
+      "caller by the own users document or by a server re-read, " +
+      "Firebase-verified Yonsei mailbox session; it stores bounded text " +
+      "only, one appeal per subject per day, and answers the same for every " +
+      "outcome",
+  },
+
+  submitSafetyAppealWithTicket: {
+    gate: "exempt",
+    reason:
+      "FND-SAFE-2: the caller CANNOT hold a session (Firebase Auth disabled " +
+      "for a ban / indefinite suspension, sign-in refused for a suspension " +
+      "or a refused re-registration), so there is no account to gate. The " +
+      "proof is a single-use, 30-minute, single-purpose ticket that the " +
+      "sign-in completion issued after it verified control of the mailbox " +
+      "(safety/appeals.ts); App Check enforced; bounded text; one appeal " +
+      "per subject per day; the same answer for every ticket",
+  },
 
   // ---- operators -----------------------------------------------------------
   listSupportUsers: operator(SUPPORT_CONSOLE),
@@ -135,6 +160,16 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   decideCommunityReport: operator(MODERATION_CONSOLE),
   restoreCommunityAccount: operator(MODERATION_CONSOLE),
   liftDeletedAccountSanction: operator(MODERATION_CONSOLE),
+  decideCommunityReporterSanction: operator(MODERATION_CONSOLE),
+  listCommunityReporterFindings: operator(MODERATION_CONSOLE),
+  liftCommunitySanction: operator(MODERATION_CONSOLE),
+  listCommunityAppeals: operator(MODERATION_CONSOLE),
+  getCommunityAppeal: operator(MODERATION_CONSOLE),
+  decideCommunityAppeal: operator(MODERATION_CONSOLE),
+  listCommunityRetentionReviews: operator(MODERATION_CONSOLE),
+  decideCommunityRetentionReview: operator(MODERATION_CONSOLE),
+  setCommunityLegalHold: operator(MODERATION_CONSOLE),
+  clearCommunityLegalHold: operator(MODERATION_CONSOLE),
   blindMeetingOps: operator("admin / blindMeetingOps custom claim"),
   backfillVerifiedPhoneHashIndex: operator("admin custom claim"),
   purgeLegacyKakaoPhoneHashes: operator("admin custom claim"),
@@ -158,7 +193,9 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
     gate: "account_state",
     reason:
       "sign-in completion: the rejoin guard refuses a restricted account " +
-      "inside the transaction and never creates a fresh one to bypass it",
+      "inside the transaction and never creates a fresh one to bypass it; " +
+      "the safety re-registration hook applies what the mailbox's identity " +
+      "carries (ban refused, suspension inherited with its original end)",
   },
   sendStudentVerificationEmail: {
     gate: "account_state",
@@ -188,7 +225,7 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   },
   syncContactBlocks: {
     gate: "account_state",
-    reason: "own account document required and active (eligibility: AUD-05)",
+    reason: "requireActiveAccount, then student-verified accounts only; input-only response (AUD-05)",
   },
   syncKakaoTalkFriendBlocks: {
     gate: "account_state",
@@ -236,6 +273,12 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
     gate: "account_state",
     reason:
       "same as submitSafetyStamp",
+  },
+  prepareSafetyStampProximity: {
+    gate: "account_state",
+    reason:
+      "safetyStampProximity.ts: requireActiveAccount before the room and " +
+      "promise are read",
   },
 
   // ---- Play review ---------------------------------------------------------

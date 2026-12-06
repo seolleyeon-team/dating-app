@@ -46,6 +46,10 @@ import {
 } from "./orchestrator";
 import { processBlindMeetingReplacementSearches } from "./automaticReplacement";
 import {
+  WITHDRAWN_APPLICANT_STEP,
+  closeWithdrawnApplicantApplications,
+} from "./withdrawnApplicant";
+import {
   MeetingDoc,
   db,
   loadParticipants,
@@ -583,6 +587,18 @@ export async function runBlindMeetingMatchingTick(
     options
   );
   return runSteps(ctx, [
+    {
+      // FND-ZONE-10: before the matcher, so an application whose applicant
+      // is gone no longer keeps the "nobody is waiting" short cut from
+      // applying in the same run.
+      name: WITHDRAWN_APPLICANT_STEP,
+      run: async () => {
+        await closeWithdrawnApplicantApplications({
+          budget: ctx.budget,
+          checkpoints: ctx.checkpoints,
+        });
+      },
+    },
     {
       name: "matching",
       run: () =>

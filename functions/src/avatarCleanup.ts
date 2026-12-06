@@ -29,6 +29,7 @@ import {
   type AccountDeletionMeetingDocs,
   type MeetingCleanupOperation,
 } from "./accountDeletionMeetingCleanup";
+import { neutraliseNotificationDispatchLogOrThrow } from "./notificationDispatchLogAccountDeletion";
 import { onboardingPhotoStoragePrefix } from "./onboardingPhotoRequirement";
 import {
   resolveAccountDeletionOwner,
@@ -36,11 +37,12 @@ import {
 } from "./accountDeletionAuthorization";
 import { releaseAdultIdentityOwnership } from "./adultIdentityOwnership";
 import { kakaoIdentityHash } from "./kakaoIdentityLink";
+import { captureBlockCarryover } from "./safety/blockCarryover";
+import { SAFETY_IDENTITY_HMAC_KEY as SANCTION_IDENTITY_HMAC_KEY } from "./safety/identity";
 import {
   DELETION_LOCK_SANCTION_FIELD,
-  SANCTION_IDENTITY_HMAC_KEY,
-  captureSanctionIdentityOnUserMutation,
-} from "./sanctionIdentityRegistry";
+  captureSafetyIdentityOnUserMutation,
+} from "./safety/store";
 import { normalizeYonseiEmail } from "./studentVerificationEmail";
 
 const DEFAULT_SOURCE_PHOTO_BUCKET = "seolleyeon-final-private-source-photos";
@@ -67,7 +69,8 @@ export const CLEANUP_AVATAR_MEDIA_CALLABLE_OPTIONS: CallableOptions = {
   memory: "512MiB",
   invoker: "public",
   enforceAppCheck: true,
-  // RES-02: deleting a SANCTIONED account records its mailbox HMAC first.
+  // Every deletion of an account with a verified mailbox records its safety
+  // identity (keyed mailbox HMAC) before anything is deleted (09 §2.2).
   secrets: [SANCTION_IDENTITY_HMAC_KEY],
 };
 
@@ -1165,15 +1168,17 @@ export function createAvatarCleanupFirestoreExecutor(
           return;
         case "lockAccountForDeletion":
           if (await skipUserDocOperation()) return;
-          // RES-02: the lock overwrites `status` (banned / suspended become
-          // "deleting"), so the sanction is read in the SAME transaction and
-          // its registry entry is committed with the lock — before any
-          // identity document of this account is deleted. A sanctioned
-          // account whose registry cannot be written aborts here with a
-          // retryable error and nothing has been deleted yet. What the lock
+          // Safety lifecycle (09 §2.2): the lock overwrites `status` (banned /
+          // suspended become "deleting"), so the sanction is read in the SAME
+          // transaction and the safety identity of the mailbox — the minimal
+          // 30-day record of an ordinary withdrawal, plus the sanction and
+          // the open reports the account carries — is committed with the
+          // lock, before any document of this account is deleted. An account
+          // whose record must be kept and cannot be written aborts here with
+          // a retryable error and nothing has been deleted yet. What the lock
           // observed is stamped on the document so a resumed deletion does
           // not have to infer it from the overwritten status.
-          await captureSanctionIdentityOnUserMutation(
+          const locked = await captureSafetyIdentityOnUserMutation(
             firestore,
             uid,
             (transaction, userRef, sanction) => {
@@ -1192,7 +1197,17 @@ export function createAvatarCleanupFirestoreExecutor(
                 { merge: true },
               );
             },
+            { stage: "lock" },
           );
+          // The block edges of this account are recorded under its identity
+          // before deleteBlockTarget / deleteReverseBlockTarget remove them
+          // (idempotent; a resumed deletion adds nothing twice).
+          if (locked.identityRef) {
+            await captureBlockCarryover(firestore, {
+              uid,
+              identityRef: locked.identityRef,
+            });
+          }
           await firestore
             .collection("publicProfiles")
             .doc(uid)
@@ -1205,17 +1220,25 @@ export function createAvatarCleanupFirestoreExecutor(
             .doc(uid)
             .delete()
             .catch(() => undefined);
+          // FND-SCHED2-3: every other cleanup step has run by now (a seat
+          // release pushes to the remaining members and records this uid as
+          // related), so nothing after this writes the uid into the
+          // server-only push dispatch log again. Throws while records are
+          // left; the request is retried and continues.
+          await neutraliseNotificationDispatchLogOrThrow(firestore, uid);
           return;
         case "deletePublicUser":
-          // RES-02: last point at which the sanction state exists. A sanction
-          // applied AFTER the lock (a moderation decision racing the
-          // deletion) is captured here, atomically with the delete.
-          await captureSanctionIdentityOnUserMutation(
+          // Last point at which the account state exists: the withdrawal
+          // COMPLETES here, so the 30-day clock of the identity starts in
+          // the transaction that deletes the document. A sanction applied,
+          // or a report accepted, AFTER the lock is captured here too.
+          await captureSafetyIdentityOnUserMutation(
             firestore,
             uid,
             (transaction, userRef) => {
               transaction.delete(userRef);
             },
+            { stage: "final" },
           );
           return;
         case "deleteAuthUser": {

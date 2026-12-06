@@ -51,11 +51,35 @@ const HELPER = `
 export function buildTransitionRules(finalSource) {
   // Leading "\n" anchors each rule to its own indentation: the 6-space post
   // rule is otherwise a substring of the 8-space comment rule.
+  //
+  // FND-MOD2-2: the final rules split get and list themselves now (a removed
+  // document is unreadable; a list must filter on isDeleted). The transition
+  // keeps the final get condition, adds the identity gate to it and closes
+  // the list.
+  const read = (indent, session) =>
+    `\n${indent}allow get: if ${session} && bambooDocVisible();\n` +
+    `${indent}allow list: if ${session} &&\n${indent}  resource.data.isDeleted == false;\n`;
+  // FND-HIDE-2: a comment is readable only under a visible parent post, so
+  // the comment read rules of the final ruleset carry the parent check. The
+  // transition keeps it on the get (next to the identity gate) and closes
+  // the list like every other Bamboo list.
+  const commentRead = (indent, session, parentPath) =>
+    `
+${indent}allow get: if ${session} &&
+` +
+    `${indent}  bambooPostVisibleAt(${parentPath}(postId)) && bambooDocVisible();
+` +
+    `${indent}allow list: if ${session} &&
+` +
+    `${indent}  bambooPostVisibleAt(${parentPath}(postId)) &&
+` +
+    `${indent}  resource.data.isDeleted == false;
+`;
   const reads = [
-    "\n      allow get, list: if isSignedIn() && !isPlayReviewSession();\n",
-    "\n        allow get, list: if isSignedIn() && !isPlayReviewSession();\n",
-    "\n      allow get, list: if isPlayReviewSession();\n",
-    "\n        allow get, list: if isPlayReviewSession();\n",
+    read("      ", "isSignedIn() && !isPlayReviewSession()"),
+    commentRead("        ", "isSignedIn() && !isPlayReviewSession()", "prodBambooPostPath"),
+    read("      ", "isPlayReviewSession()"),
+    commentRead("        ", "isPlayReviewSession()", "reviewBambooPostPath"),
   ];
   const bambooStart = finalSource.indexOf("    match /bamboo_posts/{postId} {");
   const mappingStart = finalSource.indexOf("    match /bamboo_post_authors/{postId} {");
@@ -74,10 +98,10 @@ export function buildTransitionRules(finalSource) {
     // documents — `resource.data.keys()` then sees only the filters and the
     // gate passes vacuously (emulator-proven: an unfiltered list returned
     // authorId-bearing documents). Lists are therefore closed outright.
-    const split = (read, indent) =>
-      read
-        .replace("allow get, list:", "allow get:")
-        .replace(";\n", ` &&\n${indent}  ${GATE};\n${indent}allow list: if false;\n`);
+    const split = (read, indent) => {
+      const [getRule] = read.split(`${indent}allow list:`);
+      return `${getRule.replace(";\n", ` &&\n${indent}  ${GATE};\n`)}${indent}allow list: if false;\n`;
+    };
     return block
       .replace(postRead, split(postRead, "      "))
       .replace(commentRead, split(commentRead, "        "));

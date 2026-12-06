@@ -1,3 +1,5 @@
+import { createHash } from "crypto";
+
 import type { Auth } from "firebase-admin/auth";
 import { FieldValue, type Firestore } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
@@ -5,9 +7,16 @@ import * as logger from "firebase-functions/logger";
 
 import { assertActiveAccountState } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
+import { withAppealTicketOnRefusal } from "./safety/appeals";
+import { applyPendingBlockCarryover } from "./safety/blockCarryover";
+import {
+  identityCandidatesForMailbox,
+  safetyPartitionOf,
+} from "./safety/identity";
 import { SANCTION_IDENTITY_HMAC_KEY } from "./sanctionIdentityRegistry";
 import {
   claimStudentEmailBinding,
+  findLegacyStudentEmailHolderIds,
   studentEmailBindingClaimError,
 } from "./studentEmailBinding";
 
@@ -180,7 +189,15 @@ export function createCompleteStudentEmailLinkFunction(
       requestData.expectedKakaoUserId
     );
     const tokenRef = db.collection("emailLinkTokens").doc(token);
-    const completion = await db.runTransaction(async (transaction) => {
+    // FND-sanction-4: the legacy-holder lookup is a query, so it runs before
+    // the transaction; the claim re-reads the candidates by id inside it. The
+    // token's mailbox must equal this authenticated mailbox to get that far.
+    const legacyCandidateIds = await findLegacyStudentEmailHolderIds(
+      db,
+      authenticatedEmail
+    );
+    // FND-SAFE-2 (MOD M5): a refusal for a sanction carries an appeal ticket.
+    const completion = await withAppealTicketOnRefusal(db, authenticatedEmail, () => db.runTransaction(async (transaction) => {
       const tokenSnapshot = await transaction.get(tokenRef);
       const decision = evaluateEmailLinkCompletion({
         tokenData: tokenSnapshot.exists ? tokenSnapshot.data() : null,
@@ -202,6 +219,9 @@ export function createCompleteStudentEmailLinkFunction(
       }
 
       const userData = (userSnapshot.data() ?? {}) as Record<string, unknown>;
+      // FND-SAFE-11: the safety identity of a mailbox is per data partition;
+      // the account document read here says which one this account is in.
+      const partition = safetyPartitionOf(userData);
       // NEW-24: completing a verification marks the account verified and
       // mints its session; a suspended, banned or withdrawn account must not
       // get either. Read inside the transaction, never from the token.
@@ -234,6 +254,8 @@ export function createCompleteStudentEmailLinkFunction(
         appUserId: decision.kakaoUserId,
         email: decision.email,
         mode: "confirmed",
+        legacyCandidateIds,
+        partition,
       });
       if (!claim.ok) {
         throw studentEmailBindingClaimError(claim.reason);
@@ -251,16 +273,39 @@ export function createCompleteStudentEmailLinkFunction(
       // Single-use guarantee: the binding document is consumed in the same
       // transaction as the verification write.
       transaction.delete(tokenRef);
-      return decision;
-    });
+      return { ...decision, partition };
+    }));
+
+    // Safety lifecycle (09 §2.5): blocks the previous account of this mailbox
+    // was part of are re-created for this account before its session is
+    // minted. The token is already consumed, so a failure here must not fail
+    // the completion: the marker stays and the daily retention run applies it.
+    try {
+      for (const candidate of identityCandidatesForMailbox(
+        db,
+        completion.email,
+        completion.partition,
+        "block_carryover"
+      )) {
+        await applyPendingBlockCarryover(db, candidate.ref);
+      }
+    } catch (error) {
+      logger.error("completeStudentEmailLink: block carry-over deferred", {
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+    }
 
     const customToken = await auth.createCustomToken(completion.kakaoUserId, {
       kakaoUserId: completion.kakaoUserId,
     });
 
+    // FND-SAFE-6: no raw uid in a log line (the convention of the primary
+    // completion): a short hash is enough to correlate one account's events.
     logger.info("completeStudentEmailLink succeeded", {
-      authUid,
-      kakaoUserId: completion.kakaoUserId,
+      appUserIdHash: createHash("sha256")
+        .update(completion.kakaoUserId, "utf8")
+        .digest("hex")
+        .slice(0, 12),
     });
 
     return {

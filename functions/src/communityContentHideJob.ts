@@ -20,13 +20,27 @@
  * finds the checkpoint moved and reloads it. A document that is already
  * hidden is skipped and not counted.
  *
- * What a hidden public document receives: `isDeleted`, `moderationHidden`,
- * `moderationActionedAt`, `updatedAt` — nothing else.
+ * What a hidden public document receives: `isDeleted: true` and
+ * `moderationHidden: true` — nothing else.
  *   RES-12  no operator uid (`moderationActionedBy` used to be written here).
  *   P0-3 / NEW-20  no report id. A report id is derived from the reporter's
  *   uid (`bamboo_<hash>` / `account_<hash>`), so the reporter could compute
  *   it and query the public collection for it: every post of the reported
  *   account would be listed. The link content → report lives on this job.
+ *   FND-MOD2-2  no time. `moderationActionedAt` / `updatedAt` used to be the
+ *   commit time of the page, i.e. the same value on up to 200 documents of
+ *   ONE anonymous author: a reader could group hidden documents by it. The
+ *   time, the document's prior state and its path are one server-only record
+ *   per document: `moderation_content_hide_jobs/{job}/items/{item}`.
+ *   (Rules additionally make a removed document unreadable; the document
+ *   metadata `updateTime` cannot be kept from a reader any other way.)
+ *
+ * The hide is in place and reversible: `restoreCommunityContentHiddenByJob`
+ * walks the item records and gives each document its prior state back. It is
+ * NOT called by restoreCommunityAccount (lifting a suspension does not
+ * un-hide content — unchanged product behaviour); it exists so that an
+ * operator decision to bring content back does not need a hand-written
+ * script.
  *
  * The job is driven by the decision request itself (bounded time), by a
  * repeated decision on the same report, and by the moderation schedule.
@@ -43,6 +57,8 @@ type Phase = typeof PHASES[number];
 const MAX_PAGE_SIZE = 200;
 const DEFAULT_INLINE_BUDGET_MS = 20 * 1000;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** A Bamboo post or comment path of either partition, as the job stored it. */
+const SAFE_PATH = /^(bamboo_posts|playReviewBambooPosts)\/[A-Za-z0-9_-]{1,128}(\/comments\/[A-Za-z0-9_-]{1,128})?$/;
 
 export type ContentHideJobView = {
   jobId: string;
@@ -92,6 +108,12 @@ export function newContentHideJob(params: {
     hiddenPosts: 0,
     hiddenComments: 0,
     pages: 0,
+    // Retention (09 §2.3): the job (author uid) and its items (document
+    // paths) are the record of a confirmed sanction's enforcement. They live
+    // exactly as long as the sanction record `safetySanctions/{sanctionId}`
+    // and are deleted by the safety retention run when that record is gone.
+    retentionCategory: "confirmed_violation",
+    retentionFollowsSanction: true,
     createdAt: FieldValue.serverTimestamp(),
     updatedAt: FieldValue.serverTimestamp(),
   };
@@ -107,6 +129,17 @@ function view(jobId: string, data: Record<string, unknown>): ContentHideJobView 
 }
 
 type Target = { ref: DocumentReference; kind: "post" | "comment" };
+
+export const CONTENT_HIDE_ITEM_COLLECTION = "items";
+
+/**
+ * Id of the per-document record: the document's path with "/" replaced, so a
+ * retried page writes the same record again. Path segments are SAFE_ID
+ * (letters, digits, "_" and "-"), therefore "~" cannot collide.
+ */
+export function contentHideItemId(path: string): string {
+  return path.split("/").join("~");
+}
 type Page = { targets: Target[]; cursor: string | null; exhausted: boolean };
 
 /** One page of the phase, read outside any transaction (no query inside one). */
@@ -211,11 +244,16 @@ export async function runCommunityContentHideJob(
         // A mapping can outlive its document: never create a stub. A hidden
         // document is left exactly as the first job wrote it.
         if (!document.exists || document.get("moderationHidden") === true) return;
-        transaction.update(document.ref, {
-          isDeleted: true,
-          moderationHidden: true,
-          moderationActionedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
+        // FND-MOD2-2: no time and no report reference on the public document.
+        transaction.update(document.ref, { isDeleted: true, moderationHidden: true });
+        transaction.set(jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION).doc(contentHideItemId(document.ref.path)), {
+          path: document.ref.path,
+          kind: page.targets[index].kind,
+          // What a restore must give back: a document its author had already
+          // deleted stays deleted.
+          wasDeleted: document.get("isDeleted") === true,
+          hiddenAt: FieldValue.serverTimestamp(),
+          restoredAt: null,
         });
         if (page.targets[index].kind === "post") hiddenPosts += 1;
         else hiddenComments += 1;
@@ -236,6 +274,62 @@ export async function runCommunityContentHideJob(
           contentHiddenAt: FieldValue.serverTimestamp(),
         });
       }
+    });
+  }
+}
+
+export type ContentRestoreView = { jobId: string; complete: boolean; restored: number };
+
+/**
+ * Reverses one finished hide job: every document the job hid (and only
+ * those) gets `moderationHidden` removed and its prior `isDeleted` back.
+ * Paged over the job's item records; each page is one transaction that
+ * re-reads the item records and the documents, so a retry or a second
+ * runner changes nothing twice. A document that is gone, or that is no
+ * longer hidden, is skipped. The public documents again receive no time.
+ */
+export async function restoreCommunityContentHiddenByJob(
+  firestore: Firestore,
+  jobId: string,
+  options: { pageSize?: number; budgetMs?: number } = {},
+): Promise<ContentRestoreView> {
+  const pageSize = Math.min(Math.max(options.pageSize ?? MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE);
+  const budgetMs = options.budgetMs ?? DEFAULT_INLINE_BUDGET_MS;
+  const startedAt = Date.now();
+  const jobRef = firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(jobId);
+  const job = await jobRef.get();
+  if (!job.exists) throw new Error("content_hide_job_missing");
+  // A job that is still hiding would race the restore page by page.
+  if (job.get("status") !== "done") throw new Error("content_hide_job_not_finished");
+  let restored = 0;
+  for (;;) {
+    if (Date.now() - startedAt >= budgetMs) return { jobId, complete: false, restored };
+    // Query outside the transaction; the records are re-read by id inside it.
+    const page = await jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION)
+      .where("restoredAt", "==", null).limit(pageSize).get();
+    const pending = page.docs.filter((item) => SAFE_PATH.test(text(item.get("path"))));
+    if (pending.length === 0) {
+      await jobRef.update({ contentRestoredAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
+      return { jobId, complete: true, restored };
+    }
+    restored += await firestore.runTransaction(async (transaction) => {
+      const targets = pending.map((item) => firestore.doc(text(item.get("path"))));
+      const read = await transaction.getAll(...pending.map((item) => item.ref), ...targets);
+      let count = 0;
+      pending.forEach((_, index) => {
+        const item = read[index];
+        const document = read[pending.length + index];
+        if (!item.exists || item.get("restoredAt") != null) return;
+        if (document.exists && document.get("moderationHidden") === true) {
+          transaction.update(document.ref, {
+            isDeleted: item.get("wasDeleted") === true,
+            moderationHidden: FieldValue.delete(),
+          });
+          count += 1;
+        }
+        transaction.update(item.ref, { restoredAt: FieldValue.serverTimestamp() });
+      });
+      return count;
     });
   }
 }
