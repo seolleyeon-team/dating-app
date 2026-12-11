@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:crypto/crypto.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_ble_peripheral/flutter_ble_peripheral.dart';
@@ -83,13 +83,26 @@ class SafetyStampPresence with WidgetsBindingObserver {
 
   SafetyStampBleTransport? _transport;
   String? _serviceUuid;
-  String? _localName;
+  String? _token;
   DateTime? _promiseTime;
   DateTime? _holdDeadline;
   Timer? _expiry;
   Timer? _backgroundWindowEnd;
   bool _observing = false;
   bool _inBackground = false;
+
+  // The advertised token is short-lived (the server accepts it for a few
+  // minutes). While the presence is held it is replaced after
+  // [_refreshAfter], which is a DURATION counted by a timer: the device
+  // clock is never consulted, so changing it changes nothing.
+  Future<String?> Function()? _refresh;
+  Duration? _refreshAfter;
+  Timer? _refreshTimer;
+  bool _refreshDue = false;
+
+  /// The token on air while a presence is held, else null.
+  @visibleForTesting
+  String? get heldToken => _token;
 
   /// The advertised service UUID while a presence is held, else null.
   @visibleForTesting
@@ -114,25 +127,37 @@ class SafetyStampPresence with WidgetsBindingObserver {
     return deadline != null && !now.isBefore(deadline);
   }
 
-  /// Starts (or keeps) advertising [serviceUuid] and (re)starts the hold
-  /// timer. Returns whether the platform reports the advertisement running.
+  /// Starts (or keeps) advertising the beacon ([serviceUuid], [token]) and
+  /// (re)starts the hold timer. Returns whether the platform reports the
+  /// advertisement running.
   ///
   /// [promiseTime] is the server-stored promise time the stamp is for. It
   /// only decides whether the advertisement may stay on air in the iOS
   /// background; without it nothing stays on air there.
+  ///
+  /// [refresh] fetches a new token for the same beacon; it is called
+  /// [refreshAfter] after the token went on air, while the presence is held
+  /// and the app is in the foreground.
   Future<bool> hold({
     required SafetyStampBleTransport transport,
     required String serviceUuid,
-    required String localName,
+    required String token,
     DateTime? promiseTime,
     Duration duration = holdDuration,
+    Future<String?> Function()? refresh,
+    Duration? refreshAfter,
   }) async {
     final sameIdentity = _serviceUuid == serviceUuid;
+    final sameBeacon = sameIdentity && _token == token;
     _transport = transport;
     _serviceUuid = serviceUuid;
-    _localName = localName;
+    _token = token;
     // The same promise held again without a time keeps the time it had.
     if (promiseTime != null || !sameIdentity) _promiseTime = promiseTime;
+    if (refresh != null || !sameIdentity) {
+      _refresh = refresh;
+      _refreshAfter = refreshAfter;
+    }
     _restartExpiry(duration);
     _startObserving();
 
@@ -142,10 +167,11 @@ class SafetyStampPresence with WidgetsBindingObserver {
         await release();
         return false;
       }
-      if (sameIdentity && await transport.isAdvertising()) return true;
+      if (sameBeacon && await transport.isAdvertising()) return true;
+      _armRefresh();
       final advertising = await transport.startAdvertising(
         serviceUuid: serviceUuid,
-        localName: localName,
+        token: token,
       );
       if (!advertising && _serviceUuid == serviceUuid) {
         // Nothing is on air: do not pretend a presence exists.
@@ -184,9 +210,14 @@ class SafetyStampPresence with WidgetsBindingObserver {
     _expiry = null;
     _backgroundWindowEnd?.cancel();
     _backgroundWindowEnd = null;
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    _refresh = null;
+    _refreshAfter = null;
+    _refreshDue = false;
     _transport = null;
     _serviceUuid = null;
-    _localName = null;
+    _token = null;
     _promiseTime = null;
     _holdDeadline = null;
     _stopObserving();
@@ -200,6 +231,55 @@ class SafetyStampPresence with WidgetsBindingObserver {
     } catch (_) {
       // 광고 중지가 실패해도 다음 시도를 막지 않도록 무시한다.
     }
+  }
+
+  void _armRefresh() {
+    _refreshTimer?.cancel();
+    _refreshTimer = null;
+    _refreshDue = false;
+    final after = _refreshAfter;
+    if (_refresh == null || after == null || after <= Duration.zero) return;
+    _refreshTimer = Timer(after, () {
+      _refreshTimer = null;
+      unawaited(refreshBeacon());
+    });
+  }
+
+  /// Replaces the token on air with a new one from the server. In the
+  /// background nothing is fetched or restarted: the token that is on air
+  /// stays, and the refresh runs when the app returns.
+  @visibleForTesting
+  Future<void> refreshBeacon() async {
+    final transport = _transport;
+    final serviceUuid = _serviceUuid;
+    final refresh = _refresh;
+    if (transport == null || serviceUuid == null || refresh == null) return;
+    if (_inBackground) {
+      _refreshDue = true;
+      return;
+    }
+    String? token;
+    try {
+      token = await refresh();
+    } catch (_) {
+      token = null;
+    }
+    // Released, or another beacon took over, while the request was running.
+    if (_serviceUuid != serviceUuid || !identical(_transport, transport)) {
+      return;
+    }
+    if (token != null && token != _token) {
+      _token = token;
+      try {
+        await transport.startAdvertising(
+          serviceUuid: serviceUuid,
+          token: token,
+        );
+      } catch (_) {
+        // Best effort: the next attempt asks for a beacon again anyway.
+      }
+    }
+    if (_serviceUuid == serviceUuid) _armRefresh();
   }
 
   void _restartExpiry(Duration duration) {
@@ -317,8 +397,8 @@ class SafetyStampPresence with WidgetsBindingObserver {
   Future<void> reassert() async {
     final transport = _transport;
     final serviceUuid = _serviceUuid;
-    final localName = _localName;
-    if (transport == null || serviceUuid == null || localName == null) return;
+    final token = _token;
+    if (transport == null || serviceUuid == null || token == null) return;
     // The hold timer may not have run while the app was suspended.
     if (_holdExpired(_now())) {
       await release();
@@ -326,16 +406,21 @@ class SafetyStampPresence with WidgetsBindingObserver {
     }
     if (_inBackground && !_backgroundAdvertisingAllowed) return;
     try {
-      if (await transport.isAdvertising()) return;
-      if (!await transport.hasPermission()) return;
-      if (!await transport.isBluetoothOn()) return;
-      if (_serviceUuid != serviceUuid) return;
-      await transport.startAdvertising(
-        serviceUuid: serviceUuid,
-        localName: localName,
-      );
+      if (!await transport.isAdvertising()) {
+        if (!await transport.hasPermission()) return;
+        if (!await transport.isBluetoothOn()) return;
+        if (_serviceUuid != serviceUuid) return;
+        await transport.startAdvertising(
+          serviceUuid: serviceUuid,
+          token: _token ?? token,
+        );
+      }
     } catch (_) {
       // Best effort: the next attempt starts advertising again anyway.
+    }
+    // A token refresh that fell due in the background runs now.
+    if (_refreshDue && !_inBackground && _serviceUuid == serviceUuid) {
+      await refreshBeacon();
     }
   }
 
@@ -343,10 +428,103 @@ class SafetyStampPresence with WidgetsBindingObserver {
   Future<void> resetForTest() => release();
 }
 
+/// What the server issued for one promise (prepareSafetyStampProximity):
+/// this device's own beacon and the beacons to look for.
+@immutable
+class SafetyStampBeaconPlan {
+  const SafetyStampBeaconPlan({
+    required this.selfServiceUuid,
+    required this.selfToken,
+    required this.targetServiceUuids,
+    this.refreshAfter = const Duration(minutes: 4),
+  });
+
+  final String selfServiceUuid;
+  final String selfToken;
+
+  /// The service UUIDs of the eligible participants of the OTHER side: the
+  /// counterpart in a 1:1 meeting, the opposing team in a team meeting. The
+  /// server decides the sides; a teammate is never in this set.
+  final Set<String> targetServiceUuids;
+  final Duration refreshAfter;
+
+  /// Null when the answer is not a well-formed plan.
+  static SafetyStampBeaconPlan? fromServer(Object? data) {
+    if (data is! Map) return null;
+    final self = data['self'];
+    if (self is! Map) return null;
+    final serviceUuid = self['serviceUuid']?.toString().toLowerCase() ?? '';
+    final token = self['token']?.toString().toLowerCase() ?? '';
+    if (!SafetyStampBeaconFormat.isServiceUuid(serviceUuid) ||
+        !SafetyStampBeaconFormat.isToken(token)) {
+      return null;
+    }
+    final rawTargets = data['targets'];
+    final targets = <String>{
+      if (rawTargets is List)
+        for (final target in rawTargets)
+          if (SafetyStampBeaconFormat.isServiceUuid(
+            target.toString().toLowerCase(),
+          ))
+            target.toString().toLowerCase(),
+    }..remove(serviceUuid);
+    final refreshMs = data['refreshAfterMs'];
+    return SafetyStampBeaconPlan(
+      selfServiceUuid: serviceUuid,
+      selfToken: token,
+      targetServiceUuids: targets,
+      refreshAfter: refreshMs is num && refreshMs > 0
+          ? Duration(milliseconds: refreshMs.toInt())
+          : const Duration(minutes: 4),
+    );
+  }
+}
+
+/// Asks the server for the beacon plan of a promise.
+typedef SafetyStampBeaconSource =
+    Future<SafetyStampBeaconPlan> Function({
+      required String roomId,
+      required String promiseId,
+    });
+
+Future<SafetyStampBeaconPlan> _prepareOnServer({
+  required String roomId,
+  required String promiseId,
+}) async {
+  final result = await FirebaseFunctions.instanceFor(region: 'asia-northeast3')
+      .httpsCallable('prepareSafetyStampProximity')
+      .call<dynamic>({
+        'roomId': roomId,
+        'promiseId': promiseId,
+        // Only tells the server whether this device can end up advertising
+        // without its token (iOS background).
+        'platform': defaultTargetPlatform == TargetPlatform.iOS
+            ? 'ios'
+            : 'android',
+      });
+  final plan = SafetyStampBeaconPlan.fromServer(result.data);
+  if (plan == null) throw StateError('invalid safety stamp beacon plan');
+  return plan;
+}
+
+/// The proximity check of the safety stamp.
+///
+/// Owner policy: a participant may stamp when at least one participant of
+/// the OTHER side is nearby - the counterpart in a 1:1 meeting, a member of
+/// the opposing team in a team meeting. A teammate nearby never counts.
+///
+/// The device does not decide who the other side is. The server issues this
+/// device's beacon and the list of beacons to look for
+/// ([SafetyStampBeaconPlan]); the scan reports only those, and what was
+/// observed (service UUID + token) is sent with the stamp for the server to
+/// check. A sighting is not proof of distance: see
+/// functions/src/safetyStampProximity.ts for what the server can and cannot
+/// conclude from it.
 class SafetyStampVerificationService {
   SafetyStampVerificationService({
     FlutterBlePeripheral? peripheral,
     SafetyStampBleTransport? transport,
+    SafetyStampBeaconSource? beaconSource,
     @visibleForTesting
     Future<SafetyStampVerificationResult> Function()? captureLocation,
     @visibleForTesting Duration scanTimeout = _defaultScanTimeout,
@@ -354,27 +532,46 @@ class SafetyStampVerificationService {
   }) : _presence = presence ?? SafetyStampPresence.instance,
        _transport =
            transport ?? FlutterSafetyStampBleTransport(peripheral: peripheral),
+       _beaconSource = beaconSource ?? _prepareOnServer,
        _captureLocationOverride = captureLocation,
        _scanTimeout = scanTimeout;
 
   final SafetyStampBleTransport _transport;
+  final SafetyStampBeaconSource _beaconSource;
   final Future<SafetyStampVerificationResult> Function()?
   _captureLocationOverride;
   final Duration _scanTimeout;
   final SafetyStampPresence _presence;
 
-  // Kept for devices that still run the previous fixed-UUID protocol.
-  static const String _legacyServiceUuid =
-      '9c836097-1f17-4ef8-9f0c-6b8d3f2f61a2';
   static const Duration _defaultScanTimeout = Duration(seconds: 8);
   static const int _nearbyRssiThreshold = -78;
-  // flutter_ble_peripheral forwards this value to
-  // CBAdvertisementDataLocalNameKey on iOS, where the plugin supports up to
-  // 10 bytes. Keep the optional legacy name inside that limit for iOS; the
-  // primary cross-platform identifier is the per-user service UUID below.
-  static const int _advertisedNameLength = 10;
-  // Accept the old Android identifier while users are upgrading the app.
-  static const int _legacyAdvertisedNameLength = 26;
+
+  /// The beacon this service last put on air, and the newest promise time it
+  /// was told (it may arrive before the server answered).
+  String? _heldServiceUuid;
+  DateTime? _promiseTime;
+
+  Future<bool> _holdPlan({
+    required String roomId,
+    required String promiseId,
+    required SafetyStampBeaconPlan plan,
+  }) async {
+    _heldServiceUuid = plan.selfServiceUuid;
+    return _presence.hold(
+      transport: _transport,
+      serviceUuid: plan.selfServiceUuid,
+      token: plan.selfToken,
+      promiseTime: _promiseTime,
+      refreshAfter: plan.refreshAfter,
+      refresh: () async {
+        final next = await _beaconSource(roomId: roomId, promiseId: promiseId);
+        // A different UUID would be a different beacon: keep what is held.
+        return next.selfServiceUuid == plan.selfServiceUuid
+            ? next.selfToken
+            : null;
+      },
+    );
+  }
 
   /// Makes this device discoverable for [promiseId] WITHOUT asking for
   /// anything: it only starts when Bluetooth is supported, already permitted
@@ -387,27 +584,20 @@ class SafetyStampVerificationService {
   ///
   /// Returns whether the device is advertising.
   Future<bool> startPresence({
+    required String roomId,
     required String promiseId,
     required String currentUserId,
     DateTime? promiseTime,
   }) async {
-    if (kIsWeb || promiseId.isEmpty || currentUserId.isEmpty) return false;
+    if (kIsWeb || roomId.isEmpty || promiseId.isEmpty) return false;
+    if (currentUserId.isEmpty) return false;
+    if (promiseTime != null) _promiseTime = promiseTime;
     try {
       if (!await _transport.isSupported()) return false;
       if (!await _transport.hasPermission()) return false;
       if (!await _transport.isBluetoothOn()) return false;
-      return await _presence.hold(
-        transport: _transport,
-        serviceUuid: _buildAdvertisedServiceUuid(
-          promiseId: promiseId,
-          userId: currentUserId,
-        ),
-        localName: _buildAdvertisedAlias(
-          promiseId: promiseId,
-          userId: currentUserId,
-        ),
-        promiseTime: promiseTime,
-      );
+      final plan = await _beaconSource(roomId: roomId, promiseId: promiseId);
+      return await _holdPlan(roomId: roomId, promiseId: promiseId, plan: plan);
     } catch (_) {
       return false;
     }
@@ -415,17 +605,13 @@ class SafetyStampVerificationService {
 
   /// Tells the presence the promise time it is held for (it arrived with the
   /// room snapshot, or the promise was rescheduled).
-  void updatePresenceSchedule({
-    required String promiseId,
-    required String currentUserId,
-    required DateTime? promiseTime,
-  }) {
-    if (kIsWeb || promiseId.isEmpty || currentUserId.isEmpty) return;
+  void updatePresenceSchedule({required DateTime? promiseTime}) {
+    if (kIsWeb) return;
+    _promiseTime = promiseTime;
+    final serviceUuid = _heldServiceUuid;
+    if (serviceUuid == null) return;
     _presence.updateSchedule(
-      serviceUuid: _buildAdvertisedServiceUuid(
-        promiseId: promiseId,
-        userId: currentUserId,
-      ),
+      serviceUuid: serviceUuid,
       promiseTime: promiseTime,
     );
   }
@@ -435,77 +621,37 @@ class SafetyStampVerificationService {
   Future<void> completePresence() => _presence.release();
 
   Future<SafetyStampVerificationResult> verifyNearbyAndCaptureLocation({
+    required String roomId,
     required String promiseId,
     required String currentUserId,
-    required String partnerUserId,
-    bool preferGpsOnly = false,
     DateTime? promiseTime,
-    Set<String> otherParticipantIds = const <String>{},
   }) async {
-    if (kIsWeb || preferGpsOnly) {
-      final location = await _captureLocation();
-      if (!location.isSuccess) {
-        return location;
-      }
-
-      return SafetyStampVerificationResult.success(
-        message: preferGpsOnly
-            ? '상대가 웹에서 접속 중이라 현재 위치를 기준으로 안전도장을 기록했어요.'
-            : '웹에서는 현재 위치를 기준으로 안전도장을 기록했어요.',
-        rssi: 0,
-        location: location.location!,
+    if (kIsWeb) {
+      // No Bluetooth, so nobody of the other side can be observed: there is
+      // no location-only stamp any more (the server refuses a stamp without
+      // proximity evidence).
+      return SafetyStampVerificationResult.failure(
+        failure: SafetyStampVerificationFailure.bluetoothUnsupported,
+        message: '이 기기에서는 블루투스를 사용할 수 없어 안전도장을 진행할 수 없어요.',
       );
     }
+    if (promiseTime != null) _promiseTime = promiseTime;
 
     final bluetoothReady = await _ensureBluetoothReady();
     if (bluetoothReady != null) {
       return bluetoothReady;
     }
 
-    final localServiceUuid = _buildAdvertisedServiceUuid(
-      promiseId: promiseId,
-      userId: currentUserId,
-    );
-    final partnerServiceUuid = _buildAdvertisedServiceUuid(
-      promiseId: promiseId,
-      userId: partnerUserId,
-    );
-    final localAlias = _buildAdvertisedAlias(
-      promiseId: promiseId,
-      userId: currentUserId,
-    );
-    // A group room (3:3 season meeting) has no single partner: any other
-    // participant of the meeting who is nearby confirms the arrival.
-    final otherPartnerIds = otherParticipantIds
-        .where(
-          (id) => id.isNotEmpty && id != currentUserId && id != partnerUserId,
-        )
-        .toSet();
-    final otherPartnerServiceUuids = <String>{
-      for (final id in otherPartnerIds)
-        _buildAdvertisedServiceUuid(promiseId: promiseId, userId: id),
-    };
-    final partnerAliases = <String>{
-      for (final id in <String>{partnerUserId, ...otherPartnerIds}) ...[
-        _buildAdvertisedAlias(promiseId: promiseId, userId: id),
-        // A recently built iOS app can still be paired with an older Android
-        // build that is broadcasting the previous 26-byte identifier.
-        _buildAdvertisedAlias(
-          promiseId: promiseId,
-          userId: id,
-          maxLength: _legacyAdvertisedNameLength,
-        ),
-      ],
-    };
-
-    StreamSubscription<int>? scanSubscription;
+    StreamSubscription<SafetyStampSighting>? scanSubscription;
 
     try {
-      final isAdvertising = await _presence.hold(
-        transport: _transport,
-        serviceUuid: localServiceUuid,
-        localName: localAlias,
-        promiseTime: promiseTime,
+      // The server says which beacon this device shows and which ones count:
+      // the OPPOSING side's, never a teammate's.
+      final plan = await _beaconSource(roomId: roomId, promiseId: promiseId);
+      final isAdvertising = await _holdPlan(
+        roomId: roomId,
+        promiseId: promiseId,
+        plan: plan,
       );
       if (!isAdvertising) {
         return SafetyStampVerificationResult.failure(
@@ -517,32 +663,42 @@ class SafetyStampVerificationService {
       // The first sighting can be a weak outlier. Keep listening until one
       // is close enough or the scan window ends, instead of failing the
       // whole attempt on a single sample.
-      final nearby = Completer<int?>();
-      scanSubscription = _transport
-          .scanForPartner(
-            partnerServiceUuid: partnerServiceUuid,
-            legacyServiceUuid: _legacyServiceUuid,
-            partnerNames: partnerAliases,
-            timeout: _scanTimeout,
-            otherPartnerServiceUuids: otherPartnerServiceUuids,
-          )
-          .listen(
-            (rssi) {
-              if (rssi >= _nearbyRssiThreshold && !nearby.isCompleted) {
-                nearby.complete(rssi);
-              }
-            },
-            onError: (Object error) {
-              if (!nearby.isCompleted) nearby.completeError(error);
-            },
-          );
+      //
+      // A sighting WITH a token ends the scan at once. One without a token
+      // (an iOS app in the background) is kept as a fallback until the scan
+      // window ends, in case the token still arrives.
+      final nearby = Completer<SafetyStampSighting?>();
+      SafetyStampSighting? nameless;
+      final targets = plan.targetServiceUuids;
+      if (targets.isNotEmpty) {
+        scanSubscription = _transport
+            .scanForBeacons(serviceUuids: targets, timeout: _scanTimeout)
+            .listen(
+              (sighting) {
+                if (nearby.isCompleted) return;
+                if (sighting.rssi < _nearbyRssiThreshold) return;
+                // Defence in depth: only a beacon the server listed.
+                if (!targets.contains(sighting.serviceUuid)) return;
+                if (sighting.serviceUuid == plan.selfServiceUuid) return;
+                if (sighting.token != null) {
+                  nearby.complete(sighting);
+                } else {
+                  nameless ??= sighting;
+                }
+              },
+              onError: (Object error) {
+                if (!nearby.isCompleted) nearby.completeError(error);
+              },
+            );
+      } else {
+        nearby.complete(null);
+      }
 
-      final rssi = await nearby.future.timeout(
-        _scanTimeout,
-        onTimeout: () => null,
-      );
+      final sighting =
+          await nearby.future.timeout(_scanTimeout, onTimeout: () => null) ??
+          nameless;
 
-      if (rssi == null) {
+      if (sighting == null) {
         return SafetyStampVerificationResult.failure(
           failure: SafetyStampVerificationFailure.partnerNotNearby,
           message: '상대방이 충분히 가까이 있어야 안전도장을 찍을 수 있어요. 휴대폰을 더 가까이 두고 다시 시도해주세요.',
@@ -554,8 +710,12 @@ class SafetyStampVerificationService {
 
       return SafetyStampVerificationResult.success(
         message: '근처에서 상대방과 현재 위치가 확인되었어요.',
-        rssi: rssi,
+        rssi: sighting.rssi,
         location: location.location!,
+        proximity: SafetyStampProximityEvidence(
+          serviceUuid: sighting.serviceUuid,
+          token: sighting.token,
+        ),
       );
     } catch (_) {
       return SafetyStampVerificationResult.failure(
@@ -601,30 +761,6 @@ class SafetyStampVerificationService {
       failure: SafetyStampVerificationFailure.bluetoothOff,
       message: '블루투스를 켜야 안전도장을 찍을 수 있어요. 블루투스를 켠 뒤 다시 시도해주세요.',
     );
-  }
-
-  String _buildAdvertisedAlias({
-    required String promiseId,
-    required String userId,
-    int maxLength = _advertisedNameLength,
-  }) {
-    final digest = sha1.convert('$promiseId::$userId'.codeUnits).toString();
-    return 'SYN${digest.substring(0, maxLength - 3)}';
-  }
-
-  String _buildAdvertisedServiceUuid({
-    required String promiseId,
-    required String userId,
-  }) {
-    final digest = sha1.convert('$promiseId::$userId'.codeUnits).toString();
-    final variantNibble =
-        ((int.parse(digest.substring(16, 17), radix: 16) & 0x3) | 0x8)
-            .toRadixString(16);
-
-    // Turn the first 128 bits of the digest into a valid UUID. The version and
-    // variant bits make the value acceptable to CoreBluetooth and Android's
-    // UUID parser while retaining deterministic, promise-scoped identity.
-    return '${digest.substring(0, 8)}-${digest.substring(8, 12)}-4${digest.substring(13, 16)}-$variantNibble${digest.substring(17, 20)}-${digest.substring(20, 32)}';
   }
 
   Future<SafetyStampVerificationResult> _captureLocation() async {

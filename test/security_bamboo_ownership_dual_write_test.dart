@@ -61,6 +61,26 @@ void main() {
     );
   });
 
+  test('FND-MOD2-2: 내려간 글은 "없는 글" 로 다룬다 (문서 id 목록 쿼리 금지)', () {
+    // 목록 규칙은 isDeleted == false 조건이 있는 쿼리만 허용한다. 문서 id
+    // whereIn 은 페이지에 내려간 글이 하나라도 있으면 통째로 거부된다.
+    expect(repo.contains('FieldPath.documentId'), isFalse);
+    // 공개 글/댓글 목록 쿼리는 전부 isDeleted == false 로 시작한다.
+    final firstFilters = RegExp(
+      r"(?:_posts|\.collection\('comments'\))\s*\.where\('(\w+)'",
+    ).allMatches(repo).toList();
+    expect(firstFilters.length, greaterThanOrEqualTo(4));
+    for (final match in firstFilters) {
+      expect(match.group(1), 'isDeleted', reason: match.group(0));
+    }
+    // 글 단건 읽기는 한 곳(_getVisiblePost)에서만 하고, 거부는 null 이 된다.
+    expect(RegExp(r'_posts\.doc\(\w+\)\.get\(\)').allMatches(repo).length, 1);
+    expect(
+      repo.contains("if (error.code == 'permission-denied') return null;"),
+      isTrue,
+    );
+  });
+
   test('작성·삭제·신고는 서버 callable 로만 한다', () {
     for (final callable in [
       'createCommunityPost',

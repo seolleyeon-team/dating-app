@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { Auth } from "firebase-admin/auth";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error("FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec`.");
@@ -21,12 +21,16 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
 
 // restoreCommunityAccount lifts the sanction-identity entry of a verified mailbox (RES-24).
 process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-only-sanction-identity-key-0123456789";
-process.env.SANCTION_IDENTITY_RETENTION_DAYS = "30";
 
 // index.ts performs initializeApp(); only import here.
 import { reportAndBlockUser } from "./index";
 import { createCommunityModerationCallables } from "./communityModeration";
-import { CONTENT_HIDE_JOB_COLLECTION } from "./communityContentHideJob";
+import {
+  CONTENT_HIDE_ITEM_COLLECTION,
+  CONTENT_HIDE_JOB_COLLECTION,
+  contentHideItemId,
+  restoreCommunityContentHiddenByJob,
+} from "./communityContentHideJob";
 import { PAIR_LATEST_REPORT_FIELD, accountReportId } from "./reportAndBlock";
 
 type Runnable = { run: (request: unknown) => Promise<unknown> };
@@ -127,7 +131,7 @@ test("R1 an operator handles an account report end to end: list, open, review, u
   assert.equal(row.contentType, null);
   assert.equal(row.contentId, null);
   assert.equal(row.parentContentId, null);
-  assert.deepEqual((row.account as Result).reportCounts, { pending: 1, reviewing: 0, actioned: 0, dismissed: 0, total: 1 });
+  assert.deepEqual((row.account as Result).reportCounts, { pending: 1, reviewing: 0, actioned: 0, dismissed: 0, closed: 0, total: 1 });
 
   // open
   const opened = await call("getCommunityModerationReport", asOperator(op), { reportId: id });
@@ -143,7 +147,7 @@ test("R1 an operator handles an account report end to end: list, open, review, u
   // uphold: the sanction of the existing model, through the same path as a Bamboo decision
   authCalls.length = 0;
   const decided = await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: "confirmed harassment" });
-  assert.deepEqual(decided, { ok: true, decision: "suspend", hiddenPosts: 0, hiddenComments: 0, contentHideComplete: true });
+  assert.deepEqual(decided, { ok: true, decision: "suspend", targetState: "live", identityBound: true, hiddenPosts: 0, hiddenComments: 0, contentHideComplete: true });
   const closed = await reportDoc(id);
   assert.equal(closed.status, "actioned");
   assert.equal(closed.actionType, "indefinite_suspension");
@@ -274,7 +278,7 @@ test("R4 REPORT-DEDUP after a console decision: open blocks a duplicate, closed 
   assert.equal((await pairReports(a, b)).length, 1);
 
   // dismissed in the console → a new incident creates a new record
-  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: first, decision: "dismiss", reason: "no violation" }), { ok: true, decision: "dismiss" });
+  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: first, decision: "dismiss", reason: "no violation" }), { ok: true, decision: "dismiss", finding: "unspecified" });
   const second = await file(a, b, "second incident");
   assert.notEqual(second, first);
   assert.equal((await reportDoc(first)).status, "dismissed");
@@ -330,7 +334,10 @@ test("R5 concurrent decisions on one account report: exactly one wins, the store
       assert.equal(stored.actionType, decision === "ban" ? "permanent_ban" : "indefinite_suspension");
       assert.equal(trail[0].type, stored.actionType);
       assert.equal(account.status, decision === "ban" ? "banned" : "suspended");
-      assert.equal(account.moderationActionReason, `${decision} by ${who}`);
+      // FND-MOD2-5: the operator's words are on the audit record, the account carries a fixed code
+      assert.equal(trail[0].reason, `${decision} by ${who}`);
+      assert.equal(account.moderationActionReason, undefined);
+      assert.equal(account.moderationCategoryCode, "policy_violation");
       assert.equal(account.moderationSanctionId, trail[0].id);
       assert.equal((await jobsOf(b)).length, 1);
     }
@@ -362,7 +369,8 @@ test("R6 no double sanction: reports of several reporters against one account sa
   let account = await userDoc(target);
   assert.equal(account.status, "suspended");
   assert.equal(account.moderationSanctionId, sanctions[0].id);
-  assert.equal(account.moderationActionReason, sanctions[0].reason, "the first sanction is not rewritten by the later reports");
+  assert.equal(account.moderationActionReason, undefined, "FND-MOD2-5: no operator text on the account");
+  assert.ok(!JSON.stringify(account).includes("reason "), "none of the four operator reasons reached the account");
   const actionedAt = (account.moderationActionedAt as Timestamp).toMillis();
   for (const id of ids.slice(0, 4)) {
     const stored = await reportDoc(id);
@@ -384,7 +392,10 @@ test("R6 no double sanction: reports of several reporters against one account sa
   const weaker = await call("decideCommunityReport", asOperator(op), { reportId: ids[5], decision: "suspend", reason: "late report" });
   assert.equal(weaker.alreadySanctioned, true);
   assert.equal((await userDoc(target)).status, "banned");
-  assert.equal((await userDoc(target)).moderationActionReason, "escalation");
+  const ban = (await audits("reportedId", target)).filter((t) => t.type === "permanent_ban")[0];
+  assert.equal(ban.reason, "escalation");
+  assert.equal((await userDoc(target)).moderationSanctionId, ban.id, "the later, weaker decision rewrote nothing");
+  assert.equal((await userDoc(target)).moderationActionReason, undefined);
   assert.equal((await reportDoc(ids[5])).actionType, "permanent_ban", "closed against the sanction in force");
   assert.equal((await audits("reportedId", target)).filter((t) => t.type === "indefinite_suspension" || t.type === "permanent_ban").length, 2);
   assert.equal((await jobsOf(target)).length, 2);
@@ -397,35 +408,68 @@ test("R7 every transition writes its audit record in the same commit; a refused 
   // refused before the transaction
   assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: "" }))).code, "invalid-argument");
   assert.equal((await audits("reportId", id)).length, 0);
-  // a withdrawing account keeps its deletion lock: no sanction, no record, the report stays open
+  // a withdrawing account keeps its deletion lock. With a verified mailbox the sanction is bound to
+  // its safety identity (it follows the mailbox); the document under the lock is not touched and no
+  // Auth user is touched (communityModerationLifecycle suite covers the withdrawn cases).
   await db.collection("users").doc(b).update({ status: "deleting", isWithdrawn: true, loginDisabled: true });
   authCalls.length = 0;
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "ban", reason: "x" }))).code, "failed-precondition");
+  const bound = await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "ban", reason: "x" });
+  assert.equal(bound.targetState, "withdrawing");
+  assert.equal(bound.identityBound, true);
   assert.equal((await userDoc(b)).status, "deleting");
-  assert.equal((await reportDoc(id)).status, "pending");
-  assert.equal((await audits("reportId", id)).length, 0);
+  assert.equal((await userDoc(b)).moderationSanctionId, undefined);
+  assert.equal((await reportDoc(id)).status, "actioned");
+  assert.equal((await audits("reportId", id)).length, 1);
   assert.equal((await jobsOf(b)).length, 0);
   assert.deepEqual(authCalls, []);
+
+  // without a verified mailbox there is no identity a sanction could follow: refused in plain
+  // words (target_unbindable), no sanction, no record, the report stays open
+  const lone = await pair();
+  const loneId = await file(lone.a, lone.b);
+  await db.collection("users").doc(lone.b).update({
+    studentEmail: FieldValue.delete(), isStudentVerified: false, status: "deleting", isWithdrawn: true, loginDisabled: true,
+  });
+  authCalls.length = 0;
+  const refused = await failure(call("decideCommunityReport", asOperator(op), { reportId: loneId, decision: "ban", reason: "x" }));
+  assert.equal(refused.code, "failed-precondition");
+  assert.equal(refused.detail, "target_unbindable");
+  assert.equal((await db.collection("safetySanctions").get()).docs.filter((doc) => doc.get("sourceReportId") === loneId).length, 0);
+  assert.equal((await userDoc(lone.b)).status, "deleting");
+  assert.equal((await reportDoc(loneId)).status, "pending");
+  assert.equal((await audits("reportId", loneId)).length, 0);
+  assert.equal((await jobsOf(lone.b)).length, 0);
+  assert.deepEqual(authCalls, []);
   // …but it can be closed
-  await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "account withdrew" });
-  const [dismissal] = await audits("reportId", id);
+  await call("decideCommunityReport", asOperator(op), { reportId: loneId, decision: "dismiss", reason: "account withdrew" });
+  const [dismissal] = await audits("reportId", loneId);
   assert.equal(dismissal.type, "report_dismissed");
   assert.equal(dismissal.actorId, op);
   assert.equal(dismissal.reason, "account withdrew");
-  assert.equal((await reportDoc(id)).status, "dismissed");
+  assert.equal((await reportDoc(loneId)).status, "dismissed");
 
-  // an account that no longer exists: the sanction is refused, the dismissal is possible
+  // an account that no longer exists and left no safety identity: the sanction is refused in
+  // plain words (never by restoring the account), the dismissal is possible
   const gone = await pair();
   const goneId = await file(gone.a, gone.b);
   await db.collection("users").doc(gone.b).delete();
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: goneId, decision: "suspend", reason: "x" }))).code, "not-found");
+  const unbindable = await failure(call("decideCommunityReport", asOperator(op), { reportId: goneId, decision: "suspend", reason: "x" }));
+  assert.equal(unbindable.code, "failed-precondition");
+  assert.equal(unbindable.detail, "target_unbindable");
+  assert.equal((await db.collection("users").doc(gone.b).get()).exists, false, "the deleted account is never restored");
   assert.equal((await audits("reportId", goneId)).length, 0);
   assert.equal((await reportDoc(goneId)).status, "pending");
   await call("decideCommunityReport", asOperator(op), { reportId: goneId, decision: "dismiss", reason: "account deleted" });
   assert.equal((await reportDoc(goneId)).status, "dismissed");
   assert.equal((await audits("reportId", goneId)).length, 1);
-  // a later report from the same reporter is refused by reportAndBlockUser itself (no such user)
-  assert.equal((await failure(report(gone.a, { reportedUserId: gone.b, reason: "x", source: "profile" }))).code, "not-found");
+  // M2: a later report against the withdrawn uid gets the one uniform answer (no oracle about
+  // whether the uid ever existed). The pair's only retained record is the dismissed report, and
+  // the uid left no safety identity, so nothing new is stored.
+  const reportsBefore = (await db.collection("reports").get()).size;
+  const late = await report(gone.a, { reportedUserId: gone.b, reason: "x", source: "profile" });
+  assert.deepEqual(Object.keys(late).sort(), ["blockedBothDirections", "reportId"]);
+  assert.equal(late.blockedBothDirections, false);
+  assert.equal((await db.collection("reports").get()).size, reportsBefore);
 });
 
 test("R8 an account report never exposes Bamboo authorship: separate queues and counts, and hidden content carries no link", async () => {
@@ -455,12 +499,12 @@ test("R8 an account report never exposes Bamboo authorship: separate queues and 
   assert.ok(!bambooRows.some((r) => r.reportId === id));
   const row = accountRows.find((r) => r.reportId === id) as Result;
   // the account row counts account reports only — the Bamboo report about the same uid is not in it
-  assert.deepEqual((row.account as Result).reportCounts, { pending: 1, reviewing: 0, actioned: 0, dismissed: 0, total: 1 });
+  assert.deepEqual((row.account as Result).reportCounts, { pending: 1, reviewing: 0, actioned: 0, dismissed: 0, closed: 0, total: 1 });
   assert.equal((row.account as Result).previousReportCount, 1);
   assert.ok(!JSON.stringify(row).includes(postId), "nothing of the Bamboo report leaks into the account row");
   assert.ok(!JSON.stringify(row).includes("anonymous words"));
   const bambooRow = bambooRows.find((r) => r.reportId === bambooReport) as Result;
-  assert.deepEqual((bambooRow.account as Result).reportCounts, { pending: 1, reviewing: 0, actioned: 0, dismissed: 0, total: 1 });
+  assert.deepEqual((bambooRow.account as Result).reportCounts, { pending: 1, reviewing: 0, actioned: 0, dismissed: 0, closed: 0, total: 1 });
   const opened = await call("getCommunityModerationReport", asOperator(op), { reportId: id });
   assert.ok(!JSON.stringify(opened).includes(postId));
 
@@ -481,11 +525,22 @@ test("R8 an account report never exposes Bamboo authorship: separate queues and 
       assert.ok(!/author|owner|reported|report|actionedBy|moderator|operator|sanction/i.test(key), `public field ${key}`);
       for (const secret of secrets) assert.notEqual(hidden[key], secret, `public field ${key} carries an identifier`);
     }
-    assert.ok(hidden.moderationActionedAt instanceof Timestamp);
+    // FND-MOD2-2: no time on a hidden document — two documents hidden by one
+    // decision share no stored value an observer could join them on
+    for (const key of Object.keys(hidden)) assert.ok(!(hidden[key] instanceof Timestamp), `public field ${key} is a time`);
   }
-  // exactly the four moderation fields were added to the post
+  // exactly the two flags were added to the post
   const after = (await db.collection("bamboo_posts").doc(postId).get()).data() ?? {};
-  assert.deepEqual(Object.keys(after).sort(), ["content", "isDeleted", "likeCount", "moderationActionedAt", "moderationHidden", "updatedAt"]);
+  assert.deepEqual(Object.keys(after).sort(), ["content", "isDeleted", "likeCount", "moderationHidden"]);
+  // the per-document record is server-only, under the job
+  const items = (await db.collection(CONTENT_HIDE_JOB_COLLECTION).doc(`hide_${sanctionId}`).collection(CONTENT_HIDE_ITEM_COLLECTION).get()).docs;
+  assert.deepEqual(items.map((d) => String(d.get("path"))).sort(), [`bamboo_posts/${otherPost}/comments/${commentId}`, `bamboo_posts/${postId}`].sort());
+  for (const item of items) {
+    assert.equal(item.id, contentHideItemId(String(item.get("path"))));
+    assert.equal(item.get("wasDeleted"), false);
+    assert.equal(item.get("restoredAt"), null);
+    assert.ok(item.get("hiddenAt") instanceof Timestamp);
+  }
   // the reporter can compute the id of their own report: no public document can be found by it
   for (const field of ["moderationReportId", "reportId", "moderationSanctionId"]) {
     for (const value of [id, sanctionId]) {
@@ -496,4 +551,119 @@ test("R8 an account report never exposes Bamboo authorship: separate queues and 
   assert.equal((await db.collection("bamboo_posts").doc(otherPost).get()).get("moderationHidden"), undefined);
   // the Bamboo report about the same author is still open in its own queue
   assert.equal((await reportDoc(bambooReport)).status, "pending");
+});
+
+test("R9 [FND-MOD2-5] the sanctioned account's own document carries a fixed code, never the operator's words or the reporter", async () => {
+  const op = await seedOperator();
+  const { a, b } = await pair();
+  const id = await file(a, b);
+  const words = `reporter ${a} sent screenshots; second complaint this term`;
+
+  // the code is a closed list: anything else is refused and nothing is written
+  for (const categoryCode of ["free text", "HARASSMENT", 7, { code: "harassment" }]) {
+    const refused = await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: words, categoryCode }));
+    assert.equal(refused.code, "invalid-argument", String(categoryCode));
+  }
+  assert.equal((await userDoc(b)).status, "active");
+  assert.equal((await audits("reportedId", b)).length, 0);
+
+  await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: words, categoryCode: "harassment" });
+  let account = await userDoc(b);
+  assert.equal(account.status, "suspended");
+  // what the owner can read: kind, fixed code, start, where to appeal
+  assert.equal(account.moderationActionType, "indefinite_suspension");
+  assert.equal(account.moderationCategoryCode, "harassment");
+  assert.equal(account.moderationAppealChannel, "in_app_appeal");
+  assert.ok(account.moderationActionedAt instanceof Timestamp);
+  assert.equal(account.suspensionEndsAt, undefined, "an indefinite suspension has no end");
+  for (const key of ["moderationActionReason", "moderationRestoreReason", "moderationActionedBy", "moderationRestoredBy"]) {
+    assert.equal(account[key], undefined, key);
+  }
+  // no value on the owner-readable document is the text, the reporter, the operator or the report
+  const stored = JSON.stringify(account);
+  for (const secret of [words, "screenshots", a, op, id]) assert.ok(!stored.includes(secret), "leaked onto users/{uid}");
+  for (const key of Object.keys(account)) assert.ok(!/reporter|reportId|operator|actor/i.test(key), `users field ${key}`);
+
+  // the operator still reads the full reason, through the console callable only
+  const opened = await call("getCommunityModerationReport", asOperator(op), { reportId: id });
+  const sanction = (opened.history as Result[]).find((h) => h.type === "indefinite_suspension") as Result;
+  assert.equal(sanction.reason, words);
+  assert.equal(sanction.categoryCode, "harassment");
+  assert.equal((opened.report as Result).actionCategoryCode, "harassment");
+  assert.equal((await failure(call("getCommunityModerationReport", asUser(b), { reportId: id }))).code, "permission-denied");
+  assert.equal((await failure(call("getCommunityModerationReport", asUser(a), { reportId: id }))).code, "permission-denied");
+
+  // a decision without a code stores the general one
+  const second = await pair();
+  const secondId = await file(second.a, second.b);
+  await call("decideCommunityReport", asOperator(op), { reportId: secondId, decision: "ban", reason: "no code given" });
+  assert.equal((await userDoc(second.b)).moderationCategoryCode, "policy_violation");
+  assert.equal((await audits("reportedId", second.b)).filter((t) => t.type === "permanent_ban")[0].categoryCode, "policy_violation");
+
+  // restore: the notice leaves with the sanction, the lift reason stays on the audit record
+  assert.deepEqual(await call("restoreCommunityAccount", asOperator(op), { userId: b, reason: `appeal of ${b} accepted` }), { ok: true });
+  account = await userDoc(b);
+  assert.equal(account.status, "active");
+  for (const key of ["moderationCategoryCode", "moderationAppealChannel", "moderationActionReason", "moderationRestoreReason", "suspensionEndsAt"]) {
+    assert.equal(account[key], undefined, key);
+  }
+  assert.ok(!JSON.stringify(account).includes("accepted"));
+  assert.equal((await audits("userId", b)).filter((t) => t.type === "suspension_lifted")[0].reason, `appeal of ${b} accepted`);
+
+  // legacy document: free text written by an older build is removed by the next console write
+  const legacy = await pair();
+  await db.collection("users").doc(legacy.b).update({
+    status: "suspended", loginDisabled: true, isActive: false, moderationActionType: "indefinite_suspension",
+    moderationActionReason: "legacy operator words", moderationRestoreReason: "older lift words",
+  });
+  const legacyId = await file(legacy.a, legacy.b);
+  await call("decideCommunityReport", asOperator(op), { reportId: legacyId, decision: "ban", reason: "escalated", categoryCode: "safety_risk" });
+  account = await userDoc(legacy.b);
+  assert.equal(account.status, "banned");
+  assert.equal(account.moderationCategoryCode, "safety_risk");
+  assert.ok(!JSON.stringify(account).includes("words"), "legacy free text removed");
+});
+
+test("R10 [FND-MOD2-2] un-hiding a finished hide job: only what the job hid comes back, a user-deleted post stays deleted, twice changes nothing", async () => {
+  const op = await seedOperator();
+  const { a, b } = await pair();
+  const posts = db.collection("bamboo_posts");
+  const live = fresh("post"), deletedByUser = fresh("post"), hiddenEarlier = fresh("post"), others = fresh("post"), commentId = fresh("comment");
+  await posts.doc(live).set({ content: "live", isDeleted: false, likeCount: 1 });
+  await posts.doc(deletedByUser).set({ content: "", isDeleted: true });
+  await posts.doc(hiddenEarlier).set({ content: "earlier", isDeleted: true, moderationHidden: true });
+  await posts.doc(others).set({ content: "someone else", isDeleted: false });
+  await posts.doc(others).collection("comments").doc(commentId).set({ content: "reply", isDeleted: false });
+  for (const postId of [live, deletedByUser, hiddenEarlier]) await db.collection("bamboo_post_authors").doc(postId).set({ ownerUid: b, postId });
+  await db.collection("bamboo_post_authors").doc(others).set({ ownerUid: a, postId: others });
+  await db.collection("bamboo_comment_authors").doc(`${others}_${commentId}`).set({ ownerUid: b, postId: others, commentId });
+
+  const id = await file(a, b);
+  await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: "confirmed" });
+  const jobId = `hide_${String((await reportDoc(id)).sanctionId)}`;
+  const comment = posts.doc(others).collection("comments").doc(commentId);
+  for (const ref of [posts.doc(live), posts.doc(deletedByUser), comment]) {
+    assert.deepEqual([(await ref.get()).get("isDeleted"), (await ref.get()).get("moderationHidden")], [true, true], ref.path);
+  }
+  const items = db.collection(CONTENT_HIDE_JOB_COLLECTION).doc(jobId).collection(CONTENT_HIDE_ITEM_COLLECTION);
+  // the document an earlier decision hid has no record under this job
+  assert.equal((await items.doc(contentHideItemId(`bamboo_posts/${hiddenEarlier}`)).get()).exists, false);
+  assert.equal((await items.doc(contentHideItemId(`bamboo_posts/${deletedByUser}`)).get()).get("wasDeleted"), true);
+
+  // a job that does not exist / an unfinished job is refused
+  await assert.rejects(restoreCommunityContentHiddenByJob(db, `hide_${fresh("nojob")}`), /content_hide_job_missing/);
+  const first = await restoreCommunityContentHiddenByJob(db, jobId, { pageSize: 2 });
+  assert.deepEqual(first, { jobId, complete: true, restored: 3 });
+  assert.deepEqual((await posts.doc(live).get()).data(), { content: "live", isDeleted: false, likeCount: 1 }, "exactly as before the hide, no time added");
+  assert.deepEqual((await posts.doc(deletedByUser).get()).data(), { content: "", isDeleted: true }, "a post its author deleted stays deleted");
+  assert.deepEqual((await comment.get()).data(), { content: "reply", isDeleted: false });
+  assert.deepEqual((await posts.doc(hiddenEarlier).get()).data(), { content: "earlier", isDeleted: true, moderationHidden: true }, "not this job's document");
+  assert.equal((await posts.doc(others).get()).get("moderationHidden"), undefined);
+  for (const item of (await items.get()).docs) assert.ok(item.get("restoredAt") instanceof Timestamp);
+  assert.ok((await db.collection(CONTENT_HIDE_JOB_COLLECTION).doc(jobId).get()).get("contentRestoredAt") instanceof Timestamp);
+
+  // again: nothing to do; a document hidden again meanwhile by another decision is not touched
+  await posts.doc(live).update({ isDeleted: true, moderationHidden: true });
+  assert.deepEqual(await restoreCommunityContentHiddenByJob(db, jobId), { jobId, complete: true, restored: 0 });
+  assert.equal((await posts.doc(live).get()).get("moderationHidden"), true);
 });

@@ -342,6 +342,37 @@ test("A6 nothing is purged before purgeAfter, on legal hold, or after the team c
   assert.equal((await teams.doc("no_purge_after").get()).get("status"), "empty");
 });
 
+test("A6b FND-SCHED2-4: a team marked purge_pending that has an accepted member is never purged (scan, dry run, fresh read)", async () => {
+  await resetTeams();
+  const teams = db.collection("eventTeamSetups");
+  const roster = { leaderUserId: "member_1", acceptedUserIds: ["member_1"], memberUids: ["member_1"], memberCount: 1 };
+  await teams.doc("marked_with_member").set({ ...teamData("due"), ...roster });
+  await teams.doc("really_empty").set(teamData("due"));
+  // No status at all (how every team is created): outside the scanned set.
+  await teams.doc("ordinary").set({ leaderUserId: "member_2", acceptedUserIds: ["member_2"], pendingInviteeIds: [] });
+
+  const preview = await purgeEmptyEventTeams(db, { now: NOW, dryRun: true });
+  assert.deepEqual([preview.scanned, preview.purged], [2, 1]);
+
+  // A member appears between the scan and the write: the fresh read wins.
+  const late = teams.doc("member_arrives_late");
+  await late.set(teamData("due"));
+  const result = await purgeEmptyEventTeams(db, {
+    now: NOW,
+    purgeTeam: async (ref) => {
+      if (ref.id === "member_arrives_late") await ref.update(roster);
+      return purgeEmptyEventTeamIfDue(db, ref, NOW);
+    },
+  });
+  assert.deepEqual([result.scanned, result.purged, result.failed], [3, 1, 0]);
+  assert.equal((await teams.doc("really_empty").get()).get("status"), "purged");
+  for (const id of ["marked_with_member", "member_arrives_late"]) {
+    const kept = (await teams.doc(id).get()).data() ?? {};
+    assert.deepEqual([kept.status, kept.acceptedUserIds, kept.leaderUserId], ["purge_pending", ["member_1"], "member_1"], id);
+  }
+  assert.deepEqual((await teams.doc("ordinary").get()).get("acceptedUserIds"), ["member_2"]);
+});
+
 test("A7 a dry run reports what a pass would purge and writes nothing", async () => {
   await resetTeams();
   await seedTeams([

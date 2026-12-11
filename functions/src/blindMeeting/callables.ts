@@ -28,6 +28,8 @@ import {
   voteSchedule,
 } from "./orchestrator";
 import { leaveBlindMeeting } from "./automaticReplacement";
+import { prepareBlindMeetingStampProximity } from "./stampProximity";
+import { isSingleDocumentId } from "../shared/docId";
 import { BLIND_MEETING_CALLABLE_OPTIONS } from "./runtime";
 import {
   cancelBlindMeetingParty,
@@ -544,8 +546,27 @@ async function markBlindMeetingSafetyStampHandler(request: BlindMeetingRequest) 
     userId: user.userId,
     phase,
     verification: isRecord(data.verification) ? data.verification : null,
+    proximity: data.proximity,
   });
   return { ok: true };
+}
+
+/**
+ * FND-STAMP-1: the caller's beacon for this meeting and the beacons of the
+ * eligible members of the opposing team (no uid, no team id in the answer).
+ */
+async function prepareBlindMeetingSafetyStampProximityHandler(request: BlindMeetingRequest) {
+  const user = await requireVerifiedUser(request);
+  const data = getData(request);
+  const meetingId = requireMeetingId(data);
+  if (!isSingleDocumentId(meetingId)) {
+    throw new HttpsError("invalid-argument", "meetingId가 올바르지 않아요.");
+  }
+  return prepareBlindMeetingStampProximity({
+    meetingId,
+    userId: user.userId,
+    platform: data.platform,
+  });
 }
 
 async function submitBlindMeetingFeedbackHandler(request: BlindMeetingRequest) {
@@ -642,6 +663,8 @@ const HANDLERS: Record<string, BlindMeetingHandler> = {
   requestBlindMeetingCancellation: requestBlindMeetingCancellationHandler,
   leaveBlindMeeting: leaveBlindMeetingHandler,
   markBlindMeetingSafetyStamp: markBlindMeetingSafetyStampHandler,
+  prepareBlindMeetingSafetyStampProximity:
+    prepareBlindMeetingSafetyStampProximityHandler,
   submitBlindMeetingFeedback: submitBlindMeetingFeedbackHandler,
   submitBlindMeetingFollowUpChoice: submitBlindMeetingFollowUpChoiceHandler,
   getBlindMeetingFollowUpTargets: getBlindMeetingFollowUpTargetsHandler,

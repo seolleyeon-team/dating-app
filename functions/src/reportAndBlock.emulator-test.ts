@@ -111,11 +111,20 @@ test("N3 after moderation closed the report, a new report is a new record (histo
   assert.deepEqual(docs.map((d) => d.get("status")).sort(), ["dismissed", "pending"]);
 });
 
-test("N4 self-report and a missing account are refused with nothing written", async () => {
+// M2 (2026-12): a target without an account document answers like a report
+// that was taken — "no such account" and "withdrew" must not be told apart by
+// the reporter (the old `not-found` was that oracle). Nothing is stored
+// unless the server holds proof of a prior interaction (Lifecycle suite L9).
+test("N4 self-report is refused; a missing account gets the uniform answer; nothing is written for either", async () => {
   const a = fresh("a");
   await seedUser(a);
   assert.equal((await failure(report(a, { reportedUserId: a, reason: "x" }))).code, "invalid-argument");
-  assert.equal((await failure(report(a, { reportedUserId: fresh("ghost"), reason: "x" }))).code, "not-found");
+  const ghost = fresh("ghost");
+  assert.deepEqual(await report(a, { reportedUserId: ghost, reason: "x" }), {
+    reportId: accountReportId(a, ghost), blockedBothDirections: false,
+  });
+  assert.equal((await db.collection("reports").doc(accountReportId(a, ghost)).get()).exists, false);
+  assert.equal((await db.collection("users").doc(ghost).get()).exists, false, "nothing is created for the missing account");
   assert.equal((await reportsBy(a)).length, 0);
   assert.equal((await blocksOf(a)).length, 0);
 });

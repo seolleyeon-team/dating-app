@@ -38,6 +38,7 @@ import {
   reconcileBlindMeetingParty,
   respondBlindMeetingPartyInvite,
 } from "../party";
+import { prepareBlindMeetingStampProximity } from "../stampProximity";
 import {
   createPaidBlindMeetingApplication,
   startPaidBlindMeetingDna,
@@ -209,6 +210,44 @@ export async function matchMeeting(
   const created = await runMatchingForDate(dateKey);
   assert.equal(created.length, 1, "exactly one meeting is created");
   return { meetingId: created[0], males, females };
+}
+
+/**
+ * FND-STAMP-1: what a device next to `memberUid` observes — that member's
+ * beacon for this meeting, exactly as the server issued it (the member's own
+ * prepare call). Throws when the member is not a live participant.
+ */
+export async function observedBeaconOf(
+  meetingId: string,
+  memberUid: string
+): Promise<{ serviceUuid: string; token: string }> {
+  const plan = await prepareBlindMeetingStampProximity({ meetingId, userId: memberUid, platform: "android" });
+  return { serviceUuid: plan.self.serviceUuid, token: plan.self.token };
+}
+
+/**
+ * Evidence `userId` can stamp with: the beacon of a live member of the
+ * OPPOSING team (teams from the meeting document). For tests that are about
+ * what a stamp does afterwards, not about the proximity check itself.
+ */
+export async function opposingBeaconFor(
+  meetingId: string,
+  userId: string
+): Promise<{ serviceUuid: string; token: string }> {
+  const meeting = (await firestore().collection("blindMeetings").doc(meetingId).get()).data() ?? {};
+  const teamA = (meeting.teamAUserIds ?? []) as string[];
+  const teamB = (meeting.teamBUserIds ?? []) as string[];
+  const current = new Set((meeting.participantIds ?? []) as string[]);
+  const opposing = (teamA.includes(userId) ? teamB : teamA).filter((uid) => current.has(uid));
+  let lastError: unknown = new Error("no opposing member");
+  for (const uid of opposing) {
+    try {
+      return await observedBeaconOf(meetingId, uid);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
 
 const SOCIAL_KINDS = new Set(["closeChatRoom", "detachGroupChatMember", "anonymizeChatMessages"]);

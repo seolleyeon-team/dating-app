@@ -35,10 +35,11 @@ import {
 } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 
+import type { SafetyPartition } from "./safety/identity";
 import {
-  isMailboxSanctionBlockedInTransaction,
-  logSanctionedRegistrationRefused,
-} from "./sanctionIdentityRegistry";
+  applyReRegistrationInTransaction,
+  logRegistrationRefused,
+} from "./safety/store";
 
 export const STUDENT_EMAIL_BINDINGS_COLLECTION = "studentEmailBindings";
 
@@ -48,8 +49,9 @@ export type StudentEmailBindingClaimRejection =
   | "bound_to_other_account"
   | "reserved_by_other_account"
   | "legacy_account_conflict"
-  // RES-02: the mailbox belonged to an account that was deleted while under a
-  // moderation sanction (sanctionIdentityRegistry.ts).
+  // The safety identity of the mailbox refuses registration: an active
+  // permanent ban, or a registration-refusing investigation restriction
+  // (safety/store.ts). An ordinary withdrawal never does.
   | "sanctioned_mailbox";
 
 export type StudentEmailBindingClaimDecision =
@@ -177,11 +179,46 @@ export function decideStudentEmailBindingClaim(params: {
   return { ok: true, alreadyOwned: owner === appUserId };
 }
 
+const LEGACY_HOLDER_LOOKUP_LIMIT = 5;
+
+/**
+ * Accounts verified before bindings existed hold their mailbox only on
+ * `users/{uid}.studentEmail`. This finds them by QUERY and therefore must run
+ * BEFORE the transaction (FND-sanction-4/5: a query inside a transaction takes
+ * a range lock on the users collection). The ids are re-read by id inside the
+ * transaction and trusted only for what those fresh snapshots say.
+ *
+ * Why the invariant stays atomic without the in-transaction query — an account
+ * can START holding a mailbox only in one of three ways, and each one is
+ * serialised against the claim by a document the claim reads by id:
+ *   - a completion callable: it writes the binding document in its transaction;
+ *   - the hosted verification page (Rules): Rules honour that write only for
+ *     the account the binding names, and the claim reads `users/{that account}`
+ *     for a binding of ANY status;
+ *   - a reservation: it writes the binding document.
+ */
+export async function findLegacyStudentEmailHolderIds(
+  db: Firestore,
+  email: string
+): Promise<string[]> {
+  const snapshot = await db
+    .collection("users")
+    .where("studentEmail", "==", normalizeStudentEmailForBinding(email))
+    .limit(LEGACY_HOLDER_LOOKUP_LIMIT)
+    .get();
+  return snapshot.docs.map((doc) => doc.id);
+}
+
 /**
  * Atomically claims the mailbox for `appUserId` inside the caller's
  * transaction (all reads happen before the single binding write, as the
  * Admin SDK requires). Returns the decision instead of throwing so callers map
  * it to their own error contract; nothing is written on rejection.
+ *
+ * Reads, in this order and all by document id: the binding, then ONE `getAll`
+ * of the users documents that can hold the mailbox (the account the binding
+ * names, the legacy candidates found before the transaction, the claiming
+ * account), then the safety identity candidates (the hook's own `getAll`).
  *
  *   mode "pending"   — issuance reservation, `expiresAt` required
  *   mode "confirmed" — completion with a Firebase-verified mailbox session
@@ -204,8 +241,20 @@ export async function claimStudentEmailBinding(
     appUserId: string;
     email: string;
     mode: StudentEmailBindingStatus;
+    /**
+     * `findLegacyStudentEmailHolderIds(db, email)`, evaluated before the
+     * transaction started. Required: there is no in-transaction fallback.
+     */
+    legacyCandidateIds: readonly string[];
     expiresAt?: Timestamp;
     nowMs?: number;
+    /**
+     * FND-SAFE-11: the data partition of the claiming account (the safety
+     * identity of a mailbox is per partition). A caller that has read the
+     * account document passes `safetyPartitionOf(userData)`; omitted means
+     * production.
+     */
+    partition?: SafetyPartition;
   }
 ): Promise<StudentEmailBindingClaimDecision> {
   const normalizedEmail = normalizeStudentEmailForBinding(params.email);
@@ -229,24 +278,31 @@ export async function claimStudentEmailBinding(
   let legacyCandidates: Array<{ id: string; data: Record<string, unknown> }> =
     [];
   if (!confirmedForSelf) {
-    if (owner && owner !== params.appUserId) {
-      const boundUserSnapshot = await transaction.get(
-        db.collection("users").doc(owner)
-      );
-      boundUserData = boundUserSnapshot.exists
-        ? ((boundUserSnapshot.data() ?? {}) as Record<string, unknown>)
-        : null;
+    const otherOwner = owner && owner !== params.appUserId ? owner : null;
+    const userIds = [
+      ...new Set(
+        [otherOwner, params.appUserId, ...params.legacyCandidateIds].filter(
+          (id): id is string =>
+            typeof id === "string" && id.length > 0 && !id.includes("/")
+        )
+      ),
+    ];
+    const userSnapshots =
+      userIds.length > 0
+        ? await transaction.getAll(
+            ...userIds.map((id) => db.collection("users").doc(id))
+          )
+        : [];
+    for (const snapshot of userSnapshots) {
+      if (!snapshot.exists) continue;
+      const data = (snapshot.data() ?? {}) as Record<string, unknown>;
+      if (snapshot.id === otherOwner) boundUserData = data;
+      // Exactly what the query matched: the stored value equals the
+      // normalized mailbox. Decided on THIS transaction's snapshot.
+      if (data.studentEmail === normalizedEmail) {
+        legacyCandidates.push({ id: snapshot.id, data });
+      }
     }
-    const legacySnapshot = await transaction.get(
-      db
-        .collection("users")
-        .where("studentEmail", "==", normalizedEmail)
-        .limit(2)
-    );
-    legacyCandidates = legacySnapshot.docs.map((doc) => ({
-      id: doc.id,
-      data: (doc.data() ?? {}) as Record<string, unknown>,
-    }));
   }
 
   const decision = decideStudentEmailBindingClaim({
@@ -261,12 +317,20 @@ export async function claimStudentEmailBinding(
   if (confirmedForSelf) return decision;
   // Checked only for a claim that would otherwise succeed, so the refusal
   // below never replaces a more specific one.
-  if (
-    await isMailboxSanctionBlockedInTransaction(db, transaction, normalizedEmail, {
-      nowMs,
-    })
-  ) {
-    logSanctionedRegistrationRefused("student_email_binding_claim");
+  // Safety lifecycle re-registration hook (09 §2.4). A `pending` reservation
+  // only asks whether the mailbox would be refused; a `confirmed` claim binds
+  // the mailbox, so what its identity carries (a suspension in force with its
+  // ORIGINAL end time, valid warnings, open reports, block edges) is applied
+  // to this account in the same transaction. Last read; only writes follow.
+  const reRegistration = await applyReRegistrationInTransaction(db, transaction, {
+    mailbox: normalizedEmail,
+    uid: params.appUserId,
+    mode: params.mode === "confirmed" ? "bind" : "probe",
+    nowMs,
+    ...(params.partition ? { partition: params.partition } : {}),
+  });
+  if (reRegistration.refused) {
+    logRegistrationRefused("student_email_binding_claim");
     return { ok: false, reason: "sanctioned_mailbox" };
   }
 

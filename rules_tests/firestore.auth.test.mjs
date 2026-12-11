@@ -221,17 +221,24 @@ test("SEC-P0-02: a Kakao session cannot self-assert student verification", async
   );
 });
 
-test("legit: a Kakao session can create its own unverified shell doc", async () => {
+// FND-HIDE-3: users CREATE is server-owned for every session. The Kakao
+// bridge (createFirebaseCustomToken) writes the shell with the Admin SDK
+// before it mints the session, so the client's first write is an update.
+test("FND-HIDE-3: a Kakao session cannot create its own shell doc; it updates the one the server created", async () => {
   await withClearedDb();
   const db = await kakaoSession(ATTACKER);
+  const shell = {
+    kakaoUserId: ATTACKER,
+    nickname: "새 사용자",
+    createdAt: Timestamp.now(),
+    lastLoginAt: Timestamp.now(),
+  };
+  await assertFails(setDoc(doc(db, "users", ATTACKER), shell));
+  await assertFails(setDoc(doc(db, "users", ATTACKER), shell, { merge: true }));
 
+  await withClearedDb((admin) => setDoc(doc(admin, "users", ATTACKER), { kakaoUserId: ATTACKER, createdAt: Timestamp.now() }));
   await assertSucceeds(
-    setDoc(doc(db, "users", ATTACKER), {
-      kakaoUserId: ATTACKER,
-      nickname: "새 사용자",
-      createdAt: Timestamp.now(),
-      lastLoginAt: Timestamp.now(),
-    })
+    setDoc(doc(db, "users", ATTACKER), { kakaoUserId: ATTACKER, nickname: "새 사용자", lastLoginAt: Timestamp.now() }, { merge: true })
   );
 });
 

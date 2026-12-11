@@ -307,6 +307,11 @@ export async function fillBlindMeetingVacancies(meetingId: string): Promise<numb
       tx.set(meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).doc(candidate.userId), { userId: candidate.userId, team: nextA.includes(candidate.userId) ? "teamA" : "teamB", gender: candidate.gender, status: PARTICIPANT_STATUS_TO_APP.confirmed, serverStatus: "confirmed", isReplacement: true, joinedChatAt: FieldValue.serverTimestamp(), createdAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       tx.set(db().collection(BLIND_MEETING_COLLECTIONS.applications).doc(candidate.userId), { open: false, meetingId, status: PARTICIPANT_STATUS_TO_APP.confirmed, serverStatus: "confirmed", stage: "matched", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       tx.set(meetingRef.collection(BLIND_MEETING_COLLECTIONS.publicProfiles).doc(candidate.userId), profiles.find((p) => p.userId === candidate.userId)!, { merge: true });
+      // RES-21: the departed member's snapshot goes with the seat. The seat
+      // release already deletes it; this clears one left by a release that
+      // ran before that fix (after this fill the member is no longer in
+      // `participantIds`, so nothing else would find it).
+      tx.delete(meetingRef.collection(BLIND_MEETING_COLLECTIONS.publicProfiles).doc(departedUid));
     });
     tx.set(roomRef, { participantIds: [...new Set([...roomMembers, ...[...selections.values()].map((c) => c.userId)])], participantInfo: info, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     return true;

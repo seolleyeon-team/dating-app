@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../constants/campus_life_zones.dart';
+import '../features/account_sanction/models/account_sanction.dart';
 import '../models/terms_acceptance.dart';
 import 'onboarding_write_payload.dart';
 
@@ -82,8 +83,16 @@ class UserService {
 
   Future<bool> isRejoinRestricted(String kakaoUserId) async {
     final doc = await _firestore.collection('users').doc(kakaoUserId).get();
-    final data = doc.data();
-    if (data == null) return false;
+    final stored = doc.data();
+    if (stored == null) return false;
+
+    // A timed suspension whose end has passed is over: its leftover
+    // `loginDisabled` must not sign the user out.
+    final data = withEndedSuspensionCleared(stored);
+    // A moderation sanction in force is NOT a rejoin restriction: the account
+    // stays signed in and the setup ladder holds it on the sanction screen
+    // (AccountSetupState.accountSanctioned), where it can appeal or withdraw.
+    if (AccountSanctionNotice.fromUserDocument(data) != null) return false;
 
     final restrictedUntil = data['rejoinRestrictedUntil'];
     final isStillRestricted =

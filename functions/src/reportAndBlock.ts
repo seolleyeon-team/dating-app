@@ -26,6 +26,36 @@
  * written in the same transaction as the report and the blocks.
  * Drift from now on: the guarded deploy compares the live archive with the
  * reviewed tree before any redeploy (docs/audits/…/06-p1-13-new-20.md).
+ *
+ * 2026-12 (MOD M2 / M3)
+ *   M3  FND-MOD2-4: the operator "new report" alert is created in the SAME
+ *       transaction as a new account report (`moderation_alerts/
+ *       {reportId}_new_once`): never for a retry or a repeated report of an
+ *       open case (they create no report), never without its report, never
+ *       twice. It carries the report id, the queue, the partition and the
+ *       deadline — nothing about the reporter. An alert that already exists
+ *       is left alone (read state).
+ *   M2  A report filed AFTER the target withdrew. The reported uid has no
+ *       users document any more. Such a report is STORED only when both hold:
+ *         (a) the withdrawn account left a safety identity that still names
+ *             this uid (30 days after an ordinary withdrawal; longer while a
+ *             sanction, an open case or a legal hold keeps it), in the
+ *             reporter's partition, and
+ *         (b) the server finds, in what the deletion retained, a document
+ *             that proves a prior interaction of exactly this pair: their 1:1
+ *             chat room, their match, a blind-meeting "met" record, or an
+ *             earlier account report between the two (either direction).
+ *       That is the line: once the identity is destroyed there is nothing a
+ *       case could be bound to, and without (b) nothing shows the reporter
+ *       ever dealt with that account — the report is then not stored.
+ *       No oracle: for a uid without a users document the callable answers
+ *       the SAME success for "never existed", "withdrawn, not accepted" and
+ *       "withdrawn, accepted" — the report id is the pair's deterministic id
+ *       (computable by the caller), no `duplicate` flag, no block documents
+ *       (the reporter can read the own block list, so a block written only
+ *       on acceptance would be the oracle). The stored report is linked to
+ *       the identity (linkOpenCaseToIdentity), so it follows a
+ *       re-registration; the deleted profile is never restored.
  */
 import { createHash } from "node:crypto";
 
@@ -40,6 +70,10 @@ import {
   type CallableOptions,
   type CallableRequest,
 } from "firebase-functions/v2/https";
+import * as logger from "firebase-functions/logger";
+
+import { buildDeterministicMatchId, buildDirectRoomId } from "./matchIdentity";
+import { linkOpenCaseToIdentity, listIdentityCaseHistory } from "./safety/store";
 
 export const REPORT_AND_BLOCK_USER_CALLABLE_OPTIONS: CallableOptions = {
   timeoutSeconds: 30,
@@ -278,6 +312,54 @@ export function isOpenAccountReportOfPair(
   return isAccountReportData(data);
 }
 
+/** Operator alert of a brand-new report (M3). One per report, deterministic. */
+export function newReportAlertId(reportId: string): string {
+  return `${reportId}_new_once`;
+}
+
+/** Kinds of retained material that prove a prior interaction (M2). */
+export type InteractionEvidenceKind =
+  | "direct_chat_room"
+  | "match"
+  | "blind_meeting_met"
+  | "earlier_report_by_reporter"
+  | "earlier_report_by_reported";
+
+/**
+ * What the deletion of `reportedUid` retained that proves this pair dealt
+ * with each other. Document gets by deterministic id only (no query, no
+ * index): the 1:1 room and the match keep both uids after a deletion
+ * (accountDeletionSocialCleanup closes / ends them), blindMeetingHistory is
+ * kept on purpose, reports are never deleted. Likes, asks, blocks and
+ * friendships are hard-deleted and therefore prove nothing here.
+ */
+export async function findRetainedInteraction(
+  firestore: Firestore,
+  reporterUid: string,
+  reportedUid: string,
+): Promise<InteractionEvidenceKind[]> {
+  const [room, match, met, byReporter, byReported] = await firestore.getAll(
+    firestore.collection("chat_rooms").doc(buildDirectRoomId(reporterUid, reportedUid)),
+    firestore.collection("matches").doc(buildDeterministicMatchId(reporterUid, reportedUid)),
+    firestore.collection("blindMeetingHistory").doc(reporterUid).collection("metUsers").doc(reportedUid),
+    firestore.collection("reports").doc(accountReportId(reporterUid, reportedUid)),
+    firestore.collection("reports").doc(accountReportId(reportedUid, reporterUid)),
+  );
+  const both = (value: unknown) =>
+    Array.isArray(value) && value.includes(reporterUid) && value.includes(reportedUid);
+  const found: InteractionEvidenceKind[] = [];
+  if (room.exists && both(room.get("participantIds"))) found.push("direct_chat_room");
+  if (match.exists && both(match.get("userIds"))) found.push("match");
+  if (met.exists) found.push("blind_meeting_met");
+  if (byReporter.exists && isAccountReportData(byReporter.data() as Record<string, unknown>)) {
+    found.push("earlier_report_by_reporter");
+  }
+  if (byReported.exists && isAccountReportData(byReported.data() as Record<string, unknown>)) {
+    found.push("earlier_report_by_reported");
+  }
+  return found;
+}
+
 function getCallableData(request: CallableRequest<unknown>): Record<string, unknown> {
   return isRecord(request.data) ? request.data : {};
 }
@@ -361,13 +443,90 @@ export function createReportAndBlockUserFunction(
         .map((doc) => doc.ref)
         .slice(0, MAX_LEGACY_OPEN_REPORT_CANDIDATES);
 
-      return firestore.runTransaction(async (tx) => {
-        // One read RPC for both documents: separate reads let a competing
-        // commit slip between them and wait on the first lock (AUD-17).
-        const [reportedSnap, anchorSnap] = await tx.getAll(reportedRef, anchorRef);
-        if (!reportedSnap.exists) {
-          throw new HttpsError("not-found", "신고할 사용자를 찾을 수 없어요.");
+      const alerts = firestore.collection("moderation_alerts");
+      const anchorAlertRef = alerts.doc(newReportAlertId(anchorRef.id));
+      const newReportFields = () => ({
+        ...plan.reportData,
+        status: "pending",
+        reportKind: "profile",
+        contentSnapshot: null,
+        deadlineAt: Timestamp.fromMillis(Date.now() + REPORT_REVIEW_DEADLINE_MS),
+        dataPartition: reporterPartition,
+        reviewFixture: reporterPartition === "play_review",
+        createdAt: FieldValue.serverTimestamp(),
+      });
+      // M3: written with the report, in its transaction. `deadlineAt` is the
+      // report's own deadline; nothing about the reporter is copied.
+      const newReportAlert = (reportId: string, deadlineAt: unknown) => ({
+        reportId, level: "new", queue: "account", dataPartition: reporterPartition,
+        deadlineAt, createdAt: FieldValue.serverTimestamp(), unread: true,
+      });
+
+      // M2: the reported uid has no users document. One answer for every such
+      // case; whether anything was stored is decided on the server only.
+      const reportAfterWithdrawal = async (): Promise<Record<string, unknown>> => {
+        const response = { reportId: anchorRef.id, blockedBothDirections: false };
+        let stored = false;
+        try {
+          const history = ["production", "play_review"].includes(reporterPartition)
+            ? await listIdentityCaseHistory(firestore, { uid: plan.reportedUid })
+            : null;
+          const withdrawnHere = history !== null &&
+            history.priorUids.includes(plan.reportedUid) &&
+            history.dataPartition === reporterPartition;
+          const evidence = withdrawnHere
+            ? await findRetainedInteraction(firestore, plan.reporterUid, plan.reportedUid)
+            : [];
+          if (withdrawnHere && evidence.length > 0) {
+            const reportId = await firestore.runTransaction(async (tx) => {
+              const [reportedSnap, anchorSnap, anchorAlert] = await tx.getAll(reportedRef, anchorRef, anchorAlertRef);
+              // The mailbox cannot bring THIS uid back; a document here means
+              // the uid was never gone. Leave it to the ordinary path.
+              if (reportedSnap.exists) return null;
+              const anchorData = anchorSnap.data() as Record<string, unknown> | undefined;
+              const trackedId = asString(anchorData?.[PAIR_LATEST_REPORT_FIELD]);
+              if (isOpenOfPair(anchorData)) return anchorRef.id;
+              const candidates = [
+                ...(SAFE_PATH_SEGMENT.test(trackedId) && trackedId !== anchorRef.id ? [reports.doc(trackedId)] : []),
+                ...legacyOpenRefs.filter((ref) => ref.id !== anchorRef.id && ref.id !== trackedId),
+              ];
+              if (candidates.length > 0) {
+                const open = (await tx.getAll(...candidates)).find((doc) =>
+                  isOpenOfPair(doc.data() as Record<string, unknown> | undefined));
+                if (open) return open.id;
+              }
+              const reportRef = anchorSnap.exists ? reports.doc() : anchorRef;
+              if (anchorSnap.exists) tx.update(anchorRef, { [PAIR_LATEST_REPORT_FIELD]: reportRef.id });
+              const fields = newReportFields();
+              tx.create(reportRef, { ...fields, reportedAfterWithdrawal: true, interactionEvidence: evidence });
+              if (reportRef.id !== anchorRef.id || !anchorAlert.exists) {
+                tx.set(alerts.doc(newReportAlertId(reportRef.id)), newReportAlert(reportRef.id, fields.deadlineAt));
+              }
+              return reportRef.id;
+            });
+            if (reportId) {
+              stored = true;
+              // The identity is kept until this case closes. A failure here is
+              // covered by the retention run, which re-checks the reports
+              // against every prior uid before it deletes an identity.
+              await linkOpenCaseToIdentity(firestore, { reportId, reportedUid: plan.reportedUid });
+            }
+          }
+        } catch (error) {
+          // Never a different answer: the outcome is not observable.
+          logger.error("reportAndBlockUser: report after withdrawal not completed", {
+            errorType: error instanceof Error ? error.name : typeof error,
+          });
         }
+        logger.info("reportAndBlockUser: target without account document", { stored });
+        return response;
+      };
+
+      const outcome = await firestore.runTransaction(async (tx): Promise<Record<string, unknown> | null> => {
+        // One read RPC for the three documents: separate reads let a competing
+        // commit slip between them and wait on the first lock (AUD-17).
+        const [reportedSnap, anchorSnap, anchorAlert] = await tx.getAll(reportedRef, anchorRef, anchorAlertRef);
+        if (!reportedSnap.exists) return null;
         const reportedPartition = dataPartitionOf(
           reportedSnap.data() as Record<string, unknown> | undefined,
         );
@@ -420,16 +579,13 @@ export function createReportAndBlockUserFunction(
           // reportandblockuser-00009-dak): server-derived 24 h review deadline,
           // report kind, and the same operations queue for review fixtures
           // (the partition keeps them isolated). Never a content snapshot here.
-          tx.create(reportRef, {
-            ...plan.reportData,
-            status: "pending",
-            reportKind: "profile",
-            contentSnapshot: null,
-            deadlineAt: Timestamp.fromMillis(Date.now() + REPORT_REVIEW_DEADLINE_MS),
-            dataPartition: reporterPartition,
-            reviewFixture: reporterPartition === "play_review",
-            createdAt: now,
-          });
+          const fields = newReportFields();
+          tx.create(reportRef, fields);
+          // M3: the first alert of a genuinely new report. An alert that is
+          // already there (same id) keeps its read state.
+          if (reportRef.id !== anchorRef.id || !anchorAlert.exists) {
+            tx.set(alerts.doc(newReportAlertId(reportRef.id)), newReportAlert(reportRef.id, fields.deadlineAt));
+          }
         }
         // The report and both blocks commit together or not at all.
         for (const write of plan.blockWrites) {
@@ -454,6 +610,7 @@ export function createReportAndBlockUserFunction(
           ...(reportRef ? {} : { duplicate: true }),
         };
       });
+      return outcome ?? reportAfterWithdrawal();
     }
   );
 }

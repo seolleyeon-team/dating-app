@@ -130,19 +130,20 @@ test("removing the value is allowed (the account simply stops being zone-eligibl
   await assertSucceeds(updateDoc(doc(me, "users", ME), { "onboarding.campusLifeZones": deleteField() }));
 });
 
-test("create: a self-created shell may carry only a valid value", async () => {
+// FND-HIDE-3: the account document is created by the server only, so no
+// client create can carry the value at all — valid, invalid or absent. The
+// value reaches a document through the update rule tested above.
+test("create: no client-created shell, whatever the value", async () => {
   const shell = (zones) => ({
     kakaoUserId: ME, nickname: "새내기", createdAt: serverTimestamp(),
     onboarding: zones === undefined ? { grade: "1" } : { grade: "1", campusLifeZones: zones },
   });
   await withClearedDb();
   const me = await kakaoSession(ME);
-  for (const zones of INVALID) {
+  for (const zones of [...INVALID, ["sinchon", "songdo"], undefined]) {
     await assertFails(setDoc(doc(me, "users", ME), shell(zones)));
+    await assertFails(setDoc(doc(me, "users", ME), shell(zones), { merge: true }));
   }
-  await assertSucceeds(setDoc(doc(me, "users", ME), shell(["sinchon", "songdo"])));
-  await withClearedDb();
-  await assertSucceeds(setDoc(doc(await kakaoSession(ME), "users", ME), shell(undefined)));
 });
 
 test("nobody else can write the field", async () => {

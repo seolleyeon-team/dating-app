@@ -74,6 +74,8 @@ test.beforeEach(async () => {
   await e.clearFirestore();
   await e.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
+    // NEW-24: a Bamboo like reads the caller's account state.
+    for (const uid of [A, B]) await setDoc(doc(db, "users", uid), { status: "active", isActive: true, loginDisabled: false });
     await setDoc(doc(db, "bamboo_posts", "legacy"), post({ postId: "legacy", authorId: A }));
     await setDoc(doc(db, "bamboo_posts", "clean"), post({ postId: "clean" }));
     await setDoc(doc(db, "bamboo_posts", "nick"), post({ postId: "nick", nickname: "닉" }));

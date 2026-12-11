@@ -16,6 +16,7 @@
  *     "node --test functions/.audit-lib-sched/schedulerResidual.emulator-test.js"
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 import { getFirestore, Timestamp } from "firebase-admin/firestore";
@@ -187,15 +188,24 @@ test("Bamboo like: a redelivered event creates no second notification or push re
   await db.collection("bamboo_posts").doc(postId).set({ content: "글", category: "일상", isDeleted: false, createdAt: Timestamp.now(), likeCount: 0 });
   await db.collection("bamboo_post_authors").doc(postId).set({ ownerUid: owner, createdAt: Timestamp.now() });
 
+  const eventIds = new Set<string>();
   const deliver = async (uid: string, eventId: string) => {
+    eventIds.add(eventId);
     const ref = db.collection("bamboo_posts").doc(postId).collection("likes").doc(uid);
     if (!(await ref.get()).exists) await ref.set({ userId: uid, createdAt: Timestamp.now() });
     await run(onBambooPostLikeCreated, { data: await ref.get(), params: { postId, userId: uid }, id: eventId, time: new Date().toISOString() });
   };
   const likeNotes = async () => (await notificationsOf(owner)).filter((doc) => doc.get("type") === "community_post_like");
+  // FND-SCHED2-2: a Bamboo push record names no uid any more — not the post
+  // author either — so this test's records are found by their key (a digest
+  // of the event id), and "no owner uid" is asserted below.
+  const likeLogKey = (eventId: string) =>
+    `community_post_like_${createHash("sha256").update(`bamboo_post_like:${eventId}`, "utf8").digest("hex").slice(0, 32)}`;
   const likeLogs = async () =>
-    (await db.collection("notificationDispatchLog").where("type", "==", "community_post_like").get()).docs
-      .filter((doc) => (doc.get("userIds") as string[]).includes(owner));
+    eventIds.size === 0
+      ? []
+      : (await db.getAll(...[...eventIds].map((id) => db.collection("notificationDispatchLog").doc(likeLogKey(id)))))
+          .filter((doc) => doc.exists);
 
   const eventId = `evt-${fresh("uuid")}`;
   await deliver(liker, eventId);
@@ -217,6 +227,10 @@ test("Bamboo like: a redelivered event creates no second notification or push re
     const haystack = `${doc.id} ${JSON.stringify(doc.data())}`;
     for (const actor of [liker, other]) assert.ok(!haystack.includes(actor), "no liker uid in id or data");
     assert.ok(!haystack.includes(eventId), "the raw event id is not stored");
+  }
+  for (const doc of await likeLogs()) {
+    assert.ok(!`${doc.id} ${JSON.stringify(doc.data())}`.includes(owner), "no post author uid in the push record");
+    assert.deepEqual([doc.get("userIds"), doc.get("recipientCount")], [[], 1]);
   }
   for (const doc of await likeNotes()) {
     assert.equal(doc.get("actorId"), null);

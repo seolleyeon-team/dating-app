@@ -343,6 +343,13 @@ const DEFAULT_TEAM_PURGE_MAX_DOCS = 20_000;
 const DEFAULT_TEAM_PURGE_TIME_BUDGET_MS = 120_000;
 
 function isDueEmptyTeam(data: Record<string, unknown> | undefined, now: Date): boolean {
+  // FND-SCHED2-4: the scan selects by `status` alone. That is exact today —
+  // the account-deletion cleanup is the only writer of `status`, it marks a
+  // team only when its last accepted member left, and no writer can add a
+  // member to a team without a leader — but the purge wipes the roster, so
+  // "empty" is also checked on the document itself (scan page and the fresh
+  // read inside the transaction) instead of resting on that reasoning.
+  if (asStringList(data?.acceptedUserIds).length > 0) return false;
   return shouldPurgeEmptyEventTeam({
     status: data?.status,
     lifecycleStatus: data?.lifecycleStatus,

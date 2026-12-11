@@ -12,6 +12,8 @@ import {
   assertActiveAccountState,
   classifyAccountState,
   isActiveAccountData,
+  isEndedTimedSuspension,
+  withEndedSuspensionCleared,
 } from "./accountStatePolicy";
 import {
   CALLABLE_ACCOUNT_STATE_POLICY,
@@ -70,6 +72,50 @@ test("account states are told apart the way the data model writes them", () => {
   );
   // truthy look-alikes are not state
   assert.equal(classifyAccountState({ loginDisabled: "true", isWithdrawn: 1, isActive: null }), "active");
+});
+
+test("a time-bound suspension restricts until its end time and not after; nothing else ends by the clock", () => {
+  const END = Date.UTC(2027, 0, 10, 3, 0, 0);
+  const endsAt = { toMillis: () => END };
+  const timed = {
+    status: "suspended", loginDisabled: true, isActive: false,
+    moderationActionType: "temporary_suspension", suspensionEndsAt: endsAt,
+  };
+  assert.equal(classifyAccountState(timed, END - 1), "suspended");
+  assert.equal(classifyAccountState(timed, END), "active", "ended exactly at the end time");
+  assert.equal(isEndedTimedSuspension(timed, END - 1), false);
+  assert.equal(isEndedTimedSuspension(timed, END), true);
+  assert.equal(
+    classifyAccountState({ ...timed, moderationActionType: "investigation_restriction" }, END),
+    "active",
+  );
+  assert.equal(classifyAccountState({ ...timed, suspensionEndsAt: new Date(END) }, END + 1), "active");
+
+  // Fail closed: an end time on anything that is not exactly a timed suspension is ignored.
+  assert.equal(classifyAccountState({ ...timed, moderationActionType: "indefinite_suspension" }, END + 1), "suspended");
+  assert.equal(classifyAccountState({ ...timed, moderationActionType: undefined }, END + 1), "suspended");
+  assert.equal(classifyAccountState({ ...timed, suspensionEndsAt: "2020-01-01" }, END + 1), "suspended");
+  assert.equal(classifyAccountState({ ...timed, suspensionEndsAt: END }, END + 1), "suspended", "a bare number is not a timestamp");
+  assert.equal(classifyAccountState({ ...timed, suspensionEndsAt: { toMillis: () => Number.NaN } }, END + 1), "suspended");
+  assert.equal(classifyAccountState({ ...timed, status: "banned", moderationActionType: "permanent_ban" }, END + 1), "banned");
+  // Every other restriction on the document still counts after the end.
+  assert.equal(classifyAccountState({ ...timed, isWithdrawn: true }, END + 1), "withdrawn");
+  assert.equal(classifyAccountState({ ...timed, isBanned: true }, END + 1), "banned");
+  assert.equal(classifyAccountState({ ...timed, isSuspended: true }, END + 1), "suspended");
+  assert.equal(classifyAccountState({ ...timed, accountStatus: "suspended" }, END + 1), "suspended");
+
+  // The cleared view restores exactly the three fields the suspension wrote.
+  assert.equal(withEndedSuspensionCleared(timed, END - 1), timed, "untouched while in force");
+  assert.deepEqual(withEndedSuspensionCleared(timed, END), {
+    ...timed, status: "active", loginDisabled: false, isActive: true,
+  });
+  // The callable gates read the clock themselves.
+  const inForce = { ...timed, suspensionEndsAt: { toMillis: () => Date.now() + 60_000 } };
+  const over = { ...timed, suspensionEndsAt: { toMillis: () => Date.now() - 1 } };
+  assert.equal(isActiveAccountData(inForce), false);
+  assert.equal(isActiveAccountData(over), true);
+  assert.throws(() => assertActiveAccountState(inForce));
+  assert.doesNotThrow(() => assertActiveAccountState(over));
 });
 
 test("the refusal is permission-denied with a state detail and no moderation reason", () => {
@@ -151,6 +197,10 @@ const ACCOUNT_STATE_MODULE: Record<string, [file: string, marker: RegExp]> = {
   submitSafetyStampFollowUp: [
     "safetyStamp.ts",
     /export const submitSafetyStampFollowUp = onCall\([\s\S]{0,400}?await requireActiveAccount\(db\(\), uid\)/,
+  ],
+  prepareSafetyStampProximity: [
+    "safetyStampProximity.ts",
+    /export const prepareSafetyStampProximity = onCall\([\s\S]{0,400}?await requireActiveAccount\(db\(\), uid\)/,
   ],
 };
 

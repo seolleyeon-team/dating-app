@@ -7,28 +7,38 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../shared/utils/privacy_log_utils.dart';
 import '../utils/phone_hash_utils.dart';
+import 'block_edge_visibility.dart';
 
-/// 연락처 차단 결과
+/// 연락처 차단 결과.
+///
+/// AUD-05: every number here is known on the device. The server never says
+/// how many (or which) numbers belong to a registered account.
 class ContactBlockSyncResult {
   final int totalContacts;
   final int validPhoneCount;
   final int uniqueHashCount;
-  final int matchedUserCount;
-  final int newlyBlockedPairCount;
-  final int alreadyBlockedPairCount;
-  final int skippedSelfCount;
-  final int invalidHashCount;
+
+  /// Hashes the server accepted in this sync.
+  final int syncedHashCount;
 
   const ContactBlockSyncResult({
     required this.totalContacts,
     required this.validPhoneCount,
     required this.uniqueHashCount,
-    required this.matchedUserCount,
-    required this.newlyBlockedPairCount,
-    required this.alreadyBlockedPairCount,
-    required this.skippedSelfCount,
-    required this.invalidHashCount,
+    required this.syncedHashCount,
   });
+
+  /// More numbers on the device than one sync sends.
+  bool get isTruncated => syncedHashCount < uniqueHashCount;
+}
+
+/// A sync that the user can do nothing about except retry later.
+class ContactBlockSyncException implements Exception {
+  final String message;
+  const ContactBlockSyncException(this.message);
+
+  @override
+  String toString() => message;
 }
 
 /// Server truth for the Kakao friend avoidance surface: the user's own
@@ -105,43 +115,64 @@ class ContactBlockService {
     );
   }
 
+  /// The server refuses a longer `contactHashes` array as a whole.
+  static const int maxHashesPerCall = 1000;
+
+  /// One sync sends at most this many numbers (half of the daily allowance,
+  /// so a second sync on the same day still fits).
+  static const int maxHashesPerSync = 5000;
+
+  static const String quotaMessage = '오늘은 연락처를 더 동기화할 수 없어요. 내일 다시 시도해 주세요.';
+  static const String failureMessage = '연락처를 동기화하지 못했어요. 잠시 후 다시 시도해 주세요.';
+
+  /// Splits the hashes into the requests one sync sends. Sorted so that the
+  /// same contact list always produces the same requests.
+  @visibleForTesting
+  static List<List<String>> planSyncRequests(Iterable<String> uniqueHashes) {
+    final sorted = uniqueHashes.toSet().toList()..sort();
+    final capped = sorted.take(maxHashesPerSync).toList();
+    return [
+      for (var start = 0; start < capped.length; start += maxHashesPerCall)
+        capped.sublist(
+          start,
+          start + maxHashesPerCall > capped.length
+              ? capped.length
+              : start + maxHashesPerCall,
+        ),
+    ];
+  }
+
   /// 전체 동기화 흐름: 권한 확인 → 연락처 읽기 → 해시 → 서버 전송
   Future<ContactBlockSyncResult> syncContacts() async {
     final extracted = await _extractContactHashes();
-
-    if (extracted.uniqueHashes.isEmpty) {
-      return ContactBlockSyncResult(
-        totalContacts: extracted.totalContacts,
-        validPhoneCount: extracted.validPhoneCount,
-        uniqueHashCount: 0,
-        matchedUserCount: 0,
-        newlyBlockedPairCount: 0,
-        alreadyBlockedPairCount: 0,
-        skippedSelfCount: 0,
-        invalidHashCount: 0,
-      );
-    }
-
+    final requests = planSyncRequests(extracted.uniqueHashes);
     final callable = _functions.httpsCallable('syncContactBlocks');
-    final result = await callable.call<dynamic>({
-      'contactHashes': extracted.uniqueHashes,
-    });
 
-    final data = Map<String, dynamic>.from(
-      (result.data as Map?)?.cast<String, dynamic>() ?? {},
-    );
+    var synced = 0;
+    for (final hashes in requests) {
+      try {
+        final result = await callable.call<dynamic>({'contactHashes': hashes});
+        final data = (result.data as Map?)?.cast<String, dynamic>() ?? const {};
+        synced += (data['acceptedHashCount'] as num?)?.toInt() ?? 0;
+      } on FirebaseFunctionsException catch (e) {
+        debugPrint('[ContactBlock] sync ${PrivacyLogUtils.errorSummary(e)}');
+        if (e.code == 'resource-exhausted') {
+          // Whatever was sent before the daily allowance ran out is applied.
+          if (synced > 0) break;
+          throw const ContactBlockSyncException(quotaMessage);
+        }
+        if (e.code == 'failed-precondition' || e.code == 'permission-denied') {
+          throw ContactBlockSyncException(e.message ?? failureMessage);
+        }
+        throw const ContactBlockSyncException(failureMessage);
+      }
+    }
 
     return ContactBlockSyncResult(
       totalContacts: extracted.totalContacts,
       validPhoneCount: extracted.validPhoneCount,
       uniqueHashCount: extracted.uniqueHashes.length,
-      matchedUserCount: (data['matchedUserCount'] as num?)?.toInt() ?? 0,
-      newlyBlockedPairCount:
-          (data['newlyBlockedPairCount'] as num?)?.toInt() ?? 0,
-      alreadyBlockedPairCount:
-          (data['alreadyBlockedPairCount'] as num?)?.toInt() ?? 0,
-      skippedSelfCount: (data['skippedSelfCount'] as num?)?.toInt() ?? 0,
-      invalidHashCount: (data['invalidHashCount'] as num?)?.toInt() ?? 0,
+      syncedHashCount: synced,
     );
   }
 
@@ -175,8 +206,9 @@ class ContactBlockService {
     );
   }
 
-  /// 현재 사용자가 차단한(blocks) 상대 UID 세트를 가져온다.
-  /// 추천 필터링의 client-side defensive filter 용.
+  /// 현재 사용자가 직접 차단한(신고 차단) 상대 UID 세트를 가져온다.
+  /// 추천 필터링의 client-side defensive filter 용. 연락처 차단은 서버만
+  /// 알고 서버가 적용한다 (AUD-05).
   Future<Set<String>> getBlockedUserIds() async {
     final appUserId = FirebaseAuth.instance.currentUser?.uid;
     if (appUserId == null || appUserId.isEmpty) return {};
@@ -186,6 +218,7 @@ class ContactBlockService {
           .collection('blocks')
           .doc(appUserId)
           .collection('targets')
+          .where('source', whereIn: clientVisibleBlockSources)
           .get();
 
       return snap.docs.map((d) => d.id).toSet();

@@ -208,35 +208,59 @@ service cloud.firestore {
       );
     }
 
-    // RES-05: a sanctioned account keeps a valid ID token for up to an hour
-    // after the moderation decision. Likes (like / super_like), asks and the
-    // ask read-mark are direct Firestore writes, so the account state is read
-    // here from the caller's own users document on every such write — never
-    // from the token. This mirrors classifyAccountState
-    // (functions/src/accountStatePolicy.ts): anything but "active" is
-    // refused. Every field read below is server-owned (none is in a client
-    // create / update allowlist of users/{uid}).
+    // RES-05 / NEW-24 (FND-sanction-1/2): a sanctioned account keeps a valid
+    // ID token for up to an hour after the moderation decision (and after the
+    // deletion lock). Every direct Firestore write a suspended / banned /
+    // deletion-pending account must not perform therefore reads the account
+    // state from the caller's own users document — never from the token.
+    // This mirrors classifyAccountState (functions/src/accountStatePolicy.ts):
+    // anything but "active" is refused, and so is a caller whose users
+    // document no longer exists (deletion finished). Every field read below
+    // is server-owned (none is in a client create / update allowlist of
+    // users/{uid}).
     //
-    // Deliberately narrow: only the rules that call
-    // callerMayWriteDatingContent() are gated. The review partition is an
-    // isolated data plane whose fixtures carry loginDisabled by design, so a
-    // review session is exempt exactly as it is from the adult gate.
+    // ONE helper: callerAccountIsActive(). The chat gate
+    // (hasActiveChatAccount) is the same expression; it used to be a narrower
+    // list that let a "deleting" account keep writing. The complete list of
+    // client direct-write paths, and which of them is gated or deliberately
+    // open (withdrawal, appeal / support, personal-data rights), is
+    // rules_tests/DIRECT_WRITE_INVENTORY.md.
+    //
+    // Time-bound suspensions: Rules read the STORED status only and never
+    // compare an end time with request.time. A suspension whose end has
+    // passed stays refused until the server flips users/{uid} back to
+    // active (fail-closed); the server owns that transition.
+    //
+    // The review partition is an isolated data plane whose fixtures carry
+    // loginDisabled by design, so callerMayWriteDatingContent() exempts a
+    // review session exactly as the adult gate does. Chat rules keep calling
+    // hasActiveChatAccount() directly, with no exemption, as before.
+    //
+    // Cost (this helper runs on every gated write, chat included): the status
+    // list is one pattern instead of a nine-element list per status field,
+    // and the alias / legacy flags that have no writer in the current source
+    // (accountStatus, isBanned, isSuspended, isDeleted) are only looked at
+    // when the document carries one of them. The result is the same.
     function accountStatusIsRestricted(value) {
       return value is string &&
-          ['banned', 'suspended', 'blocked', 'withdrawn', 'deleting', 'deleted',
-            'restricted_rejoin', 'disabled', 'inactive']
-            .hasAny([value.trim().lower()]);
+          value.trim().lower().matches(
+            '^(banned|suspended|blocked|withdrawn|deleting|deleted|restricted_rejoin|disabled|inactive)$');
     }
 
     function accountDataIsActive(data) {
       return !accountStatusIsRestricted(data.get('status', null)) &&
-          !accountStatusIsRestricted(data.get('accountStatus', null)) &&
-          data.get('isBanned', false) != true &&
-          data.get('isSuspended', false) != true &&
-          data.get('isWithdrawn', false) != true &&
-          data.get('isDeleted', false) != true &&
           data.get('loginDisabled', false) != true &&
-          data.get('isActive', true) != false;
+          data.get('isActive', true) != false &&
+          data.get('isWithdrawn', false) != true &&
+          (
+            !data.keys().hasAny(['accountStatus', 'isBanned', 'isSuspended', 'isDeleted']) ||
+            (
+              !accountStatusIsRestricted(data.get('accountStatus', null)) &&
+              data.get('isBanned', false) != true &&
+              data.get('isSuspended', false) != true &&
+              data.get('isDeleted', false) != true
+            )
+          );
     }
 
     function callerAccountIsActive() {
@@ -360,6 +384,43 @@ service cloud.firestore {
     function bambooCommentCounterUpdateOk() {
       return intFieldUnchangedOrDeltaOne('likeCount') &&
         nonNegativeIntField('likeCount');
+    }
+
+    // FND-MOD2-2: a removed Bamboo document — deleted by its author, by the
+    // account-deletion pipeline or hidden by a moderation decision — is not
+    // client-readable. The three cases are deliberately indistinguishable
+    // here: a reader who holds a post id must not learn that its anonymous
+    // author was sanctioned rather than that the post was deleted.
+    //
+    //   get   evaluated against the stored document. A missing document stays
+    //         "not found" (resource == null), as before; a legacy document
+    //         without isDeleted stays readable.
+    //   list  the Rules engine evaluates a query against its constraints, so
+    //         the query itself must carry where('isDeleted', '==', false).
+    //         Every Bamboo list query of every shipped client build has
+    //         carried it since the first Bamboo release; a query without it
+    //         (for example where('moderationHidden', '==', true), which used
+    //         to enumerate every hidden post) is refused as a whole.
+    function bambooDocVisible() {
+      return resource == null || (
+        resource.data.get('isDeleted', false) != true &&
+        resource.data.get('moderationHidden', false) != true
+      );
+    }
+
+    // FND-HIDE-2: a comment is only as visible as its post. Hiding or deleting
+    // a post writes the post document only (other people's comments under it
+    // are not rewritten), so the comment rules read the parent: under a post
+    // that is hidden, deleted or missing, no comment can be listed, read by
+    // id or reacted to — with the same refusal for a comment id that exists
+    // there and one that does not. One extra document read per request (a
+    // query evaluates it once: the path does not depend on the documents
+    // listed). No collection-group rule over `comments` exists, so there is
+    // no way around the parent.
+    function bambooPostVisibleAt(postPath) {
+      return exists(postPath) &&
+        get(postPath).data.get('isDeleted', false) != true &&
+        get(postPath).data.get('moderationHidden', false) != true;
     }
 
     // P0-3: the production comment likeCount was only ±1-gated, so anyone could
@@ -493,14 +554,6 @@ service cloud.firestore {
     function studentEmailBindingNamesTarget(kakaoUserId) {
       return exists(studentEmailBindingPath()) &&
           get(studentEmailBindingPath()).data.get('appUserId', null) == kakaoUserId;
-    }
-
-    function doesNotSelfAssertStudentVerification(data) {
-      return (!data.keys().hasAny(['isStudentVerified']) ||
-              data.isStudentVerified != true) &&
-          (!data.keys().hasAny(['studentEmail']) ||
-              data.studentEmail == null ||
-              data.studentEmail == "");
     }
 
     function isUserDocOwner(kakaoUserId) {
@@ -750,11 +803,6 @@ service cloud.firestore {
         : null;
     }
 
-    function campusLifeZonesCreateOk(data) {
-      return onboardingCampusLifeZones(data) == null ||
-          campusLifeZonesValueOk(onboardingCampusLifeZones(data));
-    }
-
     function campusLifeZonesUpdateOk() {
       return onboardingCampusLifeZones(request.resource.data) == null ||
           onboardingCampusLifeZones(request.resource.data) ==
@@ -861,19 +909,15 @@ service cloud.firestore {
     // is server-owned for these fields, so a suspended user cannot turn this
     // gate back on from the app.
     //
-    // RES-18: the users document expression is built once and its data handed
-    // to chatAccountDataIsActive; it used to be spelled out four times.
-    function chatAccountDataIsActive(data) {
-      return data.get('loginDisabled', false) != true &&
-          data.get('isActive', true) != false &&
-          !['banned', 'blocked', 'deleted', 'suspended', 'withdrawn']
-            .hasAny([data.get('status', 'active')]);
-    }
-
+    // RES-18: the users document expression is built once per request; it
+    // used to be spelled out four times.
+    //
+    // NEW-24: the predicate is the one account-state helper
+    // (callerAccountIsActive → accountDataIsActive). The former chat-only
+    // list did not know "deleting", "restricted_rejoin", "disabled",
+    // "inactive", the accountStatus alias or the legacy flags.
     function hasActiveChatAccount() {
-      return isSignedIn() &&
-          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          chatAccountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+      return callerAccountIsActive();
     }
 
     function isChatRoomParticipant() {
@@ -1391,69 +1435,47 @@ service cloud.firestore {
         ]);
     }
 
+    // NEW-24: what an account that is not in good standing may still change
+    // on its own users document — its personal-data choices (consent
+    // withdrawal, privacy and notification preferences). Everything else on
+    // the document is profile content or account bootstrap.
+    function restrictedAccountOwnDocUpdateOnly() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'legalConsents',
+        'privacySettings',
+        'privacySettingsUpdatedAt',
+        'notificationSettings',
+        'notificationSettingsUpdatedAt',
+        'updatedAt'
+      ]);
+    }
+
     match /users/{kakaoUserId} {
       // PRIVATE_OWNER_ONLY (+ Admin SDK). Cross-user reads must use
       // publicProfiles/{uid}. Collection list stays denied.
       allow get: if isSelf(kakaoUserId);
       allow list: if false;
 
-      // Account creation is SERVER-OWNED (terms-gate-contract §8, F8).
-      // The email-verified create branch was REMOVED: it was gated only on a
-      // verified Yonsei email claim with NO doc-id<->uid binding, so any
-      // temporary email-link session could mint users/{ARBITRARY_ID} with
-      // isStudentVerified:true — a second account-creation path that bypasses
-      // completePrimaryStudentEmailAuth and the terms gate entirely.
-      // Both real flows create the document with the Admin SDK before any
-      // client write: createFirebaseCustomToken builds the legacy Kakao shell
-      // (and legacy sendStudentVerificationEmail refuses to send unless
-      // users/{uid}.kakaoUserId == uid already exists), and
-      // buildPrimaryAuthNewUserShell writes the new-flow shell. The email-link
+      // Account creation is SERVER-OWNED (terms-gate-contract §8, F8) and,
+      // since FND-HIDE-3, there is no client create at all.
+      //
+      // A create rule cannot be account-state gated: there is no document to
+      // read the state from. The Kakao-session branch that used to be here
+      // let a still-valid ID token of an account that had just been deleted
+      // (withdrawal, or deletion while sanctioned) write a fresh
+      // users/{uid} shell — a document without the deletion lock, without the
+      // sanction and with client-chosen consent / onboarding fields.
+      //
+      // No session can exist without the document: every path that mints an
+      // app session writes or requires users/{uid} with the Admin SDK first —
+      // createFirebaseCustomToken builds the Kakao shell (since 2026-05),
+      // completePrimaryStudentEmailAuth writes buildPrimaryAuthNewUserShell in
+      // the transaction that binds the mailbox, completeStudentEmailLink and
+      // playReviewSignIn refuse when the document is missing. Every released
+      // client that still calls upsertKakaoUser reads the document first and
+      // sends an UPDATE when it exists, which it always does. The email-link
       // session only ever needs the UPDATE branch below.
-      allow create: if onboardingAvatarPhotoFieldsAbsent(request.resource.data) &&
-          campusLifeZonesCreateOk(request.resource.data) &&
-          (
-            (
-              // Kakao-bridged app session creating its own shell document.
-              // It may not assert student verification for itself.
-              isSelf(kakaoUserId) &&
-              doesNotSelfAssertStudentVerification(request.resource.data) &&
-              usersDocKakaoIdOk(request.resource.data, kakaoUserId) &&
-              (!request.resource.data.keys().hasAny(['profileImageUrl']) ||
-                request.resource.data.profileImageUrl == null ||
-                request.resource.data.profileImageUrl == "") &&
-              request.resource.data.keys().hasOnly([
-                'kakaoUserId',
-                'nickname',
-                'profileImageUrl',
-                'email',
-                'createdAt',
-                'lastLoginAt',
-                'lastActivePlatform',
-                'lastActivePlatformUpdatedAt',
-                'onboarding',
-                'onboardingUpdatedAt',
-                'profileImageMode',
-                'initialSetupComplete',
-                'initialSetupCompletedAt',
-                'onboardingCompletedAt',
-                'idealType',
-                'idealTypeUpdatedAt',
-                'updatedAt',
-                'hasSeenTutorial',
-                'isStudentVerified',
-                'studentEmail',
-                'studentVerifiedAt',
-                'verifiedAt',
-                'legalConsents',
-                'privacySettings',
-                'privacySettingsUpdatedAt',
-                'notificationSettings',
-                'notificationSettingsUpdatedAt',
-                'preferenceVector'
-              ])
-            )
-          );
-
+      allow create: if false;
 
       allow update: if onboardingAvatarPhotoFieldsUnchanged() &&
         reviewAuthorityFieldsUnchanged() && (
@@ -1549,7 +1571,13 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           )
         ) &&
         // Zone hardening: applies to every branch above.
-        campusLifeZonesUpdateOk();
+        campusLifeZonesUpdateOk() &&
+        // NEW-24: the state is on this very document, so the gate reads
+        // nothing else. A suspended / banned / deletion-pending account can
+        // no longer edit its profile (what other users see) or verify a
+        // mailbox; it keeps its personal-data choices.
+        (isPlayReviewSession() || accountDataIsActive(resource.data) ||
+          restrictedAccountOwnDocUpdateOnly());
 
       // ---------------------------------------------------------------------
       // Device tokens
@@ -1562,12 +1590,21 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
       match /deviceTokens/{token} {
         allow get, list: if isSelf(kakaoUserId);
 
+        // NEW-24: registering a device for push is part of using the
+        // service. A suspended / banned / deletion-pending account (and a
+        // caller whose users document is already gone) cannot add or refresh
+        // a token, so a still-valid ID token cannot re-create documents under
+        // a deleted account. Last: a refused write reads nothing.
         allow create, update: if isSelf(kakaoUserId) &&
           request.resource.data.userId is string &&
           request.resource.data.userId == kakaoUserId &&
           request.resource.data.token is string &&
-          request.resource.data.token == token;
+          request.resource.data.token == token &&
+          callerMayWriteDatingContent();
 
+        // Deliberately open in every account state: removing one's own device
+        // token is the sign-out cleanup (including the forced sign-out of a
+        // restricted account) and only ever removes personal data.
         allow delete: if isSelf(kakaoUserId);
       }
 
@@ -1579,6 +1616,9 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
       // 누구나 남의 알림함을 읽고 지울 수 있었고 임의 사용자에게 알림을
       // 꽂아넣을 수 있었다(스팸·피싱 문구 삽입).
       // 서버는 Admin SDK 로 쓰기 때문에 규칙을 우회하므로 영향이 없다.
+      // NEW-24: the update below is deliberately not account-state gated: the
+      // read flag of one's own notification is private state no other user
+      // observes.
       match /notifications/{notificationId} {
         allow get, list: if isSelf(kakaoUserId);
 
@@ -1617,9 +1657,12 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
       // Contact blocked hashes (contact blocking - writes only through server-side callable)
       // users/{kakaoUserId}/contactBlockedHashes/{phoneHash}
       // ---------------------------------------------------------------------
+      // Server-only: the hashes are written by the syncContactBlocks callable
+      // (Admin SDK) and read by the server when it filters candidates. No
+      // client build has ever read this collection, and the owner's own read
+      // would hand back the keyed hashes of their whole address book.
       match /contactBlockedHashes/{phoneHash} {
-        allow get, list: if request.auth != null &&
-          request.auth.uid == kakaoUserId;
+        allow get, list: if false;
         allow create, update, delete: if false;
       }
 
@@ -1675,6 +1718,37 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     // sanctionIdentityRegistry.ts). Admin SDK only: no client — owner,
     // operator or review session — may read, list or write an entry.
     match /sanctionIdentityRegistry/{entryId} {
+      allow read, write: if false;
+    }
+
+    // Safety lifecycle (doc 09 §2.1). Identity anchors, sanctions, appeals,
+    // carried-over block edges and the operator retention-review queue are
+    // written and read by the Admin SDK only. No client session of any kind
+    // (owner, reporter, reported, operator claim, review session) may get,
+    // list, query or write them; appeals and status go through callables.
+    // Stated explicitly: the default deny is not documentation.
+    match /safetyIdentities/{identityId} {
+      allow read, write: if false;
+    }
+    match /safetySanctions/{sanctionId} {
+      allow read, write: if false;
+    }
+    match /safetyAppeals/{appealId} {
+      allow read, write: if false;
+    }
+    match /safetyBlockCarryovers/{identityId} {
+      allow read, write: if false;
+      match /edges/{edgeId} {
+        allow read, write: if false;
+      }
+    }
+    match /safetyRetentionReviews/{reviewId} {
+      allow read, write: if false;
+    }
+    // FND-SAFE-2: appeal tickets (document id = hash of the ticket). Issued
+    // and redeemed by callables only; a readable ticket document would say
+    // which identity is sanctioned.
+    match /safetyAppealTickets/{ticketId} {
       allow read, write: if false;
     }
 
@@ -1756,13 +1830,18 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
 
     match /recEvents/{userId} {
       allow read: if isSelf(userId) && !isPlayReviewSession();
-      allow create, update: if isSelf(userId) && !isPlayReviewSession();
+      // NEW-24: recommendation signals are ordinary participation. A
+      // restricted account cannot produce them, and a caller whose account
+      // was deleted cannot re-create recEvents the deletion just purged.
+      allow create, update: if isSelf(userId) && !isPlayReviewSession() &&
+        callerAccountIsActive();
       allow delete: if false;
 
       match /events/{eventId} {
         allow read: if isSelf(userId) && !isPlayReviewSession();
         allow create: if isSelf(userId) && !isPlayReviewSession() &&
-          isValidRecEventCreate(userId);
+          isValidRecEventCreate(userId) &&
+          callerAccountIsActive();
         allow update, delete: if false;
       }
     }
@@ -2097,6 +2176,14 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           promiseUpdateDateTimeOk() &&
           promiseStatusTransitionOk(roomId);
         allow delete: if false;
+
+        // Server-only (functions/src/safetyStampProximity.ts): the per-promise
+        // proximity secret of the arrival stamp. A participant who could read
+        // it could prove a meeting that did not happen. Admin SDK only; stated
+        // explicitly so the promise rules above can never be taken to cover it.
+        match /safetyStampState/{docId} {
+          allow read, write: if false;
+        }
       }
     }
 
@@ -2234,6 +2321,14 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         allow get, list: if isBlindMeetingParticipant(meetingId);
         allow create, update, delete: if false;
       }
+
+      // Per-meeting proximity state of the arrival stamp (beacon secret and
+      // presence). A participant who could read it could prove a meeting
+      // that did not happen. Admin SDK only; stated explicitly so no
+      // participant rule of this meeting can ever be taken to cover it.
+      match /safetyStampState/{docId} {
+        allow read, write: if false;
+      }
     }
 
     // 대체 참가 제안: 제안받은 본인만 조회
@@ -2370,7 +2465,9 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           isCanonicalAppSession() &&
           analyticsEnvelopeOk(request.resource.data) &&
           request.resource.data.event.matches('^blind_meeting_[a-z0-9_]+$') &&
-          blindMeetingAnalyticsParamsOk(request.resource.data.params);
+          blindMeetingAnalyticsParamsOk(request.resource.data.params) &&
+          // NEW-24: meeting telemetry belongs to an account in good standing.
+          callerAccountIsActive();
       allow read, update, delete: if false;
     }
 
@@ -2446,7 +2543,9 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           isCanonicalAppSession() &&
           analyticsEnvelopeOk(request.resource.data) &&
           request.resource.data.event.matches('^(meeting_icebreaker|meeting_roulette|meeting_game|bomb_timer)_[a-z0-9_]+$') &&
-          meetingIcebreakerAnalyticsParamsOk(request.resource.data.params);
+          meetingIcebreakerAnalyticsParamsOk(request.resource.data.params) &&
+          // NEW-24: meeting telemetry belongs to an account in good standing.
+          callerAccountIsActive();
       allow read, update, delete: if false;
     }
 
@@ -2483,8 +2582,14 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     // 좋아요 문서 id 는 누른 사람의 uid 다. 그래서 본인만 get 할 수 있고 list 는
     // 막는다. 남의 uid 를 알고 있어도 그 사람이 좋아요를 눌렀는지 시험할 수
     // 없다 — 거부 응답은 문서 존재 여부와 무관하다.
+    //
+    // NEW-24 (FND-sanction-1/2): a Bamboo like is gated by the account state
+    // on the parent's counter update. A like document can only appear or
+    // disappear together with that update (likeParentMoves), so the one check
+    // covers like, unlike and their counters with a single users read per
+    // commit. Removed content takes no reactions.
     match /bamboo_posts/{postId} {
-      allow get: if isSignedIn() && !isPlayReviewSession() &&
+      allow get: if isSignedIn() && !isPlayReviewSession() && bambooDocVisible() &&
         noPublicBambooIdentity();
       allow list: if false;
       allow create, delete: if false;
@@ -2495,9 +2600,11 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'likeCount', 'score7d', 'updatedAt'
         ]) &&
         bambooFieldChanged('likeCount') &&
+        bambooDocVisible() &&
         bambooPostCounterUpdateOk() &&
         bambooLikeCountBound(postId) &&
-        bambooScore7dMovesWithCounters();
+        bambooScore7dMovesWithCounters() &&
+        callerAccountIsActive();
 
       match /likes/{userId} {
         allow get: if isSelf(userId) && !isPlayReviewSession();
@@ -2516,6 +2623,7 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
 
       match /comments/{commentId} {
         allow get: if isSignedIn() && !isPlayReviewSession() &&
+          bambooPostVisibleAt(prodBambooPostPath(postId)) && bambooDocVisible() &&
           noPublicBambooIdentity();
         allow list: if false;
         allow create, delete: if false;
@@ -2526,8 +2634,11 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'likeCount', 'updatedAt'
           ]) &&
           bambooFieldChanged('likeCount') &&
+          bambooDocVisible() &&
+          bambooPostVisibleAt(prodBambooPostPath(postId)) &&
           bambooCommentCounterUpdateOk() &&
-          bambooCommentLikeCountBound(postId, commentId);
+          bambooCommentLikeCountBound(postId, commentId) &&
+          callerAccountIsActive();
 
         match /likes/{userId} {
           allow get: if isSelf(userId) && !isPlayReviewSession();
@@ -2584,13 +2695,14 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     // The same anonymity contract applies: no author field, owner only in the
     // review mappings, likes readable only by the liker.
     match /playReviewBambooPosts/{postId} {
-      allow get: if isPlayReviewSession() &&
+      allow get: if isPlayReviewSession() && bambooDocVisible() &&
         noPublicBambooIdentity();
       allow list: if false;
       allow create, delete: if false;
 
       allow update: if
         isPlayReviewSession() &&
+        bambooDocVisible() &&
         resource.data.dataPartition == 'play_review' &&
         request.resource.data.dataPartition == 'play_review' &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -2620,12 +2732,15 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
 
       match /comments/{commentId} {
         allow get: if isPlayReviewSession() &&
+          bambooPostVisibleAt(reviewBambooPostPath(postId)) && bambooDocVisible() &&
           noPublicBambooIdentity();
         allow list: if false;
         allow create, delete: if false;
 
         allow update: if
           isPlayReviewSession() &&
+          bambooDocVisible() &&
+          bambooPostVisibleAt(reviewBambooPostPath(postId)) &&
           resource.data.dataPartition == 'play_review' &&
           request.resource.data.dataPartition == 'play_review' &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -2715,15 +2830,20 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     // syncContactBlocks). A block must exist in both directions, and a client
     // can only ever write its own side, so client writes are denied here.
     // Reads stay open to the owner for defensive filtering in the feed.
+    //
+    // NEW-24: removing one's own block edge re-opens contact, so it is a
+    // contact write. A suspended / banned / deletion-pending account cannot
+    // remove its edges (they are also what the safety lifecycle carries over
+    // when the account withdraws).
     match /blocks/{viewerUid} {
       allow read: if isSelf(viewerUid);
       allow create, update: if false;
-      allow delete: if isSelf(viewerUid);
+      allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent();
 
       match /targets/{targetUid} {
         allow read: if isSelf(viewerUid);
         allow create, update: if false;
-        allow delete: if isSelf(viewerUid);
+        allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent();
       }
     }
 
@@ -2749,11 +2869,20 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     }
     match /moderation_content_hide_jobs/{jobId} {
       allow read, write: if false;
+      // FND-MOD2-2: one record per hidden document (path, time, prior state).
+      // The public document itself carries no time and no report reference.
+      match /items/{itemId} {
+        allow read, write: if false;
+      }
     }
 
     // 이전: read/update/delete 가 모두 `if true`.
     // 본인이 낸 문의는 본인이 볼 수 있어야 하므로 소유자 스코프 read 만 남긴다.
     // 상태 변경과 삭제는 서버 전용이다.
+    //
+    // NEW-24: deliberately NOT account-state gated. Support and the appeal of
+    // a sanction must stay reachable for a suspended, banned or withdrawing
+    // account (owner policy: appeal allowed, permitted support stays open).
     match /app_issue_reports/{reportId} {
       allow create: if
         isSignedIn() && !isPlayReviewSession() &&
@@ -2778,6 +2907,7 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     }
 
     // 이전: read/update/delete 가 모두 `if true`.
+    // NEW-24: deliberately NOT account-state gated (see app_issue_reports).
     match /app_inquiries/{inquiryId} {
       allow create: if
         isSignedIn() && !isPlayReviewSession() &&
@@ -2926,10 +3056,11 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         request.resource.data.toUserId.size() > 0 &&
         request.resource.data.action is string &&
         request.resource.data.source is string &&
-        // RES-05: a suspended / banned / withdrawn account cannot like.
-        // nope / view / message are deliberately left as they were.
-        (!(request.resource.data.action in ['like', 'super_like']) ||
-          callerMayWriteDatingContent()) &&
+        // RES-05 / NEW-24: a suspended / banned / withdrawn account records
+        // no interaction at all. RES-05 gated like / super_like only; nope,
+        // view and message are participation too (they feed matching and the
+        // recommender) and are gated the same way now.
+        callerMayWriteDatingContent() &&
         interactionPartitionIsValid() &&
         !callerBlockedWith(request.resource.data.toUserId) &&
         interactionCreateSchemaOk() &&
@@ -2947,8 +3078,11 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     match /matches/{matchId} {
       allow read: if isMatchParticipant(resource.data);
       allow create: if false;
+      // NEW-24: ending a match changes what the other user sees; a
+      // restricted account's relationships are closed by the server only.
       allow update: if isMatchParticipant(resource.data) &&
-        matchStatusOnlyMovesToUnmatched();
+        matchStatusOnlyMovesToUnmatched() &&
+        callerMayWriteDatingContent();
       allow delete: if false;
     }
 

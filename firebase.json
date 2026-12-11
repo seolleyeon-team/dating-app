@@ -41,6 +41,9 @@
   "hosting": {
     "site": "seolleyeon-final",
     "public": "public",
+    "predeploy": [
+      "node scripts/check_policy_pages_publishable.mjs --deploy"
+    ],
     "ignore": [
       "firebase.json",
       "**/node_modules/**"

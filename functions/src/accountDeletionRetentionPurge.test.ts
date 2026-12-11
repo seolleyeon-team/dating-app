@@ -5,11 +5,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
-  purgeExpiredSanctionIdentityBatches,
   RETENTION_PURGE_STAGE_ORDER,
   RetentionPurgeStageError,
   runAccountDeletionRetentionPurgeStages,
-  SANCTION_IDENTITY_PURGE_MAX_BATCHES,
+  SAFETY_RETENTION_BUDGET_MS,
 } from "./accountDeletionRetentionPurge";
 
 /**
@@ -37,12 +36,12 @@ test("a failing messages stage does not prevent the teams and avatar media stage
       ran.push("avatarMedia");
       return { scanned: 3, authMissing: 0, purged: 0, errors: 0 };
     },
-    sanctionIdentities: async () => {
-      ran.push("sanctionIdentities");
+    safetyRetention: async () => {
+      ran.push("safetyRetention");
       return { deleted: 0 };
     },
   });
-  assert.deepEqual(ran, ["messages", "teams", "avatarMedia", "sanctionIdentities"]);
+  assert.deepEqual(ran, ["messages", "teams", "avatarMedia", "safetyRetention"]);
   assert.deepEqual(summary.failedStages, ["messages"]);
   assert.equal(summary.outcomes.length, 4);
   assert.equal(summary.outcomes[2].status, "ok");
@@ -55,7 +54,7 @@ test("every stage runs in the documented order and a clean run reports no failed
     messages: async () => (ran.push("messages"), { purged: 1 }),
     teams: async () => (ran.push("teams"), { purged: 2 }),
     avatarMedia: async () => (ran.push("avatarMedia"), { purged: 0 }),
-    sanctionIdentities: async () => (ran.push("sanctionIdentities"), { deleted: 0 }),
+    safetyRetention: async () => (ran.push("safetyRetention"), { deleted: 0 }),
   });
   assert.deepEqual(ran, [...RETENTION_PURGE_STAGE_ORDER]);
   assert.deepEqual(summary.failedStages, []);
@@ -74,7 +73,7 @@ test("multiple failing stages are all recorded and the avatar stage still runs l
       throw new Error("teams down");
     },
     avatarMedia: async () => ({ purged: 0 }),
-    sanctionIdentities: async () => ({ deleted: 0 }),
+    safetyRetention: async () => ({ deleted: 0 }),
   });
   assert.deepEqual(summary.failedStages, ["messages", "teams"]);
   const error = new RetentionPurgeStageError(summary.failedStages);
@@ -103,7 +102,7 @@ test("rerun after a partial failure retries every stage and an already-converged
       }
       return { purged: purged.length };
     },
-    sanctionIdentities: async () => ({ deleted: 0 }),
+    safetyRetention: async () => ({ deleted: 0 }),
   };
   const first = await runAccountDeletionRetentionPurgeStages(stages);
   assert.deepEqual(first.failedStages, ["messages"]);
@@ -126,14 +125,14 @@ test("an avatar media stage failure is isolated to that stage and surfaced", asy
     avatarMedia: async () => {
       throw new Error("storage unavailable");
     },
-    sanctionIdentities: async () => ({ deleted: 2 }),
+    safetyRetention: async () => ({ deleted: 2 }),
   });
   assert.deepEqual(summary.failedStages, ["avatarMedia"]);
   assert.equal(summary.outcomes[0].status, "ok");
   assert.equal(summary.outcomes[1].status, "ok");
   // The stage behind the failing one still ran.
   assert.deepEqual(summary.outcomes[3], {
-    stage: "sanctionIdentities",
+    stage: "safetyRetention",
     status: "ok",
     result: { deleted: 2 },
   });
@@ -144,37 +143,24 @@ test("a failing sanction identity stage is isolated and surfaced like any other"
     messages: async () => ({ purged: 1 }),
     teams: async () => ({ purged: 1 }),
     avatarMedia: async () => ({ purged: 1 }),
-    sanctionIdentities: async () => {
+    safetyRetention: async () => {
       throw new Error("registry unavailable");
     },
   });
-  assert.deepEqual(summary.failedStages, ["sanctionIdentities"]);
+  assert.deepEqual(summary.failedStages, ["safetyRetention"]);
   assert.deepEqual(
     summary.outcomes.slice(0, 3).map((outcome) => outcome.status),
     ["ok", "ok", "ok"],
   );
 });
 
-test("the sanction identity purge runs bounded batches and stops when a batch is not full", async () => {
-  const limits: number[] = [];
-  const drained = await purgeExpiredSanctionIdentityBatches(async (limit) => {
-    limits.push(limit);
-    return limits.length < 3 ? limit : 7;
-  });
-  assert.deepEqual(drained, { deleted: 807, batches: 3, exhausted: true });
-  assert.ok(limits.every((limit) => limit === 400));
-
-  let calls = 0;
-  const capped = await purgeExpiredSanctionIdentityBatches(async (limit) => {
-    calls += 1;
-    return limit;
-  });
-  assert.equal(calls, SANCTION_IDENTITY_PURGE_MAX_BATCHES, "a backlog cannot keep the run going forever");
-  assert.equal(capped.exhausted, false);
-  assert.equal(capped.deleted, 400 * SANCTION_IDENTITY_PURGE_MAX_BATCHES);
-
-  const empty = await purgeExpiredSanctionIdentityBatches(async () => 0);
-  assert.deepEqual(empty, { deleted: 0, batches: 1, exhausted: true });
+test("the safety retention stage runs under a wall-clock budget that fits the schedule", () => {
+  // The stage itself (paging, budget, checkpoint, double run) is exercised
+  // against the emulator in safety/retentionEngine.emulator-test.ts; here the
+  // budget handed to it must leave room for the other stages (teams 120 s,
+  // avatar media 240 s) inside the 540 s schedule timeout.
+  assert.ok(SAFETY_RETENTION_BUDGET_MS > 0);
+  assert.ok(SAFETY_RETENTION_BUDGET_MS + 120_000 + 240_000 <= 540_000 - 30_000);
 });
 
 test("RES-07: the schedule declares its timeout, the sanction secret and unwindowed stages", () => {
@@ -188,5 +174,8 @@ test("RES-07: the schedule declares its timeout, the sanction secret and unwindo
   assert.match(schedule, /maxInstances: 1/);
   // No fixed first-N window is passed to the team purge any more.
   assert.match(schedule, /teams: \(\) => purgeEmptyEventTeams\(firestore\)/);
-  assert.match(schedule, /purgeExpiredSanctionIdentities\(firestore, \{ limit \}\)/);
+  assert.match(
+    schedule,
+    /safetyRetention: \(\) =>\s*runSafetyRetention\(firestore, \{ budgetMs: SAFETY_RETENTION_BUDGET_MS \}\)/,
+  );
 });

@@ -14,6 +14,11 @@ class RouteNames {
   static const String studentVerification = '/student-verification';
   static const String playReviewAccess = '/play-review-access';
 
+  /// A sanctioned account, or a sign-in / registration refused for a
+  /// sanction. The appeal ticket of a refusal travels in the route ARGUMENTS
+  /// only (memory), never in this name.
+  static const String accountSanction = '/account-sanction';
+
   /// Post-auth Kakao friend connection (아는 사람 추천 차단). Not a login.
   static const String kakaoFriendConnect = '/kakao-friend-connect';
 

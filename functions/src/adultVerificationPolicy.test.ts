@@ -76,10 +76,24 @@ test("contact avoidance uses KG Inicis verification hashes, not Kakao phone data
     contactStart,
   );
   const contactCallable = indexSrc.slice(contactStart, contactEnd);
+  const contactModule = readFileSync(
+    resolve(__dirname, "../src/contactBlocks.ts"),
+    "utf8",
+  );
 
-  assert.match(contactCallable, /collection\(VERIFIED_PHONE_HASH_INDEX\)/);
-  assert.match(contactCallable, /markContactHashMatchedToUsers\(/);
-  assert.match(indexSrc, /matchSource: "kg_inicis_verified_phone"/);
+  // AUD-05: matching lives in contactBlocks.ts and still reads only the
+  // KG Inicis verified-phone index.
+  assert.match(contactCallable, /runContactBlockSync\(/);
+  assert.match(indexSrc, /const VERIFIED_PHONE_HASH_INDEX = VERIFIED_PHONE_HASH_INDEX_COLLECTION;/);
+  assert.match(contactModule, /VERIFIED_PHONE_HASH_INDEX_COLLECTION = "verifiedPhoneHashIndex"/);
+  assert.match(contactModule, /\.collection\(VERIFIED_PHONE_HASH_INDEX_COLLECTION\)/);
+  // AUD-05: no match result is written where the caller can read it, and none
+  // is returned.
+  assert.doesNotMatch(indexSrc, /matchedUserIds|isMatchedToAppUser|matchSource|markContactHashMatchedToUsers/);
+  for (const source of [contactCallable, contactModule]) {
+    assert.doesNotMatch(source, /matchedUserIds|isMatchedToAppUser|matchSource/);
+    assert.doesNotMatch(source, /matchedUserCount|newlyBlockedPairCount|alreadyBlockedPairCount/);
+  }
   assert.doesNotMatch(contactCallable, /phoneHashIndex/);
   assert.doesNotMatch(indexSrc, /saveUserPhoneHash/);
 });

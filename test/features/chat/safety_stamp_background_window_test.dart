@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:seolleyeon/features/chat/models/safety_stamp_verification.dart';
+import 'package:seolleyeon/features/chat/services/safety_stamp_ble_transport.dart';
 import 'package:seolleyeon/features/chat/services/safety_stamp_verification_service.dart';
 import 'package:seolleyeon/features/chat/utils/safety_stamp_background_window.dart';
 
@@ -41,11 +42,19 @@ class _Device {
     service = SafetyStampVerificationService(
       transport: transport,
       presence: presence,
+      beaconSource: server.sourceFor(userId),
       captureLocation: () async => fakeLocationFix(),
     );
   }
 
   static const promiseId = 'promise-1';
+  static const roomId = 'room-1';
+
+  /// Stands in for the server: the two users are each other's counterpart.
+  static final FakeBeaconServer server = FakeBeaconServer(const {
+    'user-a': 'a',
+    'user-b': 'b',
+  });
 
   final _Clock clock;
   final String userId;
@@ -56,6 +65,7 @@ class _Device {
 
   Future<bool> openScreen({DateTime? promiseTime, bool withTime = true}) =>
       service.startPresence(
+        roomId: roomId,
         promiseId: promiseId,
         currentUserId: userId,
         promiseTime: withTime ? (promiseTime ?? _promise) : null,
@@ -88,9 +98,9 @@ class _Device {
     unawaited(
       service
           .verifyNearbyAndCaptureLocation(
+            roomId: roomId,
             promiseId: promiseId,
             currentUserId: userId,
-            partnerUserId: partnerId,
             promiseTime: _promise,
           )
           .then<void>((value) => result = value),
@@ -288,11 +298,7 @@ void main() {
       // The time arrives later (room snapshot) while in the foreground.
       a.foreground();
       await tester.pump();
-      a.service.updatePresenceSchedule(
-        promiseId: _Device.promiseId,
-        currentUserId: 'user-a',
-        promiseTime: _promise,
-      );
+      a.service.updatePresenceSchedule(promiseTime: _promise);
       a.background();
       await tester.pump();
       expect(a.transport.advertising, isTrue);
@@ -608,12 +614,22 @@ void main() {
   });
 
   group('what is advertised', () {
-    testWidgets('a promise-scoped UUID and a short hashed name: no user id, '
-        'no promise id, nothing stable across promises', (tester) async {
+    // The values come from the server (here: the fake one). What this
+    // checks is that the device puts on air exactly what it was issued, in
+    // the beacon format, and nothing of its own.
+    testWidgets('the server-issued beacon: a promise-scoped UUID and a short '
+        'token, no user id, no promise id, nothing stable across promises', (
+      tester,
+    ) async {
       at(const Duration(minutes: -2));
       await a.openScreen();
       final uuid = a.transport.serviceUuid!;
-      final name = a.transport.localName!;
+      final name = SafetyStampBeaconFormat.localName(a.transport.token!);
+      expect(uuid, _Device.server.uuidOf(_Device.promiseId, 'user-a'));
+      expect(
+        a.transport.token,
+        _Device.server.tokenOf(_Device.promiseId, 'user-a'),
+      );
 
       expect(
         RegExp(
@@ -628,12 +644,16 @@ void main() {
       }
 
       await a.service.startPresence(
+        roomId: _Device.roomId,
         promiseId: 'another-promise',
         currentUserId: 'user-a',
         promiseTime: _promise,
       );
       expect(a.transport.serviceUuid, isNot(uuid));
-      expect(a.transport.localName, isNot(name));
+      expect(
+        SafetyStampBeaconFormat.localName(a.transport.token!),
+        isNot(name),
+      );
       await releaseAll();
     });
   });

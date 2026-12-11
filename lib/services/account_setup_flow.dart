@@ -126,6 +126,8 @@ class AccountSetupFlow {
     switch (state) {
       case AccountSetupState.unauthenticated:
         return RouteNames.terms;
+      case AccountSetupState.accountSanctioned:
+        return RouteNames.accountSanction;
       case AccountSetupState.emailVerificationPending:
         return RouteNames.studentVerification;
       case AccountSetupState.termsAcceptanceRequired:

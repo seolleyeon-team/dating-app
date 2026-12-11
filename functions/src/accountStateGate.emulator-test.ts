@@ -128,9 +128,15 @@ test("G3 re-consent: an unverified active account may record terms, a restricted
 
 test("G4 contact sync: needs the caller's own active account document", async () => {
   const active = fresh("contacts");
-  await seedUser(active, { isStudentVerified: false });
+  await seedUser(active);
   const done = await outcome(call(syncContactBlocks, session(active), { contactHashes: [] }));
   assert.equal(done.code, "ok");
+  // AUD-05: eligibility is decided now — an active but unverified account is
+  // refused (student verification, like the rest of the dating surface).
+  const unverified = fresh("contacts_unverified");
+  await seedUser(unverified, { isStudentVerified: false });
+  const ineligible = await outcome(call(syncContactBlocks, session(unverified), { contactHashes: [] }));
+  assert.deepEqual([ineligible.code, ineligible.detail], ["failed-precondition", null]);
 
   const noDocument = await outcome(call(syncContactBlocks, session(fresh("email_link_only")), { contactHashes: [] }));
   assert.equal(noDocument.code, "failed-precondition");

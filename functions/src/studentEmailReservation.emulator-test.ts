@@ -26,6 +26,7 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
 import { createCompletePrimaryStudentEmailAuthFunction } from "./primaryEmailAuth";
 import {
   claimStudentEmailBinding,
+  findLegacyStudentEmailHolderIds,
   studentEmailBindingId,
 } from "./studentEmailBinding";
 
@@ -66,20 +67,30 @@ async function userDoc(uid: string): Promise<Record<string, unknown>> {
 
 const inMs = (ms: number) => Timestamp.fromMillis(Date.now() + ms);
 
-function reserve(uid: string, email: string, expiresAt: Timestamp) {
+// FND-sanction-4: the legacy-holder lookup runs before the transaction, as
+// in every production caller; the claim re-reads the candidates by id.
+async function reserve(uid: string, email: string, expiresAt: Timestamp) {
+  const legacyCandidateIds = await findLegacyStudentEmailHolderIds(db, email);
   return db.runTransaction((tx) =>
     claimStudentEmailBinding(db, tx, {
       appUserId: uid,
       email,
       mode: "pending",
+      legacyCandidateIds,
       expiresAt,
     })
   );
 }
 
-function confirm(uid: string, email: string) {
+async function confirm(uid: string, email: string) {
+  const legacyCandidateIds = await findLegacyStudentEmailHolderIds(db, email);
   return db.runTransaction((tx) =>
-    claimStudentEmailBinding(db, tx, { appUserId: uid, email, mode: "confirmed" })
+    claimStudentEmailBinding(db, tx, {
+      appUserId: uid,
+      email,
+      mode: "confirmed",
+      legacyCandidateIds,
+    })
   );
 }
 

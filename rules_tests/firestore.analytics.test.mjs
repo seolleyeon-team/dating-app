@@ -18,7 +18,8 @@ import {
   emailLinkSession,
   getTestEnv,
   kakaoSession,
-  withClearedDb,
+  seedActiveUser,
+  withClearedDb as clearDb,
 } from "./helpers.mjs";
 
 import {
@@ -35,6 +36,16 @@ import {
 
 const ALICE = "kakao_alice";
 const BOB = "kakao_bob";
+
+// NEW-24: meeting analytics writes read the caller's account state, so every principal of this file
+// is an account in good standing. Denials below are then the rule under test,
+// not a missing users document.
+async function withClearedDb(seed) {
+  return clearDb(async (db) => {
+    for (const uid of [ALICE, BOB]) await seedActiveUser(db, uid);
+    if (seed) await seed(db);
+  });
+}
 const REVIEWER = "play-reviewer-v1";
 
 const BLIND = "blindMeetingAnalytics";

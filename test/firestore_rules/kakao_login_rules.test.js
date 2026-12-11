@@ -113,9 +113,16 @@ function loginFlowCases(makeDb) {
     await assertSucceeds(getDoc(doc(makeDb(), "users", KAKAO_USER_ID)));
   });
 
-  it("2. 신규 가입 셸 문서 create", async () => {
-    await assertSucceeds(
+  // FND-HIDE-3: the shell document is created by the server
+  // (createFirebaseCustomToken / completePrimaryStudentEmailAuth write it with
+  // the Admin SDK before the session exists). A client create would let a
+  // still-valid token of a deleted account re-create its document.
+  it("2. 신규 가입 셸 문서 create 는 서버 전용이다 (클라이언트 create 거부)", async () => {
+    await assertFails(
       setDoc(doc(makeDb(), "users", KAKAO_USER_ID), shellDoc())
+    );
+    await assertFails(
+      setDoc(doc(makeDb(), "users", KAKAO_USER_ID), shellDoc(), { merge: true })
     );
   });
 
@@ -137,9 +144,9 @@ function loginFlowCases(makeDb) {
     );
   });
 
-  it("5. 신규 가입 전체 순서 (create → platform → consents)", async () => {
+  it("5. 신규 가입 전체 순서 (서버가 만든 셸 → platform → consents)", async () => {
     const ref = () => doc(makeDb(), "users", KAKAO_USER_ID);
-    await assertSucceeds(setDoc(ref(), shellDoc()));
+    await seedShell();
     await assertSucceeds(
       setDoc(ref(), lastActivePlatformDoc(), { merge: true })
     );
@@ -366,6 +373,11 @@ describe("허용 목록 우회 방지 — 새 필드 주입 (affectedKeys 회귀
 
   it("matches: 새 필드를 심을 수 없다", async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
+      // NEW-24: ending a match reads the caller's account state.
+      await setDoc(doc(c.firestore(), "users", "u1"), {
+        status: "active",
+        isActive: true,
+      });
       await setDoc(doc(c.firestore(), "matches", "m1"), {
         userIds: ["u1", "u2"],
         matchType: "mutual",

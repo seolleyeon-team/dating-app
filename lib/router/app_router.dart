@@ -9,6 +9,7 @@ import '../features/auth/screens/adult_verification_gate_screen.dart';
 import '../features/auth/screens/kakao_friend_connection_screen.dart';
 import '../features/auth/screens/student_verification_screen.dart';
 import '../features/auth/screens/play_review_access_screen.dart';
+import '../features/account_sanction/screens/account_sanction_screen.dart';
 import '../features/onboarding/screens/terms_screen.dart';
 
 // Onboarding
@@ -149,6 +150,18 @@ class AppRouter {
         return _lightSurfaceCupertino(const AdultVerificationGateScreen());
       case RouteNames.terms:
         return _lightSurfaceCupertino(const TermsScreen());
+      // Sanctioned account / refused sign-in. The refusal (with its appeal
+      // ticket) arrives as an in-memory argument; without it the screen
+      // reads the signed-in account's own sanction.
+      case RouteNames.accountSanction:
+        {
+          final args = settings.arguments;
+          return _lightSurfaceCupertino(
+            AccountSanctionScreen(
+              refusal: args is AccountSanctionRouteArgs ? args.refusal : null,
+            ),
+          );
+        }
       // Post-auth 카카오 친구 연결 (아는 사람 추천 차단 전용, 인증 아님)
       case RouteNames.kakaoFriendConnect:
         return _cupertino(const KakaoFriendConnectionScreen());

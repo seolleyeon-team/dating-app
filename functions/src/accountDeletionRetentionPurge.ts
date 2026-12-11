@@ -1,7 +1,7 @@
 /**
  * Scheduled retention purge for deleted-author chat messages, empty event
- * teams, avatar private media whose owner identity no longer exists, and
- * sanction identity registry entries past their expiry.
+ * teams, avatar private media whose owner identity no longer exists, and the
+ * safety-lifecycle retention run (safety/retentionEngine.ts).
  */
 
 import { type Firestore } from "firebase-admin/firestore";
@@ -14,16 +14,14 @@ import {
   createDeletedAccountAvatarPurgeDeps,
   purgeAvatarPrivateMediaForDeletedAccounts,
 } from "./accountDeletionAvatarMediaPurge";
-import {
-  purgeExpiredSanctionIdentities,
-  SANCTION_IDENTITY_HMAC_KEY,
-} from "./sanctionIdentityRegistry";
+import { SAFETY_IDENTITY_HMAC_KEY as SANCTION_IDENTITY_HMAC_KEY } from "./safety/identity";
+import { runSafetyRetention } from "./safety/retentionEngine";
 
 export type RetentionPurgeStageName =
   | "messages"
   | "teams"
   | "avatarMedia"
-  | "sanctionIdentities";
+  | "safetyRetention";
 
 export type RetentionPurgeStages = {
   [K in RetentionPurgeStageName]: () => Promise<unknown>;
@@ -52,7 +50,7 @@ export const RETENTION_PURGE_STAGE_ORDER: readonly RetentionPurgeStageName[] = [
   "messages",
   "teams",
   "avatarMedia",
-  "sanctionIdentities",
+  "safetyRetention",
 ];
 
 /**
@@ -62,7 +60,7 @@ export const RETENTION_PURGE_STAGE_ORDER: readonly RetentionPurgeStageName[] = [
  * never prevents the remaining stages from running.
  *
  * Rationale: the stages own different data (chat messages, event teams,
- * avatar private media, sanction identity registry) and have independent
+ * avatar private media, safety identities and sanctions) and have independent
  * failure modes (e.g. a missing
  * composite index on one query). Sequencing them behind a fail-fast
  * `Promise.all` silently starved the avatar purge for as long as the messages
@@ -103,33 +101,11 @@ function loggableError(error: unknown): {
   };
 }
 
-/** Batches of the sanction registry purge per run (each deletes at most 400). */
-export const SANCTION_IDENTITY_PURGE_MAX_BATCHES = 10;
-const SANCTION_IDENTITY_PURGE_BATCH = 400;
-
 /**
- * Removes sanction identity registry entries whose `expiresAt` has passed, in
- * bounded batches. The expiry itself is written by the registry (the
- * retention the owner configures); this only deletes what is already past it.
+ * Wall-clock budget of the safety retention stage. The schedule has 540 s;
+ * the earlier stages are budgeted at 120 s (teams) and 240 s (avatar media).
  */
-export async function purgeExpiredSanctionIdentityBatches(
-  purgeBatch: (limit: number) => Promise<number>,
-  maxBatches: number = SANCTION_IDENTITY_PURGE_MAX_BATCHES
-): Promise<{ deleted: number; batches: number; exhausted: boolean }> {
-  let deleted = 0;
-  let batches = 0;
-  let exhausted = false;
-  while (batches < maxBatches) {
-    const count = await purgeBatch(SANCTION_IDENTITY_PURGE_BATCH);
-    batches += 1;
-    deleted += count;
-    if (count < SANCTION_IDENTITY_PURGE_BATCH) {
-      exhausted = true;
-      break;
-    }
-  }
-  return { deleted, batches, exhausted };
-}
+export const SAFETY_RETENTION_BUDGET_MS = 120_000;
 
 export function createAccountDeletionRetentionPurgeSchedule(
   firestore: Firestore
@@ -145,8 +121,8 @@ export function createAccountDeletionRetentionPurgeSchedule(
       // RES-07: the stages page through their whole input with time budgets
       // (teams 120 s, avatar media 240 s); the default 60 s cut them off.
       timeoutSeconds: 540,
-      // The avatar cleanup executor resolves a sanctioned owner's registry
-      // entry, which needs the HMAC key in this function's runtime.
+      // The avatar cleanup executor records the safety identity of the owner
+      // it deletes, which needs the HMAC key in this function's runtime.
       secrets: [SANCTION_IDENTITY_HMAC_KEY],
     },
     async () => {
@@ -163,10 +139,9 @@ export function createAccountDeletionRetentionPurgeSchedule(
           );
           return { ...result, candidates: undefined };
         },
-        sanctionIdentities: () =>
-          purgeExpiredSanctionIdentityBatches((limit) =>
-            purgeExpiredSanctionIdentities(firestore, { limit })
-          ),
+        // Paged, budgeted and checkpointed; per-obligation (never a TTL).
+        safetyRetention: () =>
+          runSafetyRetention(firestore, { budgetMs: SAFETY_RETENTION_BUDGET_MS }),
       });
       const logged: Record<string, unknown> = {};
       for (const outcome of summary.outcomes) {

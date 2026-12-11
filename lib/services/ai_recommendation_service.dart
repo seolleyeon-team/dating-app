@@ -9,6 +9,7 @@ import 'package:uuid/uuid.dart';
 import '../features/matching/services/recommendation_privacy_watch.dart';
 import '../shared/utils/privacy_log_utils.dart';
 import '../shared/utils/recommendation_eligibility.dart';
+import 'block_edge_visibility.dart';
 import 'campus_life_zone_repair_service.dart';
 import 'firebase_runtime.dart';
 import 'play_review_access_service.dart';
@@ -91,7 +92,11 @@ class AiRecommendationService {
   final CampusLifeZoneRepairService _campusLifeZoneRepairService =
       CampusLifeZoneRepairService();
 
-  /// blocks/{uid}/targets/* 에서 차단된 UID 세트를 가져온다.
+  /// blocks/{uid}/targets/* 에서 내가 직접 차단한 UID 세트를 가져온다.
+  ///
+  /// AUD-05: contact-sourced edges are server-only (Rules refuse an
+  /// unfiltered list). The server excludes those pairs itself: in the daily
+  /// batch and, for documents that already exist, at the moment of the match.
   Future<Set<String>> _fetchBlockedUids(String uid) async {
     // Safety/privacy filters must never fall back to an empty set. Requiring a
     // server response also prevents an offline stale cache from reopening a
@@ -100,6 +105,7 @@ class AiRecommendationService {
         .collection('blocks')
         .doc(uid)
         .collection('targets')
+        .where('source', whereIn: clientVisibleBlockSources)
         .get(const GetOptions(source: Source.server));
     return snap.docs.map((d) => d.id).toSet();
   }

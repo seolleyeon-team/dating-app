@@ -93,10 +93,25 @@ for (const field of ["representativeImageUrl", "profileImageUrl"]) {
       nickname: "new",
       onboarding: { nickname: "new", [field]: "https://attacker.example/a.png" },
     }));
-    await assertSucceeds(setDoc(doc(db, "users", NEW_USER), {
+    // FND-HIDE-3: there is no client-created shell at all (the server writes
+    // it); the same write is refused without the field too.
+    await assertFails(setDoc(doc(db, "users", NEW_USER), {
       kakaoUserId: NEW_USER,
       nickname: "new",
       onboarding: { nickname: "new" },
+    }));
+    // On the server-written shell the first client write is an update, and
+    // the update rule keeps the field out as well.
+    const env = await getTestEnv();
+    await env.withSecurityRulesDisabled((ctx) => seedActiveUser(ctx.firestore(), NEW_USER));
+    await assertFails(updateDoc(doc(db, "users", NEW_USER), {
+      "onboarding.nickname": "new",
+      [`onboarding.${field}`]: "https://attacker.example/a.png",
+      onboardingUpdatedAt: serverTimestamp(),
+    }));
+    await assertSucceeds(updateDoc(doc(db, "users", NEW_USER), {
+      "onboarding.nickname": "new",
+      onboardingUpdatedAt: serverTimestamp(),
     }));
   });
 }

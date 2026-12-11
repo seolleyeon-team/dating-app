@@ -10,7 +10,9 @@
  *
  * The state transition is identical in both: the participant becomes
  * `cancelled` with `replacementSearchActive`, the meeting opens (or joins) its
- * replacement search, and the member leaves the group room. No heart is
+ * replacement search, and the member leaves the group room together with the
+ * copies of their profile kept for the others (`participantInfo[uid]` in the
+ * room, `publicProfiles/{uid}` under the meeting — RES-21). No heart is
  * refunded to the member who vacates the seat (the leave contract); the
  * remaining members are refunded only if the search later times out
  * (cancelReplacementFailedMeeting).
@@ -140,6 +142,17 @@ export async function planSeatRelease(
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
+    );
+    // RES-21: the profile snapshot shown to the other five (nickname,
+    // department, MBTI, interests, one-line intro) leaves with the seat.
+    // Before this it stayed under the meeting; after the replacement fill
+    // dropped the member from `participantIds` the account-deletion loader
+    // (which finds meetings by that array) could no longer reach it either.
+    // The clients list the subcollection and tolerate a missing entry.
+    tx.delete(
+      meetingRef
+        .collection(BLIND_MEETING_COLLECTIONS.publicProfiles)
+        .doc(params.userId)
     );
     if (writeRoom && roomRef != null) {
       tx.set(

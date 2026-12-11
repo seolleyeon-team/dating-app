@@ -12,6 +12,7 @@ import '../services/chat_send_controller.dart';
 import '../services/chat_service.dart';
 import '../services/message_page_merger.dart';
 import '../services/promise_place_service.dart';
+import '../services/safety_stamp_season_schedule_service.dart';
 import '../utils/expired_safety_stamp_cancel_gate.dart';
 import '../utils/safety_stamp_availability.dart';
 import '../utils/safety_stamp_season_pending.dart';
@@ -268,6 +269,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   final SeasonConfirmedScheduleMemory _seasonScheduleMemory =
       SeasonConfirmedScheduleMemory();
   Stream<QuerySnapshot<Map<String, dynamic>>>? _seasonPromisesStream;
+  // The server's mirror of the active schedule (match document). `unknown`
+  // until it is read, and for a document from before the mirror.
+  Stream<SeasonActiveScheduleState>? _seasonActiveScheduleStream;
   Timer? _safetyStampTimer;
   String? _lastMessageSnapshotSignature;
 
@@ -367,8 +371,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   }
 
   /// Season room, schedule replacement pending: the previously confirmed
-  /// schedule is still in force on the server, so the arrival stamp is
-  /// offered and the server decides (the client cannot read the lock).
+  /// schedule is still in force on the server, so its stamp is offered and
+  /// the server decides (the active time comes from the server's mirror
+  /// when the match document has one).
   void _openSeasonPendingArrivalStamp(SeasonPendingArrivalStamp pending) {
     if (!pending.canOpen) {
       showCupertinoDialog<void>(
@@ -667,6 +672,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       _roomStream = _chatService.roomStream(_roomId).asBroadcastStream();
       if (isSeasonMeetingRoomId(_roomId)) {
         _seasonPromisesStream = _chatService.promisesStream(_roomId);
+        _seasonActiveScheduleStream = SafetyStampSeasonScheduleService().watch(
+          _roomId,
+        );
       }
       _liveMessagesStream = _chatService.latestMessagesStream(_roomId);
 
@@ -1583,31 +1591,42 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     ),
                     if (!shouldShowSafetyStampButton &&
                         _seasonPromisesStream != null)
-                      StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                        stream: _seasonPromisesStream,
-                        builder: (context, promisesSnapshot) {
-                          final pending = evaluateSeasonPendingArrivalStamp(
-                            roomId: _roomId,
-                            activePromise: activePromise,
-                            promises:
-                                promisesSnapshot.data?.docs.map(
-                                  (doc) => <String, dynamic>{
-                                    ...doc.data(),
-                                    'promiseId': doc.id,
-                                  },
-                                ) ??
-                                const <Map<String, dynamic>>[],
-                            memory: _seasonScheduleMemory,
-                            now: _currentNow,
-                          );
-                          return _SafetyStampEntryButton(
-                            isVisible: pending != null,
-                            isEnabled: pending?.canOpen ?? false,
-                            helperText: pending?.message ?? '',
-                            onTap: () {
-                              if (pending != null) {
-                                _openSeasonPendingArrivalStamp(pending);
-                              }
+                      StreamBuilder<SeasonActiveScheduleState>(
+                        stream: _seasonActiveScheduleStream,
+                        builder: (context, scheduleSnapshot) {
+                          final serverSchedule =
+                              scheduleSnapshot.data ??
+                              SeasonActiveScheduleState.unknown;
+                          return StreamBuilder<
+                            QuerySnapshot<Map<String, dynamic>>
+                          >(
+                            stream: _seasonPromisesStream,
+                            builder: (context, promisesSnapshot) {
+                              final pending = evaluateSeasonPendingArrivalStamp(
+                                roomId: _roomId,
+                                activePromise: activePromise,
+                                promises:
+                                    promisesSnapshot.data?.docs.map(
+                                      (doc) => <String, dynamic>{
+                                        ...doc.data(),
+                                        'promiseId': doc.id,
+                                      },
+                                    ) ??
+                                    const <Map<String, dynamic>>[],
+                                memory: _seasonScheduleMemory,
+                                serverSchedule: serverSchedule,
+                                now: _currentNow,
+                              );
+                              return _SafetyStampEntryButton(
+                                isVisible: pending != null,
+                                isEnabled: pending?.canOpen ?? false,
+                                helperText: pending?.message ?? '',
+                                onTap: () {
+                                  if (pending != null) {
+                                    _openSeasonPendingArrivalStamp(pending);
+                                  }
+                                },
+                              );
                             },
                           );
                         },

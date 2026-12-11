@@ -21,6 +21,7 @@ import {
   assertSucceeds,
   getTestEnv,
   kakaoSession,
+  seedActiveUser,
   withClearedDb,
 } from "./helpers.mjs";
 
@@ -68,8 +69,13 @@ async function reviewSession(uid = REVIEWER) {
     .firestore();
 }
 
+/** The shape every shipped client lists Bamboo with (FND-MOD2-2: the rule requires it). */
+const visible = (ref) => query(ref, where("isDeleted", "==", false));
+
 async function seed() {
   await withClearedDb(async (db) => {
+    // NEW-24: a Bamboo like reads the caller's account state.
+    for (const uid of [A, B, C]) await seedActiveUser(db, uid);
     await setDoc(doc(db, "bamboo_posts", POST), {
       postId: POST, content: "A 의 익명 글", category: "고민", tags: [],
       createdAt: now(), updatedAt: now(), likeCount: 1, commentCount: 2, score7d: 3, isDeleted: false,
@@ -122,8 +128,10 @@ test.beforeEach(seed);
 // ---------------------------------------------------------------------------
 test("ATTACK 1: B 가 열람 가능한 글을 모두 받아도 작성자 식별 필드가 없다", async () => {
   const b = await kakaoSession(B);
-  const posts = await assertSucceeds(getDocs(collection(b, "bamboo_posts")));
+  const posts = await assertSucceeds(getDocs(visible(collection(b, "bamboo_posts"))));
   assert.ok(posts.size > 0);
+  // FND-MOD2-2: a list that does not exclude removed documents is refused.
+  await assertFails(getDocs(collection(b, "bamboo_posts")));
   for (const p of posts.docs) {
     for (const key of Object.keys(p.data())) assert.ok(PUBLIC_POST_KEYS.has(key), `post field ${key}`);
   }
@@ -131,8 +139,9 @@ test("ATTACK 1: B 가 열람 가능한 글을 모두 받아도 작성자 식별 
 
 test("ATTACK 2: 댓글·답글 열거에도 작성자 식별 필드가 없다", async () => {
   const b = await kakaoSession(B);
-  const comments = await assertSucceeds(getDocs(collection(b, "bamboo_posts", POST, "comments")));
+  const comments = await assertSucceeds(getDocs(visible(collection(b, "bamboo_posts", POST, "comments"))));
   assert.equal(comments.size, 2);
+  await assertFails(getDocs(collection(b, "bamboo_posts", POST, "comments")));
   for (const c of comments.docs) {
     for (const key of Object.keys(c.data())) assert.ok(PUBLIC_COMMENT_KEYS.has(key), `comment field ${key}`);
   }
@@ -141,8 +150,9 @@ test("ATTACK 2: 댓글·답글 열거에도 작성자 식별 필드가 없다", 
 test("ATTACK 3/19: A 의 UID 를 알아도 public 쿼리로 A 의 글을 고를 수 없다 (publicProfiles join 불가)", async () => {
   const b = await kakaoSession(B);
   for (const field of ["authorId", "ownerUid", "userId", "actorId"]) {
-    const res = await assertSucceeds(getDocs(query(collection(b, "bamboo_posts"), where(field, "==", A))));
+    const res = await assertSucceeds(getDocs(query(visible(collection(b, "bamboo_posts")), where(field, "==", A))));
     assert.equal(res.size, 0, `bamboo_posts where ${field} == A`);
+    await assertFails(getDocs(query(collection(b, "bamboo_posts"), where(field, "==", A))));
   }
 });
 
@@ -318,14 +328,15 @@ test("ATTACK 10: 일반 사용자 ↔ 심사 파티션 교차 접근은 거부�
   const b = await kakaoSession(B);
   const review = await reviewSession();
   await assertFails(getDoc(doc(b, "playReviewBambooPosts", REVIEW_POST)));
-  await assertFails(getDocs(collection(b, "playReviewBambooPosts")));
+  await assertFails(getDocs(visible(collection(b, "playReviewBambooPosts"))));
   await assertFails(getDoc(doc(b, "playReviewBambooPostAuthors", REVIEW_POST)));
   await assertFails(getDoc(doc(review, "bamboo_posts", POST)));
-  await assertFails(getDocs(collection(review, "bamboo_posts")));
+  await assertFails(getDocs(visible(collection(review, "bamboo_posts"))));
   await assertFails(getDocs(query(collection(review, "bamboo_post_authors"), where("ownerUid", "==", REVIEWER))));
   // 심사 세션 안에서는 자기 매핑만, 좋아요는 자기 것만
   await assertSucceeds(getDoc(doc(review, "playReviewBambooPostAuthors", REVIEW_POST)));
-  await assertSucceeds(getDocs(collection(review, "playReviewBambooPosts")));
+  await assertSucceeds(getDocs(visible(collection(review, "playReviewBambooPosts"))));
+  await assertFails(getDocs(collection(review, "playReviewBambooPosts")));
   await assertFails(getDocs(collection(review, "playReviewBambooPosts", REVIEW_POST, "likes")));
   await assertFails(updateDoc(doc(review, "playReviewBambooPosts", REVIEW_POST), { isDeleted: true, updatedAt: now() }));
   await assertFails(setDoc(doc(review, "playReviewBambooPostAuthors", "x"), {
@@ -350,7 +361,7 @@ test("신고 숨김 목록은 본인만 읽고 아무도 직접 쓰지 못한다
 test("ATTACK 16: 로그아웃(미인증) 세션은 대나무숲과 매핑을 읽을 수 없다", async () => {
   const env = await getTestEnv();
   const anon = env.unauthenticatedContext().firestore();
-  await assertFails(getDocs(collection(anon, "bamboo_posts")));
+  await assertFails(getDocs(visible(collection(anon, "bamboo_posts"))));
   await assertFails(getDoc(doc(anon, "bamboo_post_authors", POST)));
   await assertFails(getDoc(doc(anon, "bamboo_posts", POST, "likes", A)));
 });

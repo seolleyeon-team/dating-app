@@ -608,17 +608,22 @@ class _ContactBlockScreenState extends State<ContactBlockScreen> {
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Container(height: 1, color: _AppColors.gray100),
           ),
-          _resultRow('설레연 사용자 매칭', '${r.matchedUserCount}명', highlight: true),
-          _resultRow(
-            '새로 상호 차단',
-            '${r.newlyBlockedPairCount}쌍',
-            highlight: true,
-          ),
-          if (r.alreadyBlockedPairCount > 0)
-            _resultRow('이미 차단됨', '${r.alreadyBlockedPairCount}쌍'),
+          _resultRow('동기화한 번호', '${r.syncedHashCount}개', highlight: true),
+          if (r.isTruncated)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                '연락처가 많아 일부만 동기화했어요.',
+                style: TextStyle(
+                  fontFamily: 'NanumSquareRound',
+                  fontSize: 13,
+                  color: _AppColors.textSecondary,
+                ),
+              ),
+            ),
           const SizedBox(height: 16),
           const Text(
-            '앞으로 차단된 사용자와 서로 추천되지 않아요.',
+            '연락처에 있는 지인이 설레연을 이용 중이라면 서로 추천되지 않아요.',
             style: TextStyle(
               fontFamily: 'NanumSquareRound',
               fontSize: 13,

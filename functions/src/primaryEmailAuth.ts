@@ -12,16 +12,24 @@ import {
 import * as logger from "firebase-functions/logger";
 import { createHash, randomUUID } from "crypto";
 
-import { isActiveAccountData } from "./accountStatePolicy";
+import {
+  isActiveAccountData,
+  withEndedSuspensionCleared,
+} from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
 import {
-  SANCTION_IDENTITY_HMAC_KEY,
-  isMailboxSanctionBlocked,
-  isMailboxSanctionBlockedInTransaction,
-  logSanctionedRegistrationRefused,
-} from "./sanctionIdentityRegistry";
+  SAFETY_IDENTITY_HMAC_KEY as SANCTION_IDENTITY_HMAC_KEY,
+  identityCandidatesForMailbox,
+} from "./safety/identity";
+import { withAppealTicketOnRefusal } from "./safety/appeals";
+import { applyPendingBlockCarryover } from "./safety/blockCarryover";
+import {
+  applyReRegistrationInTransaction,
+  logRegistrationRefused,
+} from "./safety/store";
 import {
   buildStudentEmailBindingDoc,
+  findLegacyStudentEmailHolderIds,
   isConfirmedStudentEmailBinding,
   studentEmailBindingId,
 } from "./studentEmailBinding";
@@ -641,9 +649,7 @@ export function createSendPrimaryStudentEmailLinkFunction(
       memory: "256MiB",
       maxInstances: 3,
       concurrency: 10,
-      // RES-02: the sanction registry key is needed to recognise a mailbox
-      // whose previous account was deleted under a sanction.
-      secrets: [...(deps.secrets ?? []), SANCTION_IDENTITY_HMAC_KEY],
+      secrets: [...(deps.secrets ?? [])],
     }),
     async (request) => {
       // Pre-login by design: App Check is enforced, auth is not required.
@@ -688,16 +694,13 @@ export function createSendPrimaryStudentEmailLinkFunction(
 
       const db = deps.db;
       const nowMs = Date.now();
-      // RES-02: this endpoint is pre-login and takes an arbitrary address, so
-      // it must not answer "this mailbox is sanctioned" to anyone. A
-      // sanctioned mailbox goes through the same reservation, rate limit and
-      // response as any other; only the link generation and the delivery are
-      // skipped (no Firebase sign-in link exists, so no Auth user and no
-      // session can come out of it). Completion re-checks inside its
-      // transaction for links issued before the sanctioned deletion.
-      const deliverySuppressed = await isMailboxSanctionBlocked(db, email, {
-        nowMs,
-      });
+      // Safety lifecycle (09 §2.4 / §2.5): this endpoint is pre-login, takes
+      // an arbitrary address and treats every mailbox alike — it neither
+      // consults the safety identity nor suppresses a delivery. The owner of
+      // a restricted mailbox must be able to prove control of it (to get the
+      // suspended account, or to appeal a refusal); the restriction itself is
+      // applied at completion, inside its transaction, to a caller who has
+      // proven control.
       const emailHash = sha256Hex(email);
       const requestRef = db
         .collection("studentVerificationEmailRequests")
@@ -878,26 +881,6 @@ export function createSendPrimaryStudentEmailLinkFunction(
           );
         }
       }
-      if (deliverySuppressed) {
-        // The request document is keyed by a plain SHA-256 of the address, so
-        // it must look exactly like a delivered one: no marker that would
-        // turn it into a second, dictionary-reversible sanction record. The
-        // token document stays as well (and is purged on the usual
-        // schedule): its id was never sent to anyone, and completion refuses
-        // this mailbox whatever token is presented.
-        await requestRef.set(
-          {
-            status: "sent",
-            providerMessageId: randomUUID(),
-            sentAt: Timestamp.fromMillis(Date.now()),
-            updatedAt: Timestamp.fromMillis(Date.now()),
-            actionLink: FieldValue.delete(),
-          },
-          { merge: true }
-        );
-        logSanctionedRegistrationRefused("primary_email_link_issuance");
-        return { accepted: true, duplicate: false };
-      }
       if (!actionLink) {
         try {
           actionLink = await deps.generateActionLink(email, reservation.token);
@@ -981,7 +964,7 @@ export function createCompletePrimaryStudentEmailAuthFunction(
   db: Firestore,
   auth: Auth
 ) {
-  // RES-02: the completion consults the sanction registry.
+  // Safety lifecycle: the completion consults the safety identity.
   const options = withAppCheck({ secrets: [SANCTION_IDENTITY_HMAC_KEY] });
   return onCall(options, async (request) => {
     const authUid = asNonEmptyString(request.auth?.uid);
@@ -1017,7 +1000,17 @@ export function createCompletePrimaryStudentEmailAuthFunction(
     }
 
     const tokenRef = db.collection("emailLinkTokens").doc(token);
-    const completion = await db.runTransaction(async (transaction) => {
+    // FND-sanction-4/5: accounts verified before bindings existed hold the
+    // mailbox only on users/{uid}.studentEmail and can only be found by
+    // query. The query runs HERE, before the transaction; inside it the
+    // candidates are re-read by id (the token's mailbox is checked against
+    // this same authenticated mailbox, so the lookup key cannot differ).
+    const legacyCandidateIds = await findLegacyStudentEmailHolderIds(
+      db,
+      authenticatedEmail
+    );
+    // FND-SAFE-2 (MOD M5): a refusal for a sanction carries an appeal ticket.
+    const completion = await withAppealTicketOnRefusal(db, authenticatedEmail, () => db.runTransaction(async (transaction) => {
       const tokenSnapshot = await transaction.get(tokenRef);
       const tokenDecision = evaluatePrimaryEmailLinkToken({
         tokenData: tokenSnapshot.exists ? tokenSnapshot.data() : null,
@@ -1054,12 +1047,29 @@ export function createCompletePrimaryStudentEmailAuthFunction(
           isNewUser: tokenDecision.completedIsNewUser === true,
           userData: completedUserData,
           email,
+          // A retry after a lost response: the carry-over step below may
+          // not have finished the first time (it is a no-op when it did).
+          carryoverPending: true,
         };
       }
 
       const emailHash = studentEmailBindingId(email);
       const bindingRef = db.collection("studentEmailBindings").doc(emailHash);
-      const bindingSnapshot = await transaction.get(bindingRef);
+      // ONE getAll, by document id: the binding, the caller's own users
+      // document and the legacy candidates found before the transaction.
+      const candidateUserIds = [
+        ...new Set(
+          [authUid, ...legacyCandidateIds].filter((id) => !id.includes("/"))
+        ),
+      ];
+      const [bindingSnapshot, ...candidateUserSnapshots] =
+        await transaction.getAll(
+          bindingRef,
+          ...candidateUserIds.map((id) => db.collection("users").doc(id))
+        );
+      const userSnapshotById = new Map(
+        candidateUserSnapshots.map((snapshot) => [snapshot.id, snapshot])
+      );
       const storedBindingData = bindingSnapshot.exists
         ? ((bindingSnapshot.data() ?? {}) as Record<string, unknown>)
         : null;
@@ -1071,36 +1081,65 @@ export function createCompletePrimaryStudentEmailAuthFunction(
         ? storedBindingData
         : null;
 
+      // Safety lifecycle: a timed suspension whose end has been reached no
+      // longer restricts. The rejoin guard below still reads raw flags, so
+      // the stored documents are handed to it with that suspension already
+      // disregarded; the document itself is normalised by the hook further
+      // down, in this transaction.
+      const nowMs = Date.now();
+      const storedUserData = new Map<string, Record<string, unknown>>();
+      const readUserData = (
+        id: string,
+        data: Record<string, unknown>
+      ): Record<string, unknown> => {
+        storedUserData.set(id, data);
+        return withEndedSuspensionCleared(data, nowMs);
+      };
       let bindingUserData: Record<string, unknown> | null = null;
       let legacyCandidates: Array<{
         id: string;
         data: Record<string, unknown>;
       }> = [];
       let authUidUserData: Record<string, unknown> | null = null;
+      // The account a binding of ANY status names is read by id. It is the
+      // only account the hosted verification page (Rules) can stamp this
+      // mailbox onto — Rules honour that write only for the account the
+      // binding names — so a concurrent hosted write serialises on this read
+      // exactly as it did on the range lock of the former query.
+      const namedAppUserId = asNonEmptyString(storedBindingData?.appUserId);
+      if (namedAppUserId && !userSnapshotById.has(namedAppUserId)) {
+        userSnapshotById.set(
+          namedAppUserId,
+          await transaction.get(db.collection("users").doc(namedAppUserId))
+        );
+      }
+      const snapshotData = (id: string): Record<string, unknown> | null => {
+        const snapshot = userSnapshotById.get(id);
+        return snapshot?.exists
+          ? ((snapshot.data() ?? {}) as Record<string, unknown>)
+          : null;
+      };
       if (bindingData) {
         const boundAppUserId = asNonEmptyString(bindingData.appUserId);
         if (boundAppUserId) {
-          const userSnapshot = await transaction.get(
-            db.collection("users").doc(boundAppUserId)
-          );
-          bindingUserData = userSnapshot.exists
-            ? ((userSnapshot.data() ?? {}) as Record<string, unknown>)
+          const boundData = snapshotData(boundAppUserId);
+          bindingUserData = boundData
+            ? readUserData(boundAppUserId, boundData)
             : null;
         }
       } else {
-        const legacySnapshot = await transaction.get(
-          db.collection("users").where("studentEmail", "==", email).limit(2)
-        );
-        legacyCandidates = legacySnapshot.docs.map((doc) => ({
-          id: doc.id,
-          data: (doc.data() ?? {}) as Record<string, unknown>,
-        }));
+        // What the former in-transaction query matched (stored value equal to
+        // the mailbox), decided on THIS transaction's snapshots.
+        for (const id of userSnapshotById.keys()) {
+          const data = snapshotData(id);
+          if (data && data.studentEmail === email) {
+            legacyCandidates.push({ id, data: readUserData(id, data) });
+          }
+        }
         if (legacyCandidates.length === 0) {
-          const authUidSnapshot = await transaction.get(
-            db.collection("users").doc(authUid)
-          );
-          authUidUserData = authUidSnapshot.exists
-            ? ((authUidSnapshot.data() ?? {}) as Record<string, unknown>)
+          const authUidData = snapshotData(authUid);
+          authUidUserData = authUidData
+            ? readUserData(authUid, authUidData)
             : null;
         }
       }
@@ -1116,17 +1155,32 @@ export function createCompletePrimaryStudentEmailAuthFunction(
       if (!decision.ok) {
         throw accountError(decision.reason);
       }
-      // RES-02: the previous account of this mailbox was deleted while under
-      // a moderation sanction. The caller has proven control of the mailbox
-      // (Firebase-verified session), so the existing typed rejoin refusal is
-      // returned; nothing is created and no session is minted. Read by
-      // document id inside this transaction: the deletion commits its entry
-      // before it deletes the old binding, so a completion can never slip
-      // between the two.
-      if (
-        await isMailboxSanctionBlockedInTransaction(db, transaction, email)
-      ) {
-        logSanctionedRegistrationRefused("primary_email_auth_completion");
+      // Safety lifecycle re-registration hook (09 §2.4). The caller has
+      // proven control of the mailbox (Firebase-verified session), so what
+      // the identity of this mailbox carries is applied here, by document id
+      // inside this transaction (the deletion commits the identity before it
+      // deletes the old binding, so a completion can never slip between the
+      // two):
+      //   active permanent ban / registration-refusing restriction → the
+      //     existing typed rejoin refusal; nothing is created, no session;
+      //   suspension in force → the account is written suspended until the
+      //     ORIGINAL end time (never restarted);
+      //   ended suspension, ordinary withdrawal → nothing: normal access;
+      //   valid warnings, open reports, block edges → linked server-side.
+      // Last read of this transaction; everything below only writes.
+      const reRegistration = await applyReRegistrationInTransaction(
+        db,
+        transaction,
+        {
+          mailbox: email,
+          uid: decision.appUserId,
+          mode: "bind",
+          userData: storedUserData.get(decision.appUserId) ?? null,
+          nowMs,
+        }
+      );
+      if (reRegistration.refused) {
+        logRegistrationRefused("primary_email_auth_completion");
         throw accountError("rejoin_restricted");
       }
 
@@ -1206,13 +1260,29 @@ export function createCompletePrimaryStudentEmailAuthFunction(
         isNewUser: decision.isNewUser,
         userData: decision.userData,
         email,
+        carryoverPending: reRegistration.carryoverPending,
         // The version in force after this completion: the one just recorded,
         // otherwise whatever the account already carried.
         termsVersion: terms.ok
           ? terms.version
           : readStoredTermsVersion(decision.userData),
       };
-    });
+    }));
+
+    // Safety lifecycle: the block edges of the mailbox's previous account
+    // are re-created for this uid BEFORE a session is minted (idempotent; a
+    // failure refuses the sign-in and the retry repeats it — the daily
+    // retention run is the backstop).
+    if (completion.carryoverPending) {
+      for (const candidate of identityCandidatesForMailbox(
+        db,
+        completion.email,
+        "production",
+        "block_carryover"
+      )) {
+        await applyPendingBlockCarryover(db, candidate.ref);
+      }
+    }
 
     const customToken = await auth.createCustomToken(
       completion.appUserId,

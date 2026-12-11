@@ -7,7 +7,11 @@ import type { Auth } from "firebase-admin/auth";
 import { Timestamp, type Firestore } from "firebase-admin/firestore";
 import {
   createCommunityModerationCallables,
+  DEFAULT_MODERATION_CATEGORY_CODE,
+  MODERATION_APPEAL_CHANNEL,
   MODERATION_DEADLINE_SCHEDULE_OPTIONS,
+  MODERATION_CATEGORY_CODES,
+  moderationCategoryCode,
   createCommunityModerationDeadlineSchedule,
   legacyOverdueAlertIds,
   moderationAlertDeadline,
@@ -15,11 +19,22 @@ import {
   moderationAlertLevel,
   moderationOverdueBucket,
   moderationQueueOf,
+  MAX_TEMPORARY_SUSPENSION_MS,
+  MIN_TEMPORARY_SUSPENSION_MS,
+  REPORT_FINDING_CODES,
+  reportFinding,
+  reportRestrictionId,
+  reportSanctionId,
+  reporterSanctionId,
+  temporarySuspensionEnd,
 } from "./communityModeration";
 
 const indexSource = readFileSync(resolve(__dirname, "../src/index.ts"), "utf8");
 const moduleSource = readFileSync(resolve(__dirname, "../src/communityModeration.ts"), "utf8");
 const hideJobSource = readFileSync(resolve(__dirname, "../src/communityContentHideJob.ts"), "utf8");
+const safetyConsoleSource = readFileSync(resolve(__dirname, "../src/communityModerationSafety.ts"), "utf8");
+const safetyStoreSource = readFileSync(resolve(__dirname, "../src/safety/store.ts"), "utf8");
+const accountStateSource = readFileSync(resolve(__dirname, "../src/accountStatePolicy.ts"), "utf8");
 const HOUR = 3600_000;
 
 test("moderation factories expose the production handler contracts (five recovered + RES-03 / RES-24)", () => {
@@ -30,6 +45,7 @@ test("moderation factories expose the production handler contracts (five recover
 
   assert.deepEqual(Object.keys(callables).sort(), [
     "decideCommunityReport",
+    "decideCommunityReporterSanction",
     "getCommunityModerationAccess",
     "getCommunityModerationReport",
     "liftDeletedAccountSanction",
@@ -175,15 +191,18 @@ test("RES-03: the queue of a report comes from the stored document; Bamboo is ne
 });
 
 test("RES-12: no operator identifier is written to a client-readable document", () => {
-  // hidden public Bamboo documents receive exactly these fields
-  const update = hideJobSource.slice(
-    hideJobSource.indexOf("transaction.update(document.ref, {"),
-    hideJobSource.indexOf("if (page.targets[index].kind"),
-  );
-  const fields = [...update.matchAll(/^\s+([A-Za-z]+): /gm)].map((match) => match[1]);
-  assert.deepEqual(fields, ["isDeleted", "moderationHidden", "moderationActionedAt", "updatedAt"]);
-  const code = hideJobSource.replace(/\/\*[\s\S]*?\*\//g, "");
-  for (const forbidden of ["moderationActionedBy", "moderationReportId", "moderatorId", "operatorId", "actorId"]) {
+  // FND-MOD2-2: a public Bamboo document is written in exactly two places
+  // (hide, restore) and receives exactly these fields — no time, no report
+  // reference, nothing of the operator.
+  const code = hideJobSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const publicWrites = [...code.matchAll(/transaction\.update\(document\.ref, \{([\s\S]*?)\}\);/g)].map((match) => match[1]);
+  assert.equal(publicWrites.length, 2);
+  for (const write of publicWrites) {
+    assert.deepEqual([...write.matchAll(/([A-Za-z]+): /g)].map((match) => match[1]), ["isDeleted", "moderationHidden"]);
+    assert.ok(!/serverTimestamp|Timestamp|Date/.test(write), write);
+  }
+  assert.equal([...code.matchAll(/transaction\.(set|create|update|delete)\(document\.ref/g)].length, 2, "no other write to a public document");
+  for (const forbidden of ["moderationActionedBy", "moderationReportId", "moderationActionedAt", "moderatorId", "operatorId", "actorId"]) {
     assert.ok(!code.includes(forbidden), forbidden);
   }
   // users/{uid} is owner-readable: the operator fields are only ever deleted there
@@ -192,6 +211,61 @@ test("RES-12: no operator identifier is written to a client-readable document", 
     assert.ok(writes.length > 0, field);
     for (const value of writes) assert.equal(value, "FieldValue.delete()", field);
   }
+});
+
+test("FND-MOD2-5: users/{uid} never receives operator free text; the user-visible reason is a fixed code", () => {
+  // The free-text fields are only ever deleted on the owner-readable document.
+  for (const field of ["moderationActionReason", "moderationRestoreReason"]) {
+    const writes = [...moduleSource.matchAll(new RegExp(`${field}: ([^,\n]+)`, "g"))].map((match) => match[1]);
+    assert.ok(writes.length >= 1, field);
+    for (const value of writes) assert.equal(value, "FieldValue.delete()", field);
+  }
+  // MOD M1: the sanction is written to users/{uid} by the safety store
+  // (restrictionPatch) and removed by the shared restore patch; the console
+  // itself only writes the two restore markers / the pre-store restore.
+  // No value on any of these writes is the operator's text or names anyone.
+  const accountWrites = [...moduleSource.matchAll(/transaction\.set\((accountRef|userRef), \{([\s\S]*?)\}, \{ merge: true \}\);/g)].map((match) => match[2]);
+  assert.equal(accountWrites.length, 2);
+  const restrictionPatch = safetyStoreSource.slice(
+    safetyStoreSource.indexOf("function restrictionPatch("), safetyStoreSource.indexOf("function restorePatch("));
+  const restorePatch = accountStateSource.slice(
+    accountStateSource.indexOf("export function endedSuspensionRestorePatch("),
+    accountStateSource.indexOf("export async function normaliseEndedTimedSuspension("));
+  assert.ok(restrictionPatch.length > 200 && restorePatch.length > 200);
+  assert.match(safetyStoreSource, /function restorePatch\(nowMs: number\): Record<string, unknown> \{\s*\/\/[^\n]*\n\s*return endedSuspensionRestorePatch\(nowMs\);/);
+  for (const write of [...accountWrites, restrictionPatch, restorePatch]) {
+    const code = write.replace(/^\s*(\/\/|\*|\/\*).*$/gm, "");
+    assert.ok(!/reason(?!Code)/i.test(code.replace(/moderation[A-Za-z]*Reason[A-Za-z]*: FieldValue\.delete\(\)/g, "")), write);
+    assert.ok(!/operatorId|actorId|reporterId|reportId/.test(code), write);
+  }
+  for (const patch of [restrictionPatch, restorePatch]) {
+    for (const field of ["moderationActionReason", "moderationRestoreReason", "moderationActionedBy", "moderationRestoredBy"]) {
+      assert.ok(patch.includes(`${field}: FieldValue.delete()`), field);
+    }
+  }
+  assert.match(restrictionPatch, /moderationCategoryCode: restriction\.categoryCode/);
+  assert.match(restrictionPatch, /moderationAppealChannel: SAFETY_APPEAL_CHANNEL/);
+  // The notice ends with the sanction.
+  for (const field of ["moderationCategoryCode", "moderationAppealChannel", "suspensionEndsAt", "moderationSanctionId"]) {
+    assert.ok(restorePatch.includes(`${field}: FieldValue.delete()`), field);
+  }
+  // The console confirms every sanction through the store, never by writing the account itself.
+  assert.ok(moduleSource.includes("confirmSafetySanction(firestore, {"));
+  assert.ok(!/status: decision === "ban"/.test(moduleSource));
+  // The code is a closed list; anything else is refused, nothing is passed through.
+  assert.equal(moderationCategoryCode(undefined), DEFAULT_MODERATION_CATEGORY_CODE);
+  assert.equal(moderationCategoryCode(""), DEFAULT_MODERATION_CATEGORY_CODE);
+  for (const code of MODERATION_CATEGORY_CODES) {
+    assert.equal(moderationCategoryCode(code), code);
+    assert.match(code, /^[a-z_]{1,40}$/);
+  }
+  for (const bad of ["신고자 김OO 제보", "harassment ", "HARASSMENT", 1, {}, ["harassment"]]) {
+    assert.equal(moderationCategoryCode(bad), undefined);
+  }
+  // M5: the appeal goes to the in-app appeal form (submitSafetyAppeal /
+  // submitSafetyAppealWithTicket), not to the support inquiry, which stays
+  // behind the active-account gate.
+  assert.equal(MODERATION_APPEAL_CHANNEL, "in_app_appeal");
 });
 
 test("AUD-14: the schedule keeps its cadence and has an explicit timeout and memory", () => {
@@ -217,17 +291,89 @@ test("NEW-25: every console callable is App Check enforced and passes the operat
     moduleSource.indexOf("export function createCommunityModerationCallables"),
     moduleSource.indexOf("export type ModerationAlertLevel"),
   );
-  assert.equal(callables.split("onCall(").length - 1, 7);
+  assert.equal(callables.split("onCall(").length - 1, 8);
   // every onCall is wrapped by withAppCheck (optionally with the registry secret), nothing else
   const handlers = callables
     .split(/onCall\(withAppCheck\((?:\{ secrets: \[SANCTION_IDENTITY_HMAC_KEY\] \})?\), async \(request\) => \{/)
     .slice(1);
-  assert.equal(handlers.length, 7);
+  assert.equal(handlers.length, 8);
   for (const handler of handlers) {
     assert.match(handler.trimStart().split("\n")[0], /await requireOperations\(firestore, request\.auth\);$/);
   }
+  // The second console file (M4 / M5): same wrapper, same first statement.
+  assert.equal(safetyConsoleSource.split("onCall(").length - 1, 9);
+  const safetyHandlers = safetyConsoleSource.split(/onCall\(withAppCheck\(\), async \(request\) => \{/).slice(1);
+  assert.equal(safetyHandlers.length, 9);
+  for (const handler of safetyHandlers) {
+    assert.match(handler.trimStart().split("\n")[0], /await requireOperations\(firestore, request\.auth\);$/);
+  }
+  assert.ok(safetyConsoleSource.includes("requireOperations, record, text"));
   // claim + active admin record + account state (accountStatePolicy)
   assert.ok(moduleSource.includes("auth?.token?.operations !== true"));
   assert.ok(moduleSource.includes("admin.data()?.active !== true"));
   assert.ok(moduleSource.includes("throw accountStateError(state);"));
+});
+
+// ---- MOD M1 / M4: pure decision helpers --------------------------------------
+
+test("M1 a temporary suspension end is exactly one of endsAt / durationHours, at least one hour and at most 365 days away", () => {
+  const now = Date.UTC(2026, 11, 6, 3, 0, 0);
+  const detailOf = (input: { endsAt?: unknown; durationHours?: unknown }) => {
+    try {
+      temporarySuspensionEnd(input, now);
+    } catch (error) {
+      const e = error as { code?: string; details?: { detail?: string } };
+      return `${e.code}:${e.details?.detail}`;
+    }
+    return "ok";
+  };
+  assert.equal(temporarySuspensionEnd({ durationHours: 1 }, now), now + HOUR);
+  assert.equal(temporarySuspensionEnd({ durationHours: 72 }, now), now + 72 * HOUR);
+  assert.equal(temporarySuspensionEnd({ durationHours: 365 * 24 }, now), now + MAX_TEMPORARY_SUSPENSION_MS);
+  assert.equal(temporarySuspensionEnd({ endsAt: now + MIN_TEMPORARY_SUSPENSION_MS }, now), now + HOUR);
+  assert.equal(temporarySuspensionEnd({ endsAt: now + 7 * 24 * HOUR, durationHours: null }, now), now + 7 * 24 * HOUR);
+  // neither, or both: an end is never implied and never ambiguous
+  assert.equal(detailOf({}), "invalid-argument:suspension_end_required");
+  assert.equal(detailOf({ endsAt: null, durationHours: undefined }), "invalid-argument:suspension_end_required");
+  assert.equal(detailOf({ endsAt: now + 2 * HOUR, durationHours: 2 }), "invalid-argument:suspension_end_required");
+  // not a number
+  for (const endsAt of ["2027-01-01", now + 0.5, Number.NaN, Number.POSITIVE_INFINITY, {}, true]) {
+    assert.equal(detailOf({ endsAt }), "invalid-argument:suspension_end_invalid", String(endsAt));
+  }
+  for (const durationHours of ["24", 0, -1, Number.NaN, Number.POSITIVE_INFINITY, {}]) {
+    assert.equal(detailOf({ durationHours }), "invalid-argument:suspension_duration_invalid", String(durationHours));
+  }
+  // out of bounds: too short, in the past, open-ended in practice
+  assert.equal(detailOf({ endsAt: now + HOUR - 1 }), "invalid-argument:suspension_end_out_of_bounds");
+  assert.equal(detailOf({ endsAt: now - HOUR }), "invalid-argument:suspension_end_out_of_bounds");
+  assert.equal(detailOf({ endsAt: now + MAX_TEMPORARY_SUSPENSION_MS + 1 }), "invalid-argument:suspension_end_out_of_bounds");
+  assert.equal(detailOf({ durationHours: 0.5 }), "invalid-argument:suspension_end_out_of_bounds");
+  assert.equal(detailOf({ durationHours: 365 * 24 + 1 }), "invalid-argument:suspension_end_out_of_bounds");
+});
+
+test("M1 the idempotency key of a decision is derived from the report: one id per report and purpose, a valid document id, no report id in it", () => {
+  const ids = (reportId: string) => [reportSanctionId(reportId), reportRestrictionId(reportId), reporterSanctionId(reportId)];
+  const first = ids("report_A");
+  assert.deepEqual(ids("report_A"), first, "deterministic");
+  assert.equal(new Set([...first, ...ids("report_B")]).size, 6, "distinct per report and per purpose");
+  assert.match(first[0], /^rs_[0-9a-f]{40}$/);
+  assert.match(first[1], /^ri_[0-9a-f]{40}$/);
+  assert.match(first[2], /^rp_[0-9a-f]{40}$/);
+  for (const id of ids("a/b c@yonsei.ac.kr")) {
+    assert.match(id, /^[A-Za-z0-9_-]{1,128}$/, "safe as a document id whatever the report id is");
+    assert.ok(!id.includes("yonsei"));
+  }
+});
+
+test("M4 a dismissal finding is a closed list; a missing one is 'unspecified' and never makes a reporter sanctionable", () => {
+  assert.deepEqual([...REPORT_FINDING_CODES], [
+    "insufficient_evidence", "factually_wrong", "good_faith_mistake", "deliberately_false", "repeated_malicious",
+  ]);
+  for (const code of REPORT_FINDING_CODES) assert.equal(reportFinding(code), code);
+  for (const missing of [undefined, null, ""]) assert.equal(reportFinding(missing), "unspecified");
+  for (const invalid of ["Deliberately_False", "liar", "unspecified ", 1, {}, ["deliberately_false"]]) {
+    assert.equal(reportFinding(invalid), undefined, String(invalid));
+  }
+  // The reporter-sanction callable accepts only the two findings that state intent.
+  assert.match(moduleSource, /신고자 제재는 '고의적 허위 신고' 또는 '반복적 악의 신고'로 기각된 신고에 대해서만 결정할 수 있어요\./);
 });

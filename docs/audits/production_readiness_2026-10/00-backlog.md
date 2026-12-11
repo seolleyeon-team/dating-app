@@ -195,3 +195,54 @@ unchanged; where a row below names the same item, the row below is current.
 | RES-24 | SOURCE_FIXED_DEPLOY_PENDING — deploy BLOCKED | Restore callables bind the missing secret |
 | NEW-05 / NEW-13 | unchanged | 11 golden baselines still need visual approval; not regenerated |
 | DEPLOY-READINESS | BLOCKED | `KAKAO_APP_ID`, `SANCTION_IDENTITY_RETENTION_DAYS`, secret `SANCTION_IDENTITY_HMAC_KEY` |
+
+## 2026-12-06 — safety lifecycle round and production rollout (`09-safety-lifecycle-production-rollout.md`)
+
+PR #160 merged into `security/integration` (`95bf415c`). PR #161 (`d9702d37`,
+CI 13 / 13) is open, not merged. Production on 2026-12-06: 101 functions of the
+candidate deployed (100 serving), Firestore rules `fef2099d`, Hosting, index
+`edges.counterpartUid`, secret `SANCTION_IDENTITY_HMAC_KEY`. Where a row below
+names the same item as a row above, the row below is current. "Deployed" means
+the code is live; unless a row says so, production behaviour was checked only
+by revision / content equality and refused unauthenticated requests — the
+behaviour itself is verified in the emulator suites.
+
+| ID | State | Note |
+|---|---|---|
+| NEW-24 account-state gate on every callable | PRODUCTION_DEPLOYED (partial) | Live on every redeployed callable. Still on pre-gate revisions: `cleanupAvatarMedia` (G1), `submitSafetyStamp`, `blindMeetingAction` (G4), `beginAvatarGenerationFromOnboardingPhotos` (G12), `approveAvatarCandidate`, `getChatRealProfilePhoto` (G14) |
+| NEW-25 moderation console on an old tree | PRODUCTION_DEPLOYED | All five console functions of 2026-09-17 now run `d9702d37` (B01) |
+| DEPLOY-READINESS | closed | `KAKAO_APP_ID` set, retention is a code module (`retentionPolicy.ts`), secret created |
+| Sanction evasion by withdrawal (B-11 / RES-02, FND-SAFE-*) | PRODUCTION_DEPLOYED (partial) / REQUIRES_LEGAL_REVIEW | Live: sanction bound to the mailbox identity at confirmation, re-registration check (ban refused, remaining suspension inherited), appeals, console. Held (G1): the identity of an ORDINARY withdrawal, open reports carried over a withdrawal, block carry-over — `cleanupAvatarMedia`, `purgeAccountDeletionRetention` |
+| Purpose-based retention and purge (RES-07) | SOURCE_FIXED / CI_VERIFIED — deploy held (G1) | The purge stage lives in `purgeAccountDeletionRetention`; the live job still runs its three old stages |
+| Privacy notice for the above | REQUIRES_LEGAL_REVIEW, REQUIRES_APPROVAL | Draft `09a` applied to the page sources on 2026-12-11 with the effective date `PENDING`; nothing published; Hosting deploys are refused until the owner dates the revision. Owner decision of 2026-12-11: the identity-recording functions deploy after publication |
+| FND-MOD2-2 hidden Bamboo content, FND-HIDE-2 | PRODUCTION_DEPLOYED | Rules + hide job. 0 hidden documents exist in production |
+| FND-MOD2-5 operator free text on the user document | PRODUCTION_DEPLOYED | 1 legacy `users` document still carries the text: migration `user-reason` not applied (approval) |
+| FND-sanction-1 / 2 direct writes of a suspended account (RES-05) | PRODUCTION_DEPLOYED | `callerAccountIsActive()` in the released rules |
+| FND-HIDE-3 client `create` of `users/{uid}` | PRODUCTION_DEPLOYED | |
+| FND-MOD2-4 first account-report alert, RES-03, RES-11, RES-24 | PRODUCTION_DEPLOYED | 3 legacy reports are `target_unbindable` (close / dismiss only); `report-kind` backfill not applied |
+| False-report handling, appeals (server + console) | PRODUCTION_DEPLOYED | Client screen: CLIENT_RELEASE_PENDING |
+| AUD-05 `syncContactBlocks` | PARTIALLY_FIXED — server PRODUCTION_DEPLOYED | Block-edge read rule is client-coupled (G11); `backfillVerifiedPhoneHashIndex` not deployed |
+| FND-sanction-3 mailbox binding key | no change (decision recorded, 09 §4.3 A2) | |
+| FND-sanction-4 / 5, FND-ZONE-9 queries inside transactions | PRODUCTION_DEPLOYED | |
+| FND-C3-1 safety stamp: only the opposing side counts; FND-STAMP-1 blind stamp | SOURCE_FIXED / CI_VERIFIED — deploy held (G4) / CLIENT_RELEASE_PENDING / REQUIRES_DEVICE_VERIFICATION | `submitSafetyStamp`, `prepareSafetyStampProximity`, `blindMeetingAction` |
+| FND-ZONE-7 schedule lock on an ended promise, schedule mirror | PRODUCTION_DEPLOYED (`onSeasonMeetingPromiseWritten`) | Goodbye-stamp part is in the held `submitSafetyStamp`; mirror backfill not applied |
+| FND-ZONE-10 orphan blind application | SOURCE_FIXED — deploy held (G13) | `blindMeetingMatchingTick` |
+| RES-21 residue, FND-SCHED2-1 … 4 | PARTIALLY deployed | Live: paged ops view, uid-free dispatch keys, team-purge guard. Held with `blindMeetingAction` / `cleanupAvatarMedia`: seat-release clean-up, dispatch-log clean-up on deletion |
+| RES-01 reminders | PRODUCTION_DEPLOYED | Not exercised on real Cloud Tasks; backfill not applied |
+| AUD-12 schedulers | PARTIALLY deployed | Lifecycle tick, deadlines, digests live; matching tick (G13) and purge (G1) held |
+| AUD-26 campus life zone | PARTIALLY deployed | Functions paths live except the blind matching tick (G13); recommender image not rebuilt (G8) |
+| AUD-25 / RES-04 | REQUIRES_APPROVAL | No-op scheduler and three unused functions still live |
+| RES-12 | REQUIRES_APPROVAL | `strip` migration (1 users document) not applied |
+| RES-13 | PARTIALLY deployed / REQUIRES_APPROVAL | Archives of the 101 redeployed functions no longer contain the dotenv; bucket IAM narrowing untouched |
+| RES-19 | REQUIRES_APPROVAL | Nothing revoked |
+| RES-20 | PRODUCTION_VERIFIED | Headers observed on the live site |
+| Account-state gate on avatar admission | SOURCE_FIXED — deploy held (G12) | `beginAvatarGenerationFromOnboardingPhotos`: the deploy dotenv carries a non-empty closed-beta allowlist |
+| `getChatRealProfilePhoto`, `approveAvatarCandidate` | BLOCKED (G14) | Traffic pinned by hand; production serves the real-photo callable of 2026-07-27 |
+| Client changes of #159 – #161 (AUD-24, B-15 / B-16, RES-14 … 16, RES-22, RES-23, sanction screen) | CLIENT_RELEASE_PENDING | NEW-12 upload key; iOS not compiled |
+| NEW-05 / NEW-13 goldens | closed | Owner approved the 11 baselines on 2026-12-04 |
+
+Unchanged and still open (out of scope of this round): AUD-02, AUD-03, AUD-04,
+AUD-07, AUD-10, AUD-13, AUD-15, AUD-19, AUD-20, AUD-21, NEW-11, NEW-12, NEW-18
+(the transitional chat rules are still in the released ruleset), NEW-23 (the
+ten onboarding photos were not touched), OPS-03, iOS dSYM / archive, Android
+signing and store release.

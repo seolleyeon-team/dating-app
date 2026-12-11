@@ -524,6 +524,8 @@ test("matching run cut by its budget resumes with the next date; a date with mor
 
   // The whole matching tick over the same data: nothing left deferred.
   const report = await matchingTick();
-  assert.deepEqual([report.ran, report.deferred], [["matching"], []]);
+  // (FND-ZONE-10 added the step that closes applications of applicants whose
+  // account is gone; it runs before the matcher.)
+  assert.deepEqual([report.ran, report.deferred], [["withdrawnApplicants", "matching"], []]);
   await assertMeetingsSound(crowded);
 });

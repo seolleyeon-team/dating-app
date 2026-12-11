@@ -67,6 +67,7 @@ import { isSingleDocumentId } from "./shared/docId";
 import {
   buildNotificationIdempotencyKey,
   createInAppNotification,
+  sendBambooPushOnce,
   sendPushOnce,
   sendPushToUsers,
 } from "./shared/notify";
@@ -79,6 +80,7 @@ export * from "./meetingIcebreaker";
 
 // 안전도장 (서버 권위 write). 클라이언트는 더 이상 도장 배열을 직접 쓰지 않는다.
 export { submitSafetyStamp, submitSafetyStampFollowUp } from "./safetyStamp";
+export { prepareSafetyStampProximity } from "./safetyStampProximity";
 import {
   createGetCurrentAvatarGenerationStatusFunction,
   createRetryCurrentAvatarGenerationFunction,
@@ -144,7 +146,7 @@ import {
   createTeamMeetingRequestFunction,
 } from "./teamMeetingRequest";
 import { createReportAndBlockUserFunction } from "./reportAndBlock";
-import { assertActiveAccountState, requireActiveAccount } from "./accountStatePolicy";
+import { assertActiveAccountState, normaliseEndedTimedSuspension, requireActiveAccount } from "./accountStatePolicy";
 import {
   assertAdultVerificationAccount,
   planAdultIdentityClaim,
@@ -158,6 +160,12 @@ import { createSendChatTextFunction } from "./chatSafety";
 import { createPurgeExpiredEmailLinkTokensSchedule } from "./emailLinkTokenPurge";
 import { sweepExpiredGoodbyePromises } from "./goodbyeAutoCompleteSweep";
 import { runWithConcurrency } from "./shared/boundedConcurrency";
+import {
+  VERIFIED_PHONE_HASH_INDEX_COLLECTION,
+  assertContactBlockEligible,
+  blockContactOwnersOfVerifiedPhone,
+  runContactBlockSync,
+} from "./contactBlocks";
 import { createCompleteStudentEmailLinkFunction } from "./emailLinkCompletion";
 import {
   accountMessageUnread,
@@ -166,9 +174,16 @@ import {
 } from "./chatUnread";
 import {
   claimStudentEmailBinding,
+  findLegacyStudentEmailHolderIds,
   studentEmailBindingClaimError,
 } from "./studentEmailBinding";
 import { SANCTION_IDENTITY_HMAC_KEY } from "./sanctionIdentityRegistry";
+import { safetyPartitionOf } from "./safety/identity";
+import {
+  createSubmitSafetyAppealFunction,
+  createSubmitSafetyAppealWithTicketFunction,
+} from "./safety/appeals";
+import { createCommunitySafetyConsoleCallables } from "./communityModerationSafety";
 import { createAccountDeletionRetentionPurgeSchedule } from "./accountDeletionRetentionPurge";
 import {
   createCommunityModerationCallables,
@@ -1238,6 +1253,9 @@ async function resolveAuthedAppUser(
   // NEW-24: one shared classifier (accountStatePolicy.ts) — suspended, banned,
   // withdrawn (deletion in progress) and inactive accounts are all refused.
   assertActiveAccountState(data);
+  // MOD M1: a timed suspension that has ended is rewritten on the document now
+  // (no read unless there is one), so Rules stop refusing direct writes.
+  await normaliseEndedTimedSuspension(db, userId, data);
   const studentEmail = asNonEmptyString(data.studentEmail)?.toLowerCase() ?? "";
   const isStudentVerified = data.isStudentVerified === true;
   if (!isStudentVerified || !studentEmail.endsWith("@yonsei.ac.kr")) {
@@ -2691,6 +2709,20 @@ export const setCommunityReportReviewing = communityModeration.setCommunityRepor
 export const decideCommunityReport = communityModeration.decideCommunityReport;
 export const restoreCommunityAccount = communityModeration.restoreCommunityAccount;
 export const liftDeletedAccountSanction = communityModeration.liftDeletedAccountSanction;
+export const decideCommunityReporterSanction = communityModeration.decideCommunityReporterSanction;
+const communitySafetyConsole = createCommunitySafetyConsoleCallables({
+  firestore: db,
+  auth: getAuth(),
+});
+export const listCommunityReporterFindings = communitySafetyConsole.listCommunityReporterFindings;
+export const liftCommunitySanction = communitySafetyConsole.liftCommunitySanction;
+export const listCommunityAppeals = communitySafetyConsole.listCommunityAppeals;
+export const getCommunityAppeal = communitySafetyConsole.getCommunityAppeal;
+export const decideCommunityAppeal = communitySafetyConsole.decideCommunityAppeal;
+export const listCommunityRetentionReviews = communitySafetyConsole.listCommunityRetentionReviews;
+export const decideCommunityRetentionReview = communitySafetyConsole.decideCommunityRetentionReview;
+export const setCommunityLegalHold = communitySafetyConsole.setCommunityLegalHold;
+export const clearCommunityLegalHold = communitySafetyConsole.clearCommunityLegalHold;
 export const checkCommunityModerationDeadlines = createCommunityModerationDeadlineSchedule(db);
 
 // LEGACY_KAKAO_AUTH_BACKEND_STILL_REQUIRED_FOR_OLD_CLIENTS
@@ -2897,6 +2929,8 @@ export const sendStudentVerificationEmail = onCall(
       .collection("studentVerificationEmailRateLimits")
       .doc(sha256Hex(`email:${email}`));
     const emailHash = sha256Hex(email);
+    // FND-sanction-4: query before the transaction, re-read by id inside it.
+    const legacyCandidateIds = await findLegacyStudentEmailHolderIds(db, email);
 
     const reservation = await db.runTransaction(async (tx) => {
       const existingRequest = await tx.get(requestRef);
@@ -2951,8 +2985,11 @@ export const sendStudentVerificationEmail = onCall(
         appUserId: uid,
         email,
         mode: "pending",
+        legacyCandidateIds,
         expiresAt,
         nowMs,
+        // FND-SAFE-11: probe the identity of the caller's own data partition.
+        partition: safetyPartitionOf(userData),
       });
       if (!claim.ok) {
         throw studentEmailBindingClaimError(claim.reason);
@@ -3103,6 +3140,12 @@ export const sendPrimaryStudentEmailLink = createSendPrimaryStudentEmailLinkFunc
 
 export const completePrimaryStudentEmailAuth =
   createCompletePrimaryStudentEmailAuthFunction(db, getAuth());
+
+// Safety lifecycle (09 §2.5): the narrow appeal path of a suspended, banned,
+// restricted, re-registration-refused or withdrawn user. Deliberately not
+// behind the active-account gate; see safety/appeals.ts for the proofs.
+export const submitSafetyAppeal = createSubmitSafetyAppealFunction(db, getAuth());
+export const submitSafetyAppealWithTicket = createSubmitSafetyAppealWithTicketFunction(db);
 
 /**
  * Re-consent for an already-signed-in canonical user whose accepted terms
@@ -4683,7 +4726,15 @@ export const onChatMessageCreated = onDocumentCreated(
           notificationId,
         },
       },
-      notificationId
+      notificationId,
+      {
+        // FND-SCHED2-3: a direct room id is made of both uids, so the key
+        // names the sender without the sender being a recipient. Recorded so
+        // the sender's account deletion finds the record.
+        relatedUserIds: participantIds.filter(
+          (id) => roomId.includes(id) && !targetUserIds.includes(id)
+        ),
+      }
     );
 
     logger.info("Chat push sent", {
@@ -4768,8 +4819,13 @@ export const onBambooCommentCreated = onDocumentCreated(
           commentId,
           postOwnerUid,
         ]);
-        await sendPushOnce(
-          [postOwnerUid],
+        // FND-SCHED2-2: the dispatch record of a Bamboo push names no uid —
+        // not in its id (post + comment identify the one recipient exactly)
+        // and not in its fields. The key written before this change ended in
+        // the author's uid; it is only looked up, so a redelivery of an event
+        // that was pushed under it is still suppressed.
+        await sendBambooPushOnce(
+          postOwnerUid,
           {
             title: "내 글에 새 댓글이 달렸어요",
             body: content || "댓글이 도착했어요.",
@@ -4780,7 +4836,10 @@ export const onBambooCommentCreated = onDocumentCreated(
               notificationId,
             },
           },
-          `push_${notificationId}`
+          {
+            key: buildNotificationIdempotencyKey(["push_community_comment", postId, commentId]),
+            legacyKey: `push_${notificationId}`,
+          }
         );
 
         await createInAppNotification(
@@ -4825,8 +4884,9 @@ export const onBambooCommentCreated = onDocumentCreated(
       commentId,
       parentOwnerUid,
     ]);
-    await sendPushOnce(
-      [parentOwnerUid],
+    // FND-SCHED2-2: see the comment push above.
+    await sendBambooPushOnce(
+      parentOwnerUid,
       {
         title: "내 댓글에 답글이 달렸어요",
         body: content || "답글이 도착했어요.",
@@ -4837,7 +4897,10 @@ export const onBambooCommentCreated = onDocumentCreated(
           notificationId,
         },
       },
-      `push_${notificationId}`
+      {
+        key: buildNotificationIdempotencyKey(["push_community_reply", postId, commentId]),
+        legacyKey: `push_${notificationId}`,
+      }
     );
 
     await createInAppNotification(
@@ -4914,8 +4977,10 @@ export const onBambooPostLikeCreated = onDocumentCreated(
         ])
       : "";
 
-    await sendPushOnce(
-      [postOwnerUid],
+    // FND-SCHED2-2: the key never embedded a uid; the record no longer
+    // stores the post author as recipient either.
+    await sendBambooPushOnce(
+      postOwnerUid,
       {
         title: "내 글에 좋아요가 눌렸어요",
         body: "누군가가 회원님의 글을 좋아합니다.",
@@ -4924,7 +4989,7 @@ export const onBambooPostLikeCreated = onDocumentCreated(
           postId,
         },
       },
-      likeEventKey
+      { key: likeEventKey }
     );
 
     await createInAppNotification(
@@ -5729,7 +5794,7 @@ export function hashPhoneNumber(normalized: string): string {
 
 // KG Inicis/PortOne 본인인증 문서에서만 파생되는 역색인이다. 연락처 원본과
 // 본인인증 원본 전화번호 모두 이 경로에는 저장하지 않는다.
-const VERIFIED_PHONE_HASH_INDEX = "verifiedPhoneHashIndex";
+const VERIFIED_PHONE_HASH_INDEX = VERIFIED_PHONE_HASH_INDEX_COLLECTION;
 const VERIFIED_PHONE_HASH_BACKFILL_PAGE_SIZE = 100;
 
 function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
@@ -5740,175 +5805,37 @@ function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
     .doc(uid);
 }
 
-async function markContactHashMatchedToUsers(
-  ownerUid: string,
-  phoneHash: string,
-  matchedUserIds: string[]
-): Promise<void> {
-  if (matchedUserIds.length === 0) return;
-  await db
-    .collection("users")
-    .doc(ownerUid)
-    .collection("contactBlockedHashes")
-    .doc(phoneHash)
-    .set(
-      {
-        isMatchedToAppUser: true,
-        matchedUserIds: FieldValue.arrayUnion(...matchedUserIds),
-        matchSource: "kg_inicis_verified_phone",
-        matchedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-}
-
 // =============================================================================
 // syncContactBlocks — 연락처 차단 동기화 Callable
 // =============================================================================
-const MAX_CONTACT_HASHES = 5000;
+// AUD-05: the response and every document the caller can read are independent
+// of whether a number is registered. Matching, quota and the timing floor live
+// in contactBlocks.ts.
+export const syncContactBlocks = onCall(
+  withAppCheck({ timeoutSeconds: 120 }),
+  async (request) => {
+    const callerUid = request.auth?.uid;
+    if (!callerUid) {
+      throw new HttpsError("unauthenticated", "로그인이 필요해요.");
+    }
+    // NEW-24: the caller must own an account document and it must be active.
+    const callerData = await requireActiveAccount(db, callerUid);
+    // AUD-05: and it must be a student-verified account, like the rest of the
+    // dating surface (the Play review account is not).
+    assertContactBlockEligible(callerData);
 
-export const syncContactBlocks = onCall(withAppCheck(), async (request) => {
-  const callerUid = request.auth?.uid;
-  if (!callerUid) {
-    throw new HttpsError("unauthenticated", "로그인이 필요해요.");
-  }
-  // NEW-24: the caller must own an account document and it must be active.
-  // (Student / adult eligibility for this callable is AUD-05, not decided here.)
-  await requireActiveAccount(db, callerUid);
-
-  const data = getCallableData(request);
-  const rawHashes = data.contactHashes;
-  if (!Array.isArray(rawHashes)) {
-    throw new HttpsError(
-      "invalid-argument",
-      "contactHashes 배열이 필요합니다."
+    return runContactBlockSync(
+      db,
+      { uid: callerUid, rawHashes: getCallableData(request).contactHashes },
+      {
+        onCompleted: (summary) =>
+          // No uid and no hash: a per-account match count in a log would be
+          // the oracle this callable no longer is.
+          logger.info("syncContactBlocks completed", summary),
+      }
     );
   }
-
-  // dedupe + validate (64-char hex SHA-256)
-  const hexPattern = /^[a-f0-9]{64}$/;
-  const seen = new Set<string>();
-  const validHashes: string[] = [];
-  let invalidCount = 0;
-
-  for (const h of rawHashes) {
-    if (typeof h !== "string" || !hexPattern.test(h)) {
-      invalidCount++;
-      continue;
-    }
-    if (seen.has(h)) continue;
-    seen.add(h);
-    validHashes.push(h);
-    if (validHashes.length >= MAX_CONTACT_HASHES) break;
-  }
-
-  let matchedUserCount = 0;
-  let newlyBlockedPairCount = 0;
-  let alreadyBlockedPairCount = 0;
-  let skippedSelfCount = 0;
-  const now = FieldValue.serverTimestamp();
-
-  // process in chunks of 400 (Firestore batch limit 500)
-  const CHUNK = 400;
-  for (let i = 0; i < validHashes.length; i += CHUNK) {
-    const chunk = validHashes.slice(i, i + CHUNK);
-    const batch = db.batch();
-
-    for (const phoneHash of chunk) {
-      // 1. contactBlockedHashes/{hash}
-      const cbRef = db
-        .collection("users")
-        .doc(callerUid)
-        .collection("contactBlockedHashes")
-        .doc(phoneHash);
-      batch.set(
-        cbRef,
-        {
-          phoneHash,
-          source: "device_contacts",
-          updatedAt: now,
-          lastSeenInSyncAt: now,
-        },
-        { merge: true }
-      );
-
-      // 2. contactBlockedHashIndex/{hash}/owners/{uid}
-      const idxRef = db
-        .collection("contactBlockedHashIndex")
-        .doc(phoneHash)
-        .collection("owners")
-        .doc(callerUid);
-      batch.set(
-        idxRef,
-        { ownerUserId: callerUid, updatedAt: now },
-        { merge: true }
-      );
-    }
-    await batch.commit();
-
-    // 3. KG이니시스 본인인증 전화번호 해시 역색인 lookup + 상호 block
-    for (const phoneHash of chunk) {
-      const ownersSnap = await db
-        .collection(VERIFIED_PHONE_HASH_INDEX)
-        .doc(phoneHash)
-        .collection("owners")
-        .get();
-      if (ownersSnap.empty) continue;
-
-      const matchedUserIds: string[] = [];
-      for (const ownerDoc of ownersSnap.docs) {
-        const matchedUid = ownerDoc.id;
-        if (matchedUid === callerUid) {
-          skippedSelfCount++;
-          continue;
-        }
-        matchedUserIds.push(matchedUid);
-      }
-      if (matchedUserIds.length === 0) continue;
-
-      matchedUserCount += matchedUserIds.length;
-      await markContactHashMatchedToUsers(
-        callerUid,
-        phoneHash,
-        matchedUserIds
-      );
-
-      for (const matchedUid of matchedUserIds) {
-        const created = await ensureMutualContactBlock(
-          callerUid,
-          matchedUid,
-          phoneHash
-        );
-        if (created) {
-          newlyBlockedPairCount++;
-        } else {
-          alreadyBlockedPairCount++;
-        }
-      }
-    }
-  }
-
-  logger.info("syncContactBlocks completed", {
-    callerUid,
-    submittedHashCount: rawHashes.length,
-    storedHashCount: validHashes.length,
-    matchedUserCount,
-    newlyBlockedPairCount,
-    alreadyBlockedPairCount,
-    skippedSelfCount,
-    invalidCount,
-  });
-
-  return {
-    submittedHashCount: rawHashes.length,
-    storedHashCount: validHashes.length,
-    matchedUserCount,
-    newlyBlockedPairCount,
-    alreadyBlockedPairCount,
-    skippedSelfCount,
-    invalidHashCount: invalidCount,
-  };
-});
+);
 
 // =============================================================================
 // syncKakaoTalkFriendBlocks — server-verified mutual recommendation privacy
@@ -6415,55 +6342,6 @@ export const createKakaoFriendPairsOnce =
 export const setKakaoFriendAvoidanceEnabled =
   createSetKakaoFriendAvoidanceEnabledFunction({ db });
 
-/**
- * A↔B 상호 block을 blocks/{uid}/targets/{targetUid}에 생성.
- * 이미 양쪽 다 있으면 false 반환(이미 차단).
- */
-async function ensureMutualContactBlock(
-  uidA: string,
-  uidB: string,
-  phoneHash: string
-): Promise<boolean> {
-  const refAB = db
-    .collection("blocks")
-    .doc(uidA)
-    .collection("targets")
-    .doc(uidB);
-  const refBA = db
-    .collection("blocks")
-    .doc(uidB)
-    .collection("targets")
-    .doc(uidA);
-
-  const [snapAB, snapBA] = await Promise.all([refAB.get(), refBA.get()]);
-  if (snapAB.exists && snapBA.exists) return false;
-
-  const now = FieldValue.serverTimestamp();
-  const batch = db.batch();
-  if (!snapAB.exists) {
-    batch.set(refAB, {
-      fromUserId: uidA,
-      toUserId: uidB,
-      reason: "contact_block",
-      source: "contacts",
-      viaPhoneHash: true,
-      createdAt: now,
-    });
-  }
-  if (!snapBA.exists) {
-    batch.set(refBA, {
-      fromUserId: uidB,
-      toUserId: uidA,
-      reason: "contact_block",
-      source: "contacts",
-      viaPhoneHash: true,
-      createdAt: now,
-    });
-  }
-  await batch.commit();
-  return true;
-}
-
 // =============================================================================
 // KG이니시스 본인인증 전화번호 ↔ 기존 연락처 해시 상호 차단 정합성
 // =============================================================================
@@ -6471,28 +6349,14 @@ async function reconcileVerifiedPhoneHashWithExistingContacts(
   verifiedUid: string,
   phoneHash: string
 ): Promise<void> {
-  const ownersSnap = await db
-    .collection("contactBlockedHashIndex")
-    .doc(phoneHash)
-    .collection("owners")
-    .get();
-
-  if (ownersSnap.empty) return;
-
-  for (const ownerDoc of ownersSnap.docs) {
-    const ownerUid = ownerDoc.id;
-    if (ownerUid === verifiedUid) continue;
-
-    await ensureMutualContactBlock(ownerUid, verifiedUid, phoneHash);
-    await markContactHashMatchedToUsers(ownerUid, phoneHash, [verifiedUid]);
-  }
-
+  const { ownerCount } = await blockContactOwnersOfVerifiedPhone(
+    db,
+    verifiedUid,
+    phoneHash
+  );
+  if (ownerCount === 0) return;
   logger.info("verified phone contact reconciliation completed", {
-    verifiedUidHash: createHash("sha256")
-      .update(verifiedUid)
-      .digest("hex")
-      .slice(0, 16),
-    ownerCount: ownersSnap.size,
+    ownerCount,
   });
 }
 
