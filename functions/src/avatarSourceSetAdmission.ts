@@ -19,7 +19,6 @@ import {
   avatarPresentationGenderFromUserData,
   buildAvatarSourceEntry,
   buildPrivateMediaPayload,
-  evaluateAvatarUploadAllowlist,
   hasActiveAvatarWorkflowState,
   isSafeApprovedAvatarUrl,
   requireAvatarUploadRequestMetadata,
@@ -346,10 +345,6 @@ export async function admitAvatarGenerationFromOnboardingPhotos(
       const clipRecommendation = metadata.consentPurposes.clipRecommendation
         ? "deferred_until_source_selected"
         : "not_requested";
-      const allowlist = evaluateAvatarUploadAllowlist(uid);
-      if (allowlist.enabled && !allowlist.allowed) {
-        throw new HttpsError("permission-denied", "avatar_generation_not_allowed");
-      }
       throwIfAvatarGenerationDisabled();
 
       let requestedSources: OnboardingPhotoSourceRef[];
