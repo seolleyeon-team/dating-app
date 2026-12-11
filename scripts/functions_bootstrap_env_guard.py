@@ -46,7 +46,7 @@ SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 FUNCTION_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 PARAMETER_AUTHORITY_FUNCTIONS = frozenset(
     {
-        "sendStudentVerificationEmail",
+        "sendPrimaryStudentEmailLink",
         "appStoreServerNotifications",
         "cleanupAvatarMedia",
     }

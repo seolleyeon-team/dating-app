@@ -24,7 +24,7 @@ CODEBASE_PARAMETER_KEYS = frozenset(
 )
 
 AUTHORITY_FUNCTIONS = (
-    "sendStudentVerificationEmail",
+    "sendPrimaryStudentEmailLink",
     "appStoreServerNotifications",
     "cleanupAvatarMedia",
 )

@@ -47,7 +47,7 @@ CODEBASE_SECRET_NAMES = [
     "RESEND_API_KEY",
 ]
 PARAMETER_AUTHORITIES = [
-    "sendStudentVerificationEmail",
+    "sendPrimaryStudentEmailLink",
     "appStoreServerNotifications",
     "cleanupAvatarMedia",
 ]
@@ -411,7 +411,7 @@ def test_codebase_parameter_bootstrap_requires_actual_runtime_discovery(
     ]
     candidate = "".join(f"{key}=synthetic-value\n" for key in codebase_keys)
     authorities = [
-        "sendStudentVerificationEmail",
+        "sendPrimaryStudentEmailLink",
         "appStoreServerNotifications",
         "cleanupAvatarMedia",
     ]
@@ -450,7 +450,7 @@ def test_parameter_authorities_are_bound_to_the_approved_three_functions(
             "RESEND_REPLY_TO",
         ],
         parameter_authority_functions=[
-            "sendStudentVerificationEmail",
+            "sendPrimaryStudentEmailLink",
             "appStoreServerNotifications",
             "otherActiveFunction",
         ],
@@ -478,7 +478,7 @@ def test_discovered_parameters_and_live_authorities_pass_bootstrap(monkeypatch, 
     }
     candidate = "".join(f"{key}={value}\n" for key, value in candidate_values.items())
     authorities = [
-        "sendStudentVerificationEmail",
+        "sendPrimaryStudentEmailLink",
         "appStoreServerNotifications",
         "cleanupAvatarMedia",
     ]

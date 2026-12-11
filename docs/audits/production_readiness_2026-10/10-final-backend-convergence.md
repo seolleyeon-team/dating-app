@@ -19,6 +19,9 @@ Status vocabulary: `SOURCE_FIXED`, `LOCAL_TESTS_VERIFIED`, `CI_VERIFIED`, `PR_ME
 | 2026-12-12 | Round started. PR #161 at `34cc4ad0`: 13 / 13 checks, CLEAN, no user WIP in its 164 files → merged by the lead on the owner's instruction of this round (merge commit `85d6db19` on `security/integration`, merged 2026-12-11T15:43Z). Follow-up branch `security/final-backend-convergence-20261212` cut from `85d6db19`. |
 | 2026-12-12 | Production read (read-only): 119 functions / 120 Cloud Run services in `asia-northeast3`; traffic pinned on `approveavatarcandidate` (`00019-xir`) and `getchatrealprofilephoto` (`00007-doq`) only; the ten held functions unchanged since §8.3 of `09`; Firestore ruleset `fef2099d` (2026-12-06), Storage ruleset `bc7c8aa0` (2026-08-09); composite indexes 40 READY = 40 in the file; `SANCTION_IDENTITY_HMAC_KEY` version 1 enabled; live privacy notice still the 2026-05-10 text (ETag unchanged since 2026-12-06); recommender jobs `recs-{clip,daily,export,knn,rrf,svd,verify}` on image tag `privacy-gate-501f6dc-20260905`, `recs-meeting-*` on `latest` (last run 2026-09-05). |
 | 2026-12-12 | Wave 1 started (three agents, disjoint files, one rules owner): AUTHZ (legacy e-mail completion, `readBy` rules, contact-block privacy, phone hash, rules consolidation), MOD3 (report-closure destruction, moderation findings, appeal / ticket path), BLIND3 (stamp contract, blind-meeting findings, orphan rows, zone re-check). Lead: policy pages and in-app legal text, gates G12 / G13 / G14, orphan functions, data inventory, recommender. |
+| 2026-12-12 | DOCS package committed (`db0cc4c6`): notice dated 2026-12-12, report-closure destruction, pages and in-app texts match the app; gate also refuses a missing required page or a companion page with another date. Nothing published. Checks: gate suite 8 / 8, Flutter contract tests 24 / 24 (terms gate + hosting), 119 / 119 with the account-setup suites, pages parse balanced, 375 px without horizontal overflow (notice, sign-up guide). |
+| 2026-12-12 | G12 source committed (`6565fd09`): allowlist branch and manifest key removed; unit tests 23 / 23, env-guard suites 92 passed. Deploy pending (dotenv key removal is declared to the guard at deploy time). |
+| 2026-12-12 | Read-only investigations: G14 cause (§4), orphan functions (§7), recommender state (§8). Bootstrap env guard authority renamed to the surviving primary e-mail function (`sendPrimaryStudentEmailLink`). |
 
 ## 1. Owner decisions of this round (decided — not re-asked)
 
@@ -69,9 +72,9 @@ production verification · left. Rows are filled as work finishes.
 | G8 | recommender image | approved by D5 (§8) |
 | G9 / G10 | client release, iOS | not in this round: `CLIENT_RELEASE_PENDING`, `REQUIRES_DEVICE_VERIFICATION` |
 | G11 | old clients send an unfiltered block list | hold lifted by D1; code in wave 1 (AUTHZ) |
-| G12 | `AVATAR_UPLOAD_ALLOWED_UIDS` in dotenv + manifest | removal approved by D5 (OPS) |
+| G12 | `AVATAR_UPLOAD_ALLOWED_UIDS` in dotenv + manifest | `SOURCE_FIXED`, `LOCAL_TESTS_VERIFIED` (`6565fd09`): the admission no longer reads any uid allowlist; manifest key removed (31 plain keys). Left: remove the key from the deploy dotenv and redeploy `beginAvatarGenerationFromOnboardingPhotos` with the removal declared to the guard. |
 | G13 | one orphan open blind application | clean-up approved by D4 / D5 (OPS, BLIND3) |
-| G14 | traffic pins on two services | move to a verified revision approved by D5 (OPS) |
+| G14 | traffic pins on two services | Cause found in the admin-activity audit log (see below). Left: redeploy, verify the new revision, `update-traffic --to-latest`. |
 
 ## 5. Owner follow-up (stays open until the owner closes it)
 
@@ -85,17 +88,40 @@ production verification · left. Rows are filled as work finishes.
 
 Publishing the notice does not close any of these.
 
+### G14 — what the audit log shows
+
+| Service | Pin | Who / how / when | Around it | Consequence |
+|---|---|---|---|---|
+| `getchatrealprofilephoto` | 100 % → `00007-doq` (built 2026-07-27) | project owner account, `gcloud` `ReplaceService`, 2026-07-30 12:55 – 12:56 UTC | two deploys the same day (10:38, 11:34 UTC); commit `21f5fc34` of 2026-07-30 10:52 UTC says the earlier deploy crashed on module load ("healthcheck failure") and restores the dependencies. The pin followed that incident. No record says why it stayed after the fix deploy. | Revisions `00012` (2026-08-09) and `00013` (2026-12-06) never served. Production still runs the 2026-07-27 code of this callable: no real-photo block check (`b74deaa0`), no account-state gate (`bfec7194`). |
+| `approveavatarcandidate` | 100 % → `00019-xir` | project owner account, `gcloud`, 2026-09-18 10:16 UTC (to `00017-roc`) then 10:18 UTC (to `00019-xir`) | two deploys at 10:06 and 10:13 UTC; a manual roll back and forward | Pinned to what is also the newest revision: behaviour is current, but the next deploy would not serve. |
+
+Rollback targets: `getchatrealprofilephoto-00007-doq`, `approveavatarcandidate-00019-xir`.
+
 ## 6. Production data clean-up
 
 (filled per item: inventory count · deleted · corrected · kept and why · verification)
 
 ## 7. Production resources removed
 
-(filled per resource: original purpose · evidence of non-use · deleted · after-check)
+| Resource | Original purpose (first commit → removal from source) | Evidence of non-use | State |
+|---|---|---|---|
+| `saveUserPhoneHash` (callable) | stores the phone hash after Kakao login, for contact blocking (`3f862f20`, 2026-04-08 → removed from source in `a6c95c9c`, 2026-09-03) | no export in `functions/src`, no caller in `lib/`; Cloud Monitoring `request_count`: no series in the last 42 days. Earlier than that cannot be checked (metric retention 6 weeks, `_Default` log bucket 30 days) — not claimed as zero. Live revision `00007-kig` (2026-08-09). | to delete (D5) |
+| `onUserPhoneHashUpsert` (Firestore trigger on `userPrivate/{uid}`) | mutual contact-block edges when a phone hash appears (same commits) | same; no invocation in 42 days. Live revision `00005-tan`. | to delete (D5) |
+| `onFestivalChatMessageCreated` (trigger on `festivalChatRooms/{roomId}/messages/{messageId}`) | festival web chat push (`232e6508`, 2026-05-27 → `8978d53c`, 2026-08-30 "retire festival web") | same; no invocation in 42 days. Live revision `00001-haj`. | to delete (D5) |
+| `sendUpcomingPromiseReminderPushes` (15-minute schedule) | reminder one hour before a promise (`d6dc66b6`, 2026-04-15); replaced by `schedulePromiseReminderTask` + `dispatchPromiseReminder` (Cloud Tasks queue `dispatchPromiseReminder`, RUNNING); export removed in `7e9921a0` (2026-12-02), a unit test pins its absence | the live copy is still invoked by its scheduler job (4,033 runs in 42 days, all 2xx) — the deployed revision is the old no-op. The two replacement functions and the queue are live. | to delete with its scheduler job (D5); the Cloud Tasks queue and its tasks are not touched |
 
 ## 8. Recommender
 
-(filled: old digest · new digest · jobs · tests · run result · zone violations · cache · cost · rollback)
+State read on 2026-12-12 (job configuration backed up in `.tmp/lead-tools/converge/recs_jobs_20261212.json`):
+
+| Jobs | Image now | Last run |
+|---|---|---|
+| `recs-export`, `recs-clip`, `recs-svd`, `recs-knn`, `recs-rrf`, `recs-daily`, `recs-verify` | `recs-pipeline:privacy-gate-501f6dc-20260905` (`sha256:13c89ee39f48…`, built 2026-09-05) | daily 04:00 KST by `recs-daily-trigger` → workflow `recs-pipeline`; `recs-verify` has failed every day of the last 14 (`failed_clip_source`, `insufficient_candidate_pool`, `no_compatible_pair`) |
+| `recs-meeting-group-index`, `recs-meeting-recommend`, `recs-meeting-daily`, `recs-meeting-verify` | `recs-pipeline:latest` (`sha256:d398a7a61551…`, built 2026-08-29) | 2026-09-05 |
+
+All jobs: service account `seolleyeon-recs-sa`, env `GCP_PROJECT`, `GCS_BUCKET`, no secrets. The zone policy in the Python source dates from `3e48faa4` (2026-12-02) and is in neither image. Python suite on the branch: 218 passed (`recsys/tests`, zone audit).
+
+(to fill: new digest · jobs · run result · zone violations · cache · cost · rollback)
 
 ## 9. Deploy log
 
