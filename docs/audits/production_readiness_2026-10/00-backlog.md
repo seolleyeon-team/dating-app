@@ -246,3 +246,16 @@ AUD-07, AUD-10, AUD-13, AUD-15, AUD-19, AUD-20, AUD-21, NEW-11, NEW-12, NEW-18
 (the transitional chat rules are still in the released ruleset), NEW-23 (the
 ten onboarding photos were not touched), OPS-03, iOS dSYM / archive, Android
 signing and store release.
+
+## 2026-12-12 — final backend convergence (`10-final-backend-convergence.md`)
+
+Owner follow-up that stays open after the notice is published (publishing does
+not close any of these):
+
+| ID | What | State |
+|---|---|---|
+| OWNER-LEGAL-01 | Final manual review of the notice, terms and guide wording, including the facts that could not be confirmed and were therefore not written (`09a` §2.8: privacy officer, processor entities and countries, SDK device data, contact-hash wording, iOS location usage string) | `OWNER_REVIEW_PENDING` |
+| OWNER-LEGAL-02 | Legal review of the retention and destruction policy | `REQUIRES_LEGAL_REVIEW` |
+| OWNER-LEGAL-03 | Undecided periods: block relations, appeal text and evidence, deletion audit records, dispatch logs, phone hashes, review details of indefinite suspensions and permanent bans, serious-case criteria | `RETENTION_POLICY_REVIEW_PENDING` |
+| OWNER-LEGAL-04 | Whether existing users need a separate notice or renewed consent (the terms version is `2026-12-12`; the new client asks again, existing records are not rewritten) | `REQUIRES_LEGAL_REVIEW` |
+| OWNER-LEGAL-05 | Re-evaluation procedure for long-kept permanent-ban and indefinite-suspension records | `OWNER_REVIEW_PENDING` |

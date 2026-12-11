@@ -296,7 +296,7 @@ void main() {
           LegalTexts.kakaoNamePhoneConsent.id,
           LegalTexts.ageOver20Consent.id,
         ]);
-        expect(LegalTexts.version, '2026-05-16');
+        expect(LegalTexts.version, '2026-12-12');
       },
     );
 
