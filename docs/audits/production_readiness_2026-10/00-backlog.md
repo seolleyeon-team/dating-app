@@ -214,7 +214,7 @@ behaviour itself is verified in the emulator suites.
 | DEPLOY-READINESS | closed | `KAKAO_APP_ID` set, retention is a code module (`retentionPolicy.ts`), secret created |
 | Sanction evasion by withdrawal (B-11 / RES-02, FND-SAFE-*) | PRODUCTION_DEPLOYED (partial) / REQUIRES_LEGAL_REVIEW | Live: sanction bound to the mailbox identity at confirmation, re-registration check (ban refused, remaining suspension inherited), appeals, console. Held (G1): the identity of an ORDINARY withdrawal, open reports carried over a withdrawal, block carry-over — `cleanupAvatarMedia`, `purgeAccountDeletionRetention` |
 | Purpose-based retention and purge (RES-07) | SOURCE_FIXED / CI_VERIFIED — deploy held (G1) | The purge stage lives in `purgeAccountDeletionRetention`; the live job still runs its three old stages |
-| Privacy notice for the above | REQUIRES_LEGAL_REVIEW | Draft `09a`; nothing published |
+| Privacy notice for the above | REQUIRES_LEGAL_REVIEW, REQUIRES_APPROVAL | Draft `09a` applied to the page sources on 2026-12-11 with the effective date `PENDING`; nothing published; Hosting deploys are refused until the owner dates the revision. Owner decision of 2026-12-11: the identity-recording functions deploy after publication |
 | FND-MOD2-2 hidden Bamboo content, FND-HIDE-2 | PRODUCTION_DEPLOYED | Rules + hide job. 0 hidden documents exist in production |
 | FND-MOD2-5 operator free text on the user document | PRODUCTION_DEPLOYED | 1 legacy `users` document still carries the text: migration `user-reason` not applied (approval) |
 | FND-sanction-1 / 2 direct writes of a suspended account (RES-05) | PRODUCTION_DEPLOYED | `callerAccountIsActive()` in the released rules |

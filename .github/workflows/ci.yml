@@ -35,6 +35,12 @@ jobs:
       - name: Operator script unit tests (onboarding interests audit, Bamboo anonymize migration)
         run: node --test scripts/audit_onboarding_interests.test.mjs scripts/bamboo_anonymize_migration.test.mjs
         working-directory: .
+      # The privacy notice carries its effective date; an undated revision
+      # must stop a Hosting deploy (firebase.json hosting.predeploy). The suite
+      # also checks the repository page and that the hook is still wired.
+      - name: Policy page publish gate
+        run: node --test scripts/check_policy_pages_publishable.test.mjs
+        working-directory: .
 
   rules:
     name: Firestore rules tests
