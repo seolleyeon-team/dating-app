@@ -247,3 +247,52 @@ def filter_recommendations(
         "droppedViewers": dropped_viewers,
         "droppedCandidates": dropped_candidates,
     }
+
+
+SOURCE_STATUS_INELIGIBLE = "ineligible"
+SOURCE_STATUS_EMPTY = "empty"
+REASON_VIEWER_PRIVACY_NOT_READY = "viewer_privacy_not_ready"
+REASON_NO_DISPLAYABLE_CANDIDATE = "no_displayable_candidate"
+
+
+def plan_stale_source_documents(
+    *,
+    written_viewer_ids: Iterable[str],
+    known_viewer_ids: Iterable[str],
+    ready_user_ids: Iterable[str],
+) -> Dict[str, Dict[str, str]]:
+    """Which per-source documents a same-date run must overwrite, and with what.
+
+    A rerun for the same date must not leave an older ``ready`` document
+    behind for a viewer this run produced nothing for. Every known viewer
+    that this run did NOT write a document for gets one of:
+
+    - ``ineligible`` / ``viewer_privacy_not_ready``: the viewer may not be
+      shown recommendations at all.
+    - ``empty`` / ``no_displayable_candidate``: the viewer is fine, there is
+      just nothing to show from this source.
+
+    A viewer in ``written_viewer_ids`` is never returned: the document the
+    run just wrote (``ready``, ``empty``, ``skipped`` with its own reason and
+    policy stamp) must not be replaced. Replacing it made every viewer
+    without CLIP output ``ineligible`` with no policy stamp, which the verify
+    step counts as a failed source and as a policy-provenance mismatch.
+    """
+    written = {str(uid).strip() for uid in written_viewer_ids}
+    ready = {str(uid).strip() for uid in ready_user_ids}
+    plan: Dict[str, Dict[str, str]] = {}
+    for raw_uid in known_viewer_ids:
+        uid = str(raw_uid).strip()
+        if not uid or uid in written:
+            continue
+        if uid in ready:
+            plan[uid] = {
+                "status": SOURCE_STATUS_EMPTY,
+                "reason": REASON_NO_DISPLAYABLE_CANDIDATE,
+            }
+        else:
+            plan[uid] = {
+                "status": SOURCE_STATUS_INELIGIBLE,
+                "reason": REASON_VIEWER_PRIVACY_NOT_READY,
+            }
+    return plan
