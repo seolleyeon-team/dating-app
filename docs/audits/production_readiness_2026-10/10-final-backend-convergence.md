@@ -102,6 +102,8 @@ Publishing the notice does not close any of these.
 
 Rollback targets: `getchatrealprofilephoto-00007-doq`, `approveavatarcandidate-00019-xir`.
 
+**G14 candidate check (2026-12-13 ≈ 00:00 KST).** `getChatRealProfilePhoto`: the newest revision `00013-zow` (2026-12-06) cannot be the candidate — its image no longer exists (the function's Artifact Registry package lists no image; the revision never served and was retired at once, so nothing kept the image). Found by giving it a zero-traffic tag (`g14check`): Cloud Run answered `Container import failed`. The tag was removed again; `spec.traffic` is back to `00007-doq` 100 % with no tag, `RoutesReady` True, and the live URL answers an unauthenticated call with 401 as before. **Side effect of that attempt:** the service's `Ready` / `ConfigurationsReady` conditions now read False (`ContainerImageImportFailed`) because Cloud Run re-evaluated the newest revision; serving is not affected (traffic and route are on `00007-doq`), and the condition clears with the next successful deploy. Consequence: G14 needs a fresh deploy of this function (new image, new revision), a check of that revision, then `update-traffic --to-latest`; rollback target stays `00007-doq`. `approveAvatarCandidate`: the pinned `00019-xir` (2026-09-18) is also the newest revision (the function was not part of the 2026-12-06 rollout), so un-pinning changes no code; it is done together with its deploy in this round (backups: `.tmp/lead-tools/converge/g14/*_before.json`).
+
 ## 6. Production data clean-up
 
 (filled per item: inventory count · deleted · corrected · kept and why · verification)
