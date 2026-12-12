@@ -15,6 +15,7 @@
  *   배포 전에 반드시 JDK 21+ 환경에서 통과시켜야 한다.
  */
 
+const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { after, before, beforeEach, describe, it } = require("node:test");
@@ -38,6 +39,7 @@ const {
   increment,
   serverTimestamp,
   Timestamp,
+  where,
 } = require("firebase/firestore");
 
 const VICTIM = "victim-kakao-1111";
@@ -99,9 +101,18 @@ beforeEach(async () => {
       userId: VICTIM,
       token: "victim-fcm-token",
     });
+    // What reportAndBlockUser writes when VICTIM reports ATTACKER: the
+    // reporter's own edge is the only one marked `ownerVisible` (G11).
     await setDoc(doc(db, "blocks", VICTIM, "targets", ATTACKER), {
       fromUserId: VICTIM,
       toUserId: ATTACKER,
+      source: "report",
+      ownerVisible: true,
+    });
+    await setDoc(doc(db, "blocks", ATTACKER, "targets", VICTIM), {
+      fromUserId: ATTACKER,
+      toUserId: VICTIM,
+      source: "report_mutual",
     });
     await setDoc(
       doc(db, "modelRecs", VICTIM, "daily", "2026-07-31", "sources", "rrf"),
@@ -379,17 +390,79 @@ describe("blocks", () => {
     await assertFails(
       getDocs(collection(as(ATTACKER), "blocks", VICTIM, "targets"))
     );
+    await assertFails(
+      getDocs(
+        query(
+          collection(as(ATTACKER), "blocks", VICTIM, "targets"),
+          where("ownerVisible", "==", true)
+        )
+      )
+    );
   });
 
-  it("본인 차단 등록은 callable 전용이고 목록 조회만 허용한다", async () => {
+  it("본인 차단 등록은 callable 전용이고, 본인이 직접 차단한 목록만 조회할 수 있다 (G11)", async () => {
     await assertFails(
       setDoc(doc(as(ATTACKER), "blocks", ATTACKER, "targets", VICTIM), {
         fromUserId: ATTACKER,
         toUserId: VICTIM,
       })
     );
-    await assertSucceeds(
+    await assertFails(
+      setDoc(doc(as(ATTACKER), "blocks", ATTACKER, "targets", "someone-else"), {
+        fromUserId: ATTACKER,
+        toUserId: "someone-else",
+        source: "report",
+        ownerVisible: true,
+      })
+    );
+    // The filtered list is the client contract: it works, also when empty.
+    const visibleToVictim = await assertSucceeds(
+      getDocs(
+        query(
+          collection(as(VICTIM), "blocks", VICTIM, "targets"),
+          where("ownerVisible", "==", true)
+        )
+      )
+    );
+    assert.deepEqual(
+      visibleToVictim.docs.map((d) => d.id),
+      [ATTACKER]
+    );
+    const visibleToAttacker = await assertSucceeds(
+      getDocs(
+        query(
+          collection(as(ATTACKER), "blocks", ATTACKER, "targets"),
+          where("ownerVisible", "==", true)
+        )
+      )
+    );
+    assert.equal(visibleToAttacker.size, 0);
+  });
+
+  it("신고당한 쪽은 자신에게 생긴 역방향 차단을 읽거나 지우거나 드러낼 수 없다 (G11)", async () => {
+    // An unfiltered list would hand back the reverse edge and so name the
+    // reporter; a get of the hidden edge and of a missing one look the same.
+    await assertFails(
       getDocs(collection(as(ATTACKER), "blocks", ATTACKER, "targets"))
+    );
+    await assertFails(
+      getDoc(doc(as(ATTACKER), "blocks", ATTACKER, "targets", VICTIM))
+    );
+    await assertFails(
+      getDoc(doc(as(ATTACKER), "blocks", ATTACKER, "targets", "nobody"))
+    );
+    await assertFails(
+      updateDoc(doc(as(ATTACKER), "blocks", ATTACKER, "targets", VICTIM), {
+        ownerVisible: true,
+      })
+    );
+    // Deleting one's own direction would drop the block before withdrawing.
+    await assertFails(
+      deleteDoc(doc(as(ATTACKER), "blocks", ATTACKER, "targets", VICTIM))
+    );
+    // The reporter cannot remove an edge either: there is no client write.
+    await assertFails(
+      deleteDoc(doc(as(VICTIM), "blocks", VICTIM, "targets", ATTACKER))
     );
   });
 });

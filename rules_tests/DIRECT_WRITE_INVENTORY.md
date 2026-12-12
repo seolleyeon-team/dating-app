@@ -53,8 +53,6 @@ exempt from the account gate by design, exactly as before).
 | `playReviewBambooPosts/{postId}/comments/{commentId}` | update | `firestore_community_repository.dart` `toggleCommentLike` (review session) | public content and reactions (review partition) | review-only | Unchanged. |
 | `playReviewBambooPosts/{postId}/comments/{commentId}/likes/{userId}` | create | same | public content and reactions (review partition) | review-only | Unchanged. |
 | `playReviewBambooPosts/{postId}/comments/{commentId}/likes/{userId}` | delete | same | public content and reactions (review partition) | review-only | Unchanged. |
-| `blocks/{viewerUid}` | delete | none in the current client (blocks are managed through callables) | contact between users | denied | Removing a block edge re-opens contact; the edges are also what the safety lifecycle carries over on withdrawal. |
-| `blocks/{viewerUid}/targets/{targetUid}` | delete | none in the current client | contact between users | denied | Same. |
 | `app_issue_reports/{reportId}` | create | compatibility path of older builds (`submitIssueReport` callable today) | appeal and support | allowed | Owner policy: appeal allowed, permitted support stays open. |
 | `app_inquiries/{inquiryId}` | create | compatibility path of older builds | appeal and support | allowed | Same. |
 | `asks/{askId}` | create | `lib/services/ask_service.dart` `sendAsk` | contact between users | denied | RES-05. |
@@ -75,7 +73,7 @@ writes are callables, which the callable account-state policy (NEW-24,
 | Friends and invites | `friendInvites`, `friendships`, `users/{uid}/friends`, `kakaoFriendPairs` | friend callables |
 | Teams and season meetings | `eventTeamSetups`, `eventTeamInvites`, `eventTeamMatches`, `eventTeamMeetingRequests`, `eventThreeVsThreeMatches`, locks | team / season callables |
 | Blind meetings | `blindMeeting*`, `blindMeetings/**` | blind-meeting callables and schedulers |
-| Blocks and reports (create) | `blocks/**` (create, update), `reports` | `reportAndBlockUser`, `syncContactBlocks` |
+| Blocks and reports | `blocks/**` (create, update, delete — G11: no client removes an edge; the owner reads only the edges it chose, `ownerVisible: true`), `reports` | `reportAndBlockUser`, `syncContactBlocks`, block carry-over, account deletion |
 | Account document (create) | `users/{uid}` (create) | `createFirebaseCustomToken` (Kakao shell), `completePrimaryStudentEmailAuth` (primary e-mail shell). FND-HIDE-3: the client create branch was removed — a create cannot read an account state, so a still-valid ID token of a just-deleted account could re-create its document. `upsertKakaoUser` in every released client reads the document first and sends an update when it exists; every session-minting server path writes or requires the document before a session exists. |
 | Contact-block hashes | `users/{uid}/contactBlockedHashes` (no client read either) | `syncContactBlocks` |
 | Withdrawal | account deletion pipeline | `requestAccountDeletion` (stays available to a sanctioned account: callable policy) |

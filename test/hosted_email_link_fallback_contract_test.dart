@@ -5,30 +5,46 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   final hostedPage = File('public/auth-email-link.html').readAsStringSync();
 
-  test('hosted page recognizes primary tokens before legacy Kakao tokens', () {
-    final flowBranch = hostedPage.indexOf("flow === 'primary_auth'");
-    final tokenRead = hostedPage.indexOf("stage = 'read_token_doc'");
-    final primaryBranch = hostedPage.indexOf("data.purpose === 'primary_auth'");
-    final legacyRead = hostedPage.indexOf(
-      'const kakaoUserId = data.kakaoUserId',
-    );
-
-    expect(flowBranch, isNonNegative);
-    expect(tokenRead, isNonNegative);
-    expect(flowBranch, lessThan(tokenRead));
-    expect(primaryBranch, isNonNegative);
-    expect(legacyRead, isNonNegative);
-    expect(primaryBranch, lessThan(legacyRead));
+  // FND-SAFE-4 / FND-AUTHX-11 (2026-12-12): the hosted page used to complete a
+  // LEGACY token itself — sign in with the e-mail link and write
+  // users/{kakaoUserId} through Firestore Rules — which skipped the server's
+  // safety lifecycle. It is now a hand-off page only.
+  test('hosted page never signs in and never touches Firestore', () {
+    expect(hostedPage, isNot(contains('firebase-firestore')));
+    expect(hostedPage, isNot(contains('firebase-auth')));
+    expect(hostedPage, isNot(contains('firebase-app')));
+    expect(hostedPage, isNot(contains('/__/firebase/init.js')));
+    expect(hostedPage, isNot(contains('firebase.firestore')));
+    expect(hostedPage, isNot(contains('signInWithEmailLink')));
+    expect(hostedPage, isNot(contains("collection('users')")));
+    expect(hostedPage, isNot(contains("collection('emailLinkTokens')")));
+    expect(hostedPage, isNot(contains('studentEmailLinkToken')));
+    expect(hostedPage, isNot(contains('isStudentVerified')));
+    expect(hostedPage, isNot(contains('kakaoUserId')));
+    expect(RegExp(r'<script\s+src=').hasMatch(hostedPage), isFalse);
   });
 
-  test('legacy hosted write carries the server-issued token (P0-1)', () {
-    // firestore.rules only honours the email-link verification write when it
-    // names the emailLinkTokens document issued for that account.
+  test('rules have no hosted-page verification write any more', () {
     final rules = File('firestore.rules').readAsStringSync();
 
-    expect(hostedPage, contains('studentEmailLinkToken: String(token)'));
-    expect(rules, contains("'studentEmailLinkToken'"));
-    expect(rules, contains('emailLinkTokenBindsCallerTo('));
+    expect(rules, isNot(contains("'studentEmailLinkToken'")));
+    expect(rules, isNot(contains('emailLinkTokenBindsCallerTo(')));
+    expect(rules, isNot(contains('studentEmailBindingNamesTarget(')));
+    expect(rules, isNot(contains('hashing.sha256(request.auth.token.email')));
+  });
+
+  test('legacy issuance and completion callables are not exported', () {
+    final functionsIndex = File('functions/src/index.ts').readAsStringSync();
+
+    expect(
+      functionsIndex,
+      isNot(contains('export const sendStudentVerificationEmail')),
+    );
+    expect(
+      functionsIndex,
+      isNot(contains('export const completeStudentEmailLink')),
+    );
+    expect(File('functions/src/emailLinkCompletion.ts').existsSync(), isFalse);
   });
 
   test('new primary email links bypass stale hosted-page caches', () {

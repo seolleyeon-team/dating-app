@@ -291,8 +291,6 @@ const CASES = {
   }],
   "bamboo_posts/{postId}/comments/{commentId}/likes/{userId} create": ["denied", { "comment like": commentLike }],
   "bamboo_posts/{postId}/comments/{commentId}/likes/{userId} delete": ["denied", { "comment unlike": commentUnlike }],
-  "blocks/{viewerUid} delete": ["denied", { "remove the block list": (db) => deleteDoc(doc(db, "blocks", ALICE)) }],
-  "blocks/{viewerUid}/targets/{targetUid} delete": ["denied", { "unblock": (db) => deleteDoc(doc(db, "blocks", ALICE, "targets", BLOCKED)) }],
   "asks/{askId} create": ["denied", {
     "ask": (db) => setDoc(doc(db, "asks", "a_new"), {
       fromUserId: ALICE, toUserId: BOB, text: "질문이 있어요", status: "sent", createdAt: serverTimestamp(),
@@ -500,7 +498,8 @@ test("Play Review: the partition's exemption from the account gate is exactly wh
     metadata: null, createdAt: serverTimestamp(), dataPartition: "play_review",
   }));
   await assertSucceeds(setDoc(doc(fixture, "users", FIXTURE, "deviceTokens", "tok_f"), { userId: FIXTURE, token: "tok_f" }));
-  await assertSucceeds(deleteDoc(doc(fixture, "blocks", FIXTURE, "targets", "someone")));
+  // G11: no client removes a block edge any more, a review session included.
+  await assertFails(deleteDoc(doc(fixture, "blocks", FIXTURE, "targets", "someone")));
   await assertSucceeds(updateDoc(doc(fixture, "matches", "rm1"), { status: "unmatched", unmatchedAt: new Date() }));
   await assertSucceeds(updateDoc(doc(fixture, "users", FIXTURE), { nickname: "픽스처", updatedAt: new Date() }));
   // Chat never exempted a review session: an account that is not active cannot write a room.

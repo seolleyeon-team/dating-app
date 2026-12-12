@@ -135,7 +135,7 @@ test("SEC-P0-01: even the owning app session cannot create emailLinkTokens", asy
   );
 });
 
-test("legit: the unauthenticated verification web page can still read the token doc", async () => {
+test("legit: the not-yet-signed-in app can still read the token doc it was handed (address for signInWithEmailLink)", async () => {
   await withClearedDb(async (db) => {
     await setDoc(doc(db, "emailLinkTokens", "web-token-id"), {
       email: VICTIM_EMAIL,
@@ -260,7 +260,11 @@ test("F8: an email-link session cannot create a brand-new users doc", async () =
   );
 });
 
-test("legit: an email-link session can verify a server-created users doc with its own email", async () => {
+// FND-SAFE-4 / FND-AUTHX-11 (2026-12-12): the hosted verification page's direct
+// write is REMOVED. Every test below that used to assert the legacy write
+// succeeds with a server-issued token + reservation now asserts it is refused:
+// completePrimaryStudentEmailAuth (server) is the only completion.
+test("FND-SAFE-4: an email-link session can NOT verify a server-created users doc, even with a valid legacy token and reservation", async () => {
   await withClearedDb(async (db) => {
     await setDoc(doc(db, "users", "kakao_newbie_4000"), {
       kakaoUserId: "kakao_newbie_4000",
@@ -276,7 +280,7 @@ test("legit: an email-link session can verify a server-created users doc with it
   });
   const db = await emailLinkSession("emaillink_new", "newbie@yonsei.ac.kr");
 
-  await assertSucceeds(
+  await assertFails(
     updateDoc(doc(db, "users", "kakao_newbie_4000"), {
       isStudentVerified: true,
       studentEmail: "newbie@yonsei.ac.kr",
@@ -332,7 +336,7 @@ test("SEC-P0-03: an email-link session cannot rewrite a verified doc to a third-
   );
 });
 
-test("legit: re-running email verification with the same email stays allowed", async () => {
+test("FND-SAFE-4: re-running the hosted email verification on an already verified doc is refused", async () => {
   await seedVictim();
   const env = await getTestEnv();
   await env.withSecurityRulesDisabled(async (ctx) => {
@@ -346,7 +350,7 @@ test("legit: re-running email verification with the same email stays allowed", a
   });
   const db = await emailLinkSession("emaillink_victim", VICTIM_EMAIL);
 
-  await assertSucceeds(
+  await assertFails(
     updateDoc(doc(db, "users", VICTIM), {
       isStudentVerified: true,
       studentEmail: VICTIM_EMAIL,
@@ -410,7 +414,7 @@ test("P0-1: the hosted-page write shape (set+merge with kakaoUserId) is denied w
   );
 });
 
-test("P0-1: one mailbox cannot be stamped onto a second and third account", async () => {
+test("P0-1 / FND-SAFE-4: one mailbox cannot be stamped onto ANY account by a client (first, second or third)", async () => {
   await seedUnboundShells(async (db) => {
     await seedLegacyEmailLinkToken(db, "attacker-own-token", {
       email: ATTACKER_EMAIL,
@@ -421,7 +425,7 @@ test("P0-1: one mailbox cannot be stamped onto a second and third account", asyn
   const db = await emailLinkSession("emaillink_attacker", ATTACKER_EMAIL);
 
   // The attacker's own, genuinely issued token only names the attacker.
-  await assertSucceeds(
+  await assertFails(
     updateDoc(
       doc(db, "users", ATTACKER),
       verificationWrite(ATTACKER_EMAIL, "attacker-own-token")
@@ -616,7 +620,7 @@ test("P0-1: an unrelated account cannot touch a verified user's student email fi
 // reservation names. Rules cannot decide uniqueness across documents — they
 // only verify the server-made decision.
 
-test("P0-1 uniqueness: two accounts each holding a valid token — only the account the binding names may verify", async () => {
+test("P0-1 uniqueness / FND-SAFE-4: two accounts each holding a valid token — neither may verify through Rules, not even the one the binding names", async () => {
   const email = "shared@yonsei.ac.kr";
   await seedUnboundShells(async (db) => {
     await seedLegacyEmailLinkToken(db, "shared-token-b", { email, kakaoUserId: UNBOUND_B });
@@ -625,7 +629,7 @@ test("P0-1 uniqueness: two accounts each holding a valid token — only the acco
   });
   const db = await emailLinkSession("emaillink_shared", email);
 
-  await assertSucceeds(
+  await assertFails(
     updateDoc(doc(db, "users", UNBOUND_B), verificationWrite(email, "shared-token-b"))
   );
   await assertFails(
@@ -671,7 +675,7 @@ test("P0-1 uniqueness: the binding is matched on the normalized mailbox, so a ca
   );
 });
 
-test("legit: the hosted-page write shape succeeds with the server-issued token", async () => {
+test("FND-SAFE-4: the exact hosted-page write shape (set+merge, server-issued token, reservation naming the target) is refused", async () => {
   await seedUnboundShells(async (db) => {
     await seedLegacyEmailLinkToken(db, "b-token", {
       email: "owner-b@yonsei.ac.kr",
@@ -682,7 +686,7 @@ test("legit: the hosted-page write shape succeeds with the server-issued token",
   // Firebase keeps the mailbox as typed; the server stores it lowercased.
   const db = await emailLinkSession("emaillink_owner_b", "Owner-B@yonsei.ac.kr");
 
-  await assertSucceeds(
+  await assertFails(
     setDoc(
       doc(db, "users", UNBOUND_B),
       {
@@ -695,6 +699,25 @@ test("legit: the hosted-page write shape succeeds with the server-issued token",
       { merge: true }
     )
   );
+});
+
+test("FND-SAFE-4: a verified e-mail claim is not ownership — an email-link session whose address equals the doc's studentEmail cannot edit or read that account", async () => {
+  await seedVictim();
+  // Different uid, same (verified) mailbox as users/VICTIM.studentEmail. This
+  // session exists before — and without — the server completion.
+  const db = await emailLinkSession("emaillink_victim", VICTIM_EMAIL);
+
+  await assertFails(
+    updateDoc(doc(db, "users", VICTIM), {
+      onboarding: { nickname: "메일세션", birthYear: "2003", major: "전기전자" },
+      onboardingUpdatedAt: Timestamp.now(),
+      updatedAt: Timestamp.now(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(db, "users", VICTIM), { nickname: "메일세션", updatedAt: Timestamp.now() })
+  );
+  await assertFails(getDoc(doc(db, "users", VICTIM)));
 });
 
 test("legit: the owning Kakao session can still edit its own onboarding data", async () => {

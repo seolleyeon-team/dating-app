@@ -260,7 +260,9 @@ test("identity indexes deny anon, email-link, kakao and appSession clients", asy
 // Account creation is server-owned:
 //   - legacy Kakao flow: `createFirebaseCustomToken` builds the shell (Admin SDK)
 //   - new flow: `buildPrimaryAuthNewUserShell` writes it (Admin SDK)
-// The email-link session only ever needs the UPDATE branch, which stays open.
+// FND-SAFE-4 (2026-12-12): the email-link session has no UPDATE branch either —
+// the hosted page's verification write is removed; the server completion is
+// the only path.
 // ---------------------------------------------------------------------------
 
 test("F8: an email-link session cannot create a brand-new users doc", async () => {
@@ -293,10 +295,10 @@ test("F8: an email-link session cannot mint an arbitrary doc id it does not own"
   );
 });
 
-test("F8 regression: an email-link session still stamps verification on an EXISTING doc", async () => {
-  // The server pre-creates the shell; the legacy hosted page
-  // (public/auth-email-link.html) then merges verification onto it. That is
-  // the update branch, which must keep working for old clients.
+test("FND-SAFE-4: an email-link session can no longer stamp verification on an EXISTING doc (legacy hosted write removed)", async () => {
+  // The legacy hosted page (public/auth-email-link.html) used to merge
+  // verification onto the server-created shell. Even with the exact
+  // server-issued token and reservation of that flow, it is refused now.
   await withClearedDb(async (db) => {
     await setDoc(doc(db, "users", "app_user_fresh_5000"), {
       kakaoUserId: "app_user_fresh_5000",
@@ -326,7 +328,7 @@ test("F8 regression: an email-link session still stamps verification on an EXIST
   });
   const db = await emailLinkSession("emaillink_fresh", "fresh@yonsei.ac.kr");
 
-  await assertSucceeds(
+  await assertFails(
     setDoc(
       doc(db, "users", "app_user_fresh_5000"),
       {
