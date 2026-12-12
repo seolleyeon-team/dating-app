@@ -110,6 +110,8 @@ Rollback targets: `getchatrealprofilephoto-00007-doq`, `approveavatarcandidate-0
 | `onFestivalChatMessageCreated` (trigger on `festivalChatRooms/{roomId}/messages/{messageId}`) | festival web chat push (`232e6508`, 2026-05-27 → `8978d53c`, 2026-08-30 "retire festival web") | same; no invocation in 42 days. Live revision `00001-haj`. | to delete (D5) |
 | `sendUpcomingPromiseReminderPushes` (15-minute schedule) | reminder one hour before a promise (`d6dc66b6`, 2026-04-15); replaced by `schedulePromiseReminderTask` + `dispatchPromiseReminder` (Cloud Tasks queue `dispatchPromiseReminder`, RUNNING); export removed in `7e9921a0` (2026-12-02), a unit test pins its absence | the live copy is still invoked by its scheduler job (4,033 runs in 42 days, all 2xx) — the deployed revision is the old no-op. The two replacement functions and the queue are live. | to delete with its scheduler job (D5); the Cloud Tasks queue and its tasks are not touched |
 
+Checked on 2026-12-12 before deletion (read-only): the collections the three orphan functions act on are empty — `userPrivate` (top-level documents) 0, `festivalChatRooms` 0, `phoneHashIndex` 0. The live `onUserPhoneHashUpsert` code writes `phoneHashIndex` and logs the hash, and the live `saveUserPhoneHash` lets a signed-in caller write a phone hash into `userPrivate/{uid}`; both are a reachable surface until deleted. Reminder replacement: queue `dispatchPromiseReminder` RUNNING, 0 queued tasks; request logs of `dispatchPromiseReminder` / `schedulePromiseReminderTask` in the last 30 days contain only the 403s of 2026-12-06 (unauthenticated probes of that rollout) and no error entry. No reminder was due in that window, so a production dispatch was **not observed**; the evidence for the new path is the emulator suites and the back-fill dry-run (9 promises scanned, 0 without a task). Superseded image `recs-pipeline:zone-3e48faa4-20261212` (first build of this round) is listed here for removal; not removed yet.
+
 ## 8. Recommender
 
 State read on 2026-12-12 (job configuration backed up in `.tmp/lead-tools/converge/recs_jobs_20261212.json`):
@@ -121,7 +123,56 @@ State read on 2026-12-12 (job configuration backed up in `.tmp/lead-tools/conver
 
 All jobs: service account `seolleyeon-recs-sa`, env `GCP_PROJECT`, `GCS_BUCKET`, no secrets. The zone policy in the Python source dates from `3e48faa4` (2026-12-02) and is in neither image. Python suite on the branch: 218 passed (`recsys/tests`, zone audit).
 
-(to fill: new digest · jobs · run result · zone violations · cache · cost · rollback)
+Baseline before the change (read-only audit of the served results, date key `20261211`, expected policy `enforced`; `.tmp/lead-tools/converge/data/recs_audit_before_20261211.json`): 23 users, 92 `modelRecs` source documents (23 without a policy stamp, 69 stamped `off`), 2 `dailyRecs` stamped `off`, 5 season groups consistent, 2 blind meetings of which 1 spans different zones. Gate result: failed (`modelRecs:policy_missing`, `modelRecs:policy_off`, `dailyRecs:policy_off`, `blind:crossZoneMeetings`).
+
+| Step | State |
+|---|---|
+| Image build | Cloud Build `2234d6a9` SUCCESS (default machine type, one build). Tag `zone-3e48faa4-20261212`, digest `sha256:2337c55ac77c74b22d3e38ceaaf0310afb27eaf7b5c4ab01a80fde14dff2eeda`, source `3e48faa4`. `latest` and `privacy-gate-501f6dc-20260905` were not moved (rollback images). |
+| Job update | 2026-12-12 (≈ 06:40 KST): the eleven `recs-*` jobs point at the digest. Read back at 07:03 KST: 11 / 11 on the new digest; args, env, service account, resources, timeout, retries and task count equal to the backup (`recs_jobs_20261212.json` vs `recs_jobs_after_20261212.json`, `recs_jobs_compare.py`). The 04:00 KST scheduled run of 2026-12-12 still used the old image. |
+| Rollback | `gcloud run jobs update <job> --image …recs-pipeline:privacy-gate-501f6dc-20260905` (seven 1:1 jobs) and `…:latest` (four meeting jobs) |
+
+The one cross-zone blind meeting is existing production data, not a recommender output: it is handled in §6 by its state, not here.
+
+### Run 1 (first image) — failed at verify, root cause found
+
+Workflow `recs-pipeline` execution `984f25c4` (2026-12-11T22:03–22:06Z): export, clip, svd, knn, rrf, daily succeeded;
+`recs-verify` failed (`campus_life_zone_policy_provenance_mismatch`, `failed_clip_source`); the workflow stops there, so
+the four meeting jobs did not run. Audit after it: `dailyRecs` 2 enforced, `modelRecs` 69 enforced + **23 without a stamp**.
+
+Root cause (the same one that made `recs-verify` fail on every one of the last ≥ 14 days): the CLIP exporter wrote a
+status document per viewer (`empty` / `skipped`, with reason and policy stamp) and then its "erase stale output" pass
+replaced every viewer without a recommendation with a bare `status: ineligible` document — no reason, no policy stamp.
+With 23 users and no displayable pair that was all 23 CLIP documents. The SVD and KNN exporters had the same pass
+(without the stamp), latent because their status documents are written elsewhere.
+
+Fix `367993f3`: one planner (`plan_stale_source_documents`) for the three exporters — a viewer written in this run is
+never touched, a privacy-ready viewer without output is `empty` / `no_displayable_candidate`, anyone else is
+`ineligible` / `viewer_privacy_not_ready`, and every such document carries the policy stamp.
+Tests: `recsys/tests/test_stale_source_documents.py` 8 / 8 (planner, CLIP/SVD/KNN against a fake Firestore, and what
+`evaluate_verify_health` makes of the old and the new documents); `recsys/tests` + zone audit test 226 passed; the
+exporter/policy files under `tests/` 73 passed. CI already runs `pytest -q recsys/tests`.
+
+### Run 2 (fixed image) — succeeded
+
+| Step | State |
+|---|---|
+| Image build | Cloud Build `d6457b13` SUCCESS (default machine type, ≈ 7 min). Tag `zone-367993f3-20261212`, digest `sha256:1aabbb71c61f223f44a2b6e49fd3b946ed1d2f3432b35bcaf351728b5c0efeb7`, source `367993f3`. `latest`, `privacy-gate-501f6dc-20260905` and `zone-3e48faa4-20261212` not moved. |
+| Job update | 2026-12-12 ≈ 15:23 KST: 11 / 11 jobs on the new digest, configuration equal to the backup (`recs_jobs_compare.py`). The first attempt at 07:28 KST never ran (the session dropped); between 06:40 and 15:23 KST the jobs pointed at the first image, and no scheduled run fell in that window. |
+| Pipeline | Workflow execution `76453b98` (2026-12-12T06:24–06:29Z) **SUCCEEDED**: export, svd, knn, clip, rrf, daily, verify, meeting-group-index, meeting-recommend, meeting-daily, meeting-verify — 11 / 11 job executions succeeded. `recs-verify`: `healthy=True degraded=True fatal=False`, reasons `insufficient_candidate_pool`, `no_compatible_pair` (a data shortage, not a fault: 2 eligible actors, candidate pool 1). First green verify in the 14 days of executions that were checked; first meeting-job run since 2026-09-05. |
+| Result audit (`scripts/campus_life_zone_recommendation_audit.py --date-key 20261212 --expected-policy enforced --max-cross-zone 0`) | `modelRecs` 92 / 92 stamped `enforced` (clip 16 ineligible · 5 empty · 1 skipped · 1 empty-no-compatible; svd/knn 23 skipped `insufficient_signal`; rrf 16 ineligible · 7 empty), `dailyRecs` 2 / 2 `enforced`, 1:1 cross-zone pairs 0, season group index 5 consistent / 0 mismatch, no meeting recommendation document (the 5 groups have no zone, so none is matchable). The gate still exits 1 on **one** item: `blind:crossZoneMeetings` 1 — see below. |
+| Users without a zone | Not recommended and not recommendable: they are `ineligible` or `empty` in every source, with the stamp. |
+| Old results | Date `20261211` (the only date the client can fall back to) read back: 92 source documents, every one with 0 items → nothing from the old image is served. Older dates are not read by the client. Nothing was deleted. From 2026-12-13 the fallback date is itself an enforced run. |
+| Cost | 2 Cloud Builds on the default machine (≈ 14 build-minutes in total: inside the monthly free build minutes if those are unused, otherwise below USD 0.1), 2 pipeline runs of 11 short CPU-only jobs (seconds each), 2 new images kept in Artifact Registry (estimate given before the build: at most ≈ USD 0.13 / month each; not measured). The first image (`zone-3e48faa4-20261212`) is superseded and is not a rollback target; it is left in place and listed for removal in §7. |
+| Rollback | `gcloud run jobs update <job> --image …recs-pipeline:privacy-gate-501f6dc-20260905` (seven 1:1 jobs) and `…:latest` (four meeting jobs). Both tags are untouched. |
+
+`blind:crossZoneMeetings` 1 is not a recommender output. It is a `blindMeetings` document created 2026-08-31, still in
+the removed state `awaitingAcceptance`, flagged `legacyRepairRequired`, with 6 participants of whom 2 no longer have a
+`users` document (withdrawn) — "no shared zone" is the audit's reading of the missing accounts. The other meeting is
+the store-review fixture (`reviewFixture`, `chat_open`) and is compatible. The legacy document is handled in §6.
+
+Client note (wave 2): `lib/services/ai_recommendation_service.dart` still has a "rollout activation OFF" branch that
+skips the client-side zone guard for a document stamped `off`. The server no longer has that switch; the branch goes
+with the client clean-up so the newest client always enforces.
 
 ## 9. Deploy log
 
