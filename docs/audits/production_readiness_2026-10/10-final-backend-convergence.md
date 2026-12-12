@@ -28,6 +28,8 @@ Status vocabulary: `SOURCE_FIXED`, `LOCAL_TESTS_VERIFIED`, `CI_VERIFIED`, `PR_ME
 | 2026-12-12 | Third session drop (≈ 16:35 KST); agents resumed at 23:55 KST. An orphaned Firestore emulator of a dead agent run (port 8080) and its stale lock were removed. Flutter contract test `kakao_friend_recommendation_privacy_contract_test` — red since `367993f3` because it pinned the literal `"status": "ineligible"` in each exporter — now pins the shared planner instead (12 / 12). |
 | 2026-12-12 | **Production, owner-approved in this round:** Secret `PHONE_HASH_HMAC_KEY` created (2026-12-12T14:54Z, version 1 enabled, automatic replication like `SANCTION_IDENTITY_HMAC_KEY`, labels `purpose=phone-hash-hmac`, `keyring-current=v1`). Value: `v1:` + 32 bytes from the OS CSPRNG as 43 url-safe base64 characters, generated in a pipe straight into Secret Manager — never printed, never written to a file, not in the repository. Checked without revealing it (`.tmp/lead-tools/converge/secret/verify_phone_hash_key.py`, booleans only): rotation-list form, one entry, version 1, 256 bits, no whitespace, shares no key with the sanction-identity keyring, accepted by the real parser (`phoneHashKeyring.readPhoneHashKeyring`) and produces a valid stored id shape. No IAM binding yet: the deploy of the functions that list the secret grants the runtime service account access (as on 2026-12-06 for the other key) — verified after that deploy. Manifest `secret_parameter_names` lists it (7 secrets). |
 
+| 2026-12-13 | PR #162 (`security/final-backend-convergence-20261212` → `security/integration`): first CI run failed in `dart format --set-exit-if-changed` (12 client files formatted by an agent's workaround, not by the project formatter); fixed in `9c45bb01` (format only; analyze 0 issues, Flutter 1943 / 1943 re-run). CI on `9c45bb01`: 13 / 13 jobs green. Local CI-equivalent emulator sweep on the final tree: 63 / 63 steps. Merged as `7e951578` (owner decision D5). |
+| 2026-12-13 | **Production rollout (06:23 – 07:19 KST).** 14 guarded batches, 55 functions (43 changed, 5 new, 7 forced), every post-check PASS (§9); G14 traffic moved after a zero-traffic tag check; Rules `fef2099d` → `86537756`; Hosting published 2026-12-12T22:18Z (07:18 KST on 2026-12-13); 7 functions deleted (§7); data clean-up applied (§6); phone index cut over (7 records) and mailbox bindings repaired (5). Live function set = source (117 = 117). No `severity>=ERROR` log entry on any Cloud Run revision between 21:20Z and the final check. |
 ## 1. Owner decisions of this round (decided — not re-asked)
 
 | # | Decision | Scope note |
@@ -77,7 +79,7 @@ of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI i
 | FND-SAFE-5 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists in ledger 09 / 10 or the working notes | — | — |
 | FND-SAFE-6 | ALREADY_FIXED_AND_VERIFIED | the callable that logged the raw uid no longer exists | appCheckPolicy unit pin | `852affd0` |
 | FND-SAFE-7 | ALREADY_FIXED_AND_VERIFIED | no query inside the safety-store transactions | safetyStore 17, contention 24 | — |
-| FND-SAFE-8 | CONFIRMED_OPEN (production data) | 3 unlinkable legacy reports; clean-up script ready, applied after the functions deploy (§6) | script test 3 | `852affd0` |
+| FND-SAFE-8 | CONFIRMED_FIXED · DATA_CLEANUP_VERIFIED (3 closed and destroyed 2026-12-13, re-run 0) | 3 unlinkable legacy reports; clean-up script ready, applied after the functions deploy (§6) | script test 3 | `852affd0` |
 | FND-SAFE-9 | ALREADY_FIXED_AND_VERIFIED | console decisions go through the safety store | accounts R5, console M6, closure C4 | — |
 | FND-SAFE-10 | OWNER_REVIEW_PENDING | retention / review-date policy items of ledger 09 line 261; no period invented | — | — |
 | FND-SAFE-11 | ALREADY_FIXED_AND_VERIFIED | the legacy binding hook no longer exists | studentEmailBinding unit pin | `852affd0` |
@@ -114,7 +116,7 @@ of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI i
 | FND-sanction-5 | ALREADY_FIXED_AND_VERIFIED | as FND-sanction-4 | contention 24 | — |
 | FND-ZONE-7 | ALREADY_FIXED_AND_VERIFIED | schedule lock survives an outright cancel | seasonMeetingScheduleLock 17 | — |
 | FND-ZONE-9 | ALREADY_FIXED_AND_VERIFIED | no query inside the team-accept transaction | contention 24 | — |
-| FND-ZONE-10 | CONFIRMED_FIXED (source) · production row pending (G13) | an open application whose applicant is gone is closed by the matching tick / the correction script | withdrawnApplicant 7, script 15 | `852affd0` |
+| FND-ZONE-10 | CONFIRMED_FIXED · PRODUCTION_DEPLOYED · DATA_CLEANUP_VERIFIED (1 application closed, re-run 0) | an open application whose applicant is gone is closed by the matching tick / the correction script | withdrawnApplicant 7, script 15 | `852affd0` |
 | FND-C3-1 | ALREADY_FIXED_AND_VERIFIED · REQUIRES_DEVICE_VERIFICATION (radio) | only the opposing side's proximity counts | safetyStampProximity 8, Flutter opposing-side test | — |
 | FND-C3-2 | ALREADY_FIXED (source re-read, no dedicated test) | `TickerCanceled` on closing the stamp screen | — | — |
 | FND-C3-3 | REQUIRES_DEVICE_VERIFICATION | iOS Bluetooth prompt deferred to the stamp flow — NOT COMPILED, NOT RUN on a device | Dart gate test only | — |
@@ -125,17 +127,17 @@ of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI i
 | FND-STAMP-4 | CONFIRMED_OPEN by design | web cannot stamp (no radio, no evidence) | server ignores client-claimed platform | — |
 | FND-SCHED2-1 | ALREADY_FIXED_AND_VERIFIED | ops dispatch view is paged | dispatch log privacy 6 | — |
 | FND-SCHED2-2 | ALREADY_FIXED_AND_VERIFIED | no Bamboo owner uid in dispatch keys | dispatch log privacy 6, schedulerResidual | — |
-| FND-SCHED2-3 | ALREADY_FIXED_AND_VERIFIED · production rows pending | account deletion removes the uid from the log; 3 old production records go with the correction script (§6) | dispatch log privacy 6 | — |
+| FND-SCHED2-3 | ALREADY_FIXED_AND_VERIFIED · DATA_CLEANUP_VERIFIED (3 records moved to uid-free ids, re-run 0) | account deletion removes the uid from the log; 3 old production records go with the correction script (§6) | dispatch log privacy 6 | — |
 | FND-SCHED2-4 | ALREADY_FIXED_AND_VERIFIED | a team with accepted members is never due for the empty-team purge | accountDeletionRetentionScale 10 | — |
 | FND-AUTHX-1 | CONFIRMED_FIXED | block-edge visibility (G11) | rules 474, attack 210, contactBlocks C12/C13 | `cedbffe8` `852affd0` |
 | FND-AUTHX-2 | CONFIRMED_FIXED | as FND-AUTHX-1 | as above | `cedbffe8` `852affd0` |
 | FND-AUTHX-3 | CONFIRMED_FIXED | as FND-AUTHX-1 (rollout: rules after functions) | as above | `cedbffe8` `852affd0` |
-| FND-AUTHX-4 | CONFIRMED_FIXED (source) · production cut-over pending | phone hashes keyed with `PHONE_HASH_HMAC_KEY`; secret created 2026-12-12 | phoneHashKeyring unit, index repair 3 | `852affd0` |
-| FND-AUTHX-5 | CONFIRMED_FIXED (source) · production cut-over pending | verified phone index rebuilt by the repair CLI | index repair 3 | `852affd0` |
+| FND-AUTHX-4 | CONFIRMED_FIXED · PRODUCTION_VERIFIED (secret bound to the two functions only; cut-over applied) | phone hashes keyed with `PHONE_HASH_HMAC_KEY`; secret created 2026-12-12 | phoneHashKeyring unit, index repair 3 | `852affd0` |
+| FND-AUTHX-5 | CONFIRMED_FIXED · DATA_CLEANUP_VERIFIED (7 records indexed under keyed ids, residual 0, second apply changes nothing) | verified phone index rebuilt by the repair CLI | index repair 3 | `852affd0` |
 | FND-AUTHX-6 | CONFIRMED_FIXED | a contact match is not a full block for a pair that already matched | contactBlocks C11 | `852affd0` |
 | FND-AUTHX-7 | CONFIRMED_FIXED | leftover reservations ignored and removable; sign-in mail request / rate documents purged in the nightly token purge | contention T4c, binding audit 2, request purge 4 + 4 | `852affd0` |
 | FND-AUTHX-8 | ALREADY_FIXED_AND_VERIFIED | no e-mail hash fragment in logs | studentEmailBinding unit pin | — |
-| FND-AUTHX-9 | CONFIRMED_FIXED (tool) · production run pending | binding audit CLI repairs single verified holders, counts the rest | binding audit 2 | `852affd0` |
+| FND-AUTHX-9 | CONFIRMED_FIXED · DATA_CLEANUP_VERIFIED (5 single holders bound; 8 holders / 8 healthy bindings) | binding audit CLI repairs single verified holders, counts the rest | binding audit 2 | `852affd0` |
 | FND-AUTHX-10 | CONFIRMED_FIXED | adult-identity claim: legacy-holder lookup outside the transaction (25 concurrent claims: 21 ok + 4 engine errors before, 25 ok after — agent's measurement) | adultIdentityOwnership 16 | `852affd0` |
 | FND-AUTHX-11 | CONFIRMED_FIXED | = FND-SAFE-4 | as FND-SAFE-4 | `cedbffe8` `852affd0` |
 | FND-AUTHX-12 | ALREADY_FIXED_AND_VERIFIED | same-mailbox completions serialised: one account, one binding | contention 24 | — |
@@ -143,8 +145,8 @@ of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI i
 | FND-BLINDX-1 | CONFIRMED_FIXED | `detachGroupChatMember` no longer re-creates a placeholder key | participantInfoRelease 7 | `852affd0` |
 | FND-BLINDX-2 | CONFIRMED_FIXED (no dedicated test) | no query inside the fill / cancel transactions | automaticReplacement 12, accountDeletionSeat 9 | `852affd0` |
 | FND-BLINDX-3 | CONFIRMED_FIXED | `ensureGroupChat` repair does not re-add a vacated seat | profileRemnants 11 | `852affd0` |
-| FND-BLINDX-4 | CONFIRMED_OPEN (production data) · tool ready | legacy `awaiting_acceptance` meeting; closed by the correction script task (§6) | legacyAcceptanceClosure unit 8, script 15 | `852affd0` |
-| FND-BLINDX-5 | CONFIRMED_OPEN (production data) · tool ready | legacy rows; the other correction tasks (§6) | script 15 | `852affd0` |
+| FND-BLINDX-4 | CONFIRMED_OPEN · OWNER_REVIEW_PENDING (the one legacy meeting carries a legacy payment record: the tool refuses it, nothing was changed) | legacy `awaiting_acceptance` meeting; closed by the correction script task (§6) | legacyAcceptanceClosure unit 8, script 15 | `852affd0` |
+| FND-BLINDX-5 | CONFIRMED_FIXED · DATA_CLEANUP_VERIFIED (§6; 3 team groups whose zone is not unambiguous left as they are) | legacy rows; the other correction tasks (§6) | script 15 | `852affd0` |
 | FND-BLINDX-6 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists | — | — |
 | FND-BLINDX-7 | CONFIRMED_FIXED | profile snapshots removed under a cancelled meeting | profileRemnants 11 | `852affd0` |
 | FND-BLINDX-8 | CONFIRMED_FIXED (blind pushes) · CONFIRMED_OPEN (other push types, NL-1) | blind dispatch records store no recipient uid; other types keep `userIds` because the account deletion finds key-embedded uids through it | dispatch log privacy 6 | `852affd0` |
@@ -166,23 +168,26 @@ of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI i
 | LEAD-1 | CONFIRMED_FIXED | 1:1 mutual like: zone and account state were checked only before the match transaction; now re-read inside it | mutualMatch 14 (new test M) | `852affd0` |
 | LEAD-2 | OWNER_REVIEW_PENDING | post-meeting mutual choice opens no direct room when the two no longer share a zone (decision "same zone only" applied literally) | zoneGate 9 | `852affd0` |
 
+| LEAD-3 | CONFIRMED_OPEN (low) | 60 function services that were not part of this rollout still carry the unused variable `AVATAR_UPLOAD_ALLOWED_UIDS` (beta account ids) in their environment. No code reads it any more; the avatar entry point no longer has it. It leaves each service with its next deploy (the dotenv no longer contains it); redeploying 60 unchanged functions only for this was not done (cost rule, "no blanket redeploy"). | final service check | — |
+| LEAD-4 | CONFIRMED_FIXED (production) | `beginAvatarGenerationFromOnboardingPhotos` and `approveAvatarCandidate` carried a corrupted `RESEND_FROM_EMAIL` (display name stored as `???`, from an earlier bare deploy). Neither sends mail; the guard flagged the difference and the change was declared (`--allow-change-key`). | guard dry run and deploy log | — |
+
 ## 4. Gates
 
 | Gate | Was blocked by | State now |
 |---|---|---|
-| G1 | privacy notice not published | open — notice to be published in this round (D2), then `cleanupAvatarMedia`, `purgeAccountDeletionRetention` |
+| G1 | privacy notice not published | **done 2026-12-13.** Order kept: report-closure code live first (batches M1 / M3), then `cleanupAvatarMedia` + `purgeAccountDeletionRetention` (batch G1, `SANCTION_IDENTITY_HMAC_KEY` bound), then the notice (Hosting, 2026-12-12T22:18Z). `PRODUCTION_DEPLOYED`; a real account deletion on the new revisions was not observed (none happened; no test account was deleted). Publication is not a finding on lawfulness: OWNER-LEGAL-01…05 stay open. |
 | G2 | secret | done 2026-12-06; re-checked 2026-12-12 (version 1 enabled) |
 | G3 | index `edges.counterpartUid` | done 2026-12-06; composites 40 / 40 READY on 2026-12-12 |
-| G4 | old clients cannot stamp | hold lifted by D1; code in wave 1 (BLIND3) |
-| G5 | functions before rules | done 2026-12-06; applies again to this round's rules |
-| G6 | data migrations | approved by D4; inventory → dry-run → apply per item (§6) |
-| G7 | orphan function deletion | approved by D5 after purpose + non-use proof (§7) |
+| G4 | old clients cannot stamp | hold lifted by D1. `PRODUCTION_DEPLOYED` 2026-12-13 (batch B1: `prepareSafetyStampProximity` new, `submitSafetyStamp`, `submitSafetyStampFollowUp`). Radio behaviour: `REQUIRES_DEVICE_VERIFICATION`; the store build does not send the new proof (`CLIENT_RELEASE_PENDING`). |
+| G5 | functions before rules | kept again on 2026-12-13: all 14 function batches first, Rules after (`86537756`). |
+| G6 | data migrations | applied 2026-12-13 per item (§6): inventory → dry run → apply → residual dry run. |
+| G7 | orphan function deletion | done 2026-12-13 (§7): 4 orphans + 3 removed legacy auth functions. |
 | G8 | recommender image | approved by D5 (§8) |
 | G9 / G10 | client release, iOS | not in this round: `CLIENT_RELEASE_PENDING`, `REQUIRES_DEVICE_VERIFICATION` |
-| G11 | old clients send an unfiltered block list | hold lifted by D1; code in wave 1 (AUTHZ) |
-| G12 | `AVATAR_UPLOAD_ALLOWED_UIDS` in dotenv + manifest | `SOURCE_FIXED`, `LOCAL_TESTS_VERIFIED` (`6565fd09`): the admission no longer reads any uid allowlist; manifest key removed (31 plain keys). Left: remove the key from the deploy dotenv and redeploy `beginAvatarGenerationFromOnboardingPhotos` with the removal declared to the guard. |
-| G13 | one orphan open blind application | clean-up approved by D4 / D5 (OPS, BLIND3) |
-| G14 | traffic pins on two services | Cause found in the admin-activity audit log (see below). Left: redeploy, verify the new revision, `update-traffic --to-latest`. |
+| G11 | old clients send an unfiltered block list | hold lifted by D1. `PRODUCTION_DEPLOYED` 2026-12-13: `reportAndBlockUser` writes `ownerVisible`, new trigger `onBlockEdgeCreated`, Rules `86537756`. Edges written before carry no marker and are not back-filled (the reporter's own list stays empty for them; the server still excludes the pair) — owner item. |
+| G12 | `AVATAR_UPLOAD_ALLOWED_UIDS` in dotenv + manifest | **done 2026-12-13.** Key removed from the deploy dotenv (31 keys) and from `beginAvatarGenerationFromOnboardingPhotos` (batch V1, `--allow-remove-key`); the live revision has no such variable. Residue: LEAD-3. |
+| G13 | one orphan open blind application | **done 2026-12-13.** Application closed with its questionnaire by the correction script (re-run 0), then `blindMeetingMatchingTick` deployed (batch B4); its first scheduled run on the new revision answered 200. |
+| G14 | traffic pins on two services | **done 2026-12-13.** Fresh revisions `getchatrealprofilephoto-00016-tol` and `approveavatarcandidate-00022-xar` (batch V2) got a zero-traffic tag: both loaded and refused an unauthenticated call from the function code (`UNAUTHENTICATED`, no error log). Then `update-traffic --to-latest`; tags removed; both services `Ready` True and follow LATEST. Rollback: `getchatrealprofilephoto-00007-doq` (its image must still exist to be usable — not re-checked) / `approveavatarcandidate-00019-xir`. |
 
 ## 5. Owner follow-up (stays open until the owner closes it)
 
@@ -193,6 +198,18 @@ of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI i
 | OWNER-LEGAL-03 | Undecided periods: block relations, appeal text and evidence, deletion audit records, dispatch-log TTL, phone hash, and other operational logs | `RETENTION_POLICY_REVIEW_PENDING` |
 | OWNER-LEGAL-04 | Whether existing users need a separate notice or renewed consent | `REQUIRES_LEGAL_REVIEW` |
 | OWNER-LEGAL-05 | Long-term retention review procedure for permanent bans and indefinite suspensions | `OWNER_REVIEW_PENDING`, `RETENTION_POLICY_REVIEW_PENDING` |
+| OWNER-Q-01 | FND-MOD3-1: a sanctioned account loses its session within an hour. Appeal works (ticket); in-app withdrawal, consent change and the appeal result need a session. A = keep the support address and hosted pages on the refusal screen (done in the client, unreleased); B = add a ticket-based withdrawal later | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-02 | FND-BLINDX-4: the one legacy `awaiting_acceptance` meeting carries a legacy payment record; the clean-up refuses it. Decide what the payment record means (refunded / never charged / to be settled) before the meeting is closed | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-03 | LEAD-2: after a meeting, a mutual choice opens no direct room when the two no longer share a campus-life zone ("same zone only" applied literally) | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-04 | No screen for withdrawing an optional consent exists anywhere in the client; restricted accounts cannot use the in-app inquiry (they have the appeal form and the support address) | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-05 | Block edges written before 2026-12-13 carry no `ownerVisible` marker: the reporter's own block list does not show them (the pair stays excluded by the server). Back-fill or leave | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-06 | FND-AUTHZ3-1 (low): `recommendationExclusions` shows the owner the app uid of a Kakao friend | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-07 | FND-MOD-9: a sanction of an account without a verified mailbox cannot follow a withdrawal (no new identifier was introduced) | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-08 | Direct create of `app_issue_reports` / `app_inquiries` stays allowed by Rules so that support stays reachable; launch routing of the sanction screen uses the device clock until the server answer arrives | `OWNER_REVIEW_PENDING` |
+| OWNER-Q-09 | NL-1 / NL-1b: non-blind dispatch records and operator log lines keep account ids; dispatch-log TTL undecided (part of OWNER-LEGAL-03) | `RETENTION_POLICY_REVIEW_PENDING` |
+| OWNER-Q-10 | The verification record keeps the raw phone number next to the keyed hash; period undecided (part of OWNER-LEGAL-03). `adultIdentityOwnershipBackfillCli` was never run | `RETENTION_POLICY_REVIEW_PENDING` |
+| OWNER-Q-11 | 3 team groups without an unambiguous campus-life zone were left unfilled; the suspension sweep handles at most 200 accounts per run | `OWNER_REVIEW_PENDING` (low) |
+| CLIENT-REL | Every client change of this round (`8689ee24`, `7b87b0c4`, earlier client commits) is unreleased: no store build carries it. `refreshMyAccountState`, the hidden-content callables and the stamp proximity proof are live on the server and unused until then | `CLIENT_RELEASE_PENDING`, `REQUIRES_DEVICE_VERIFICATION` |
 
 Publishing the notice does not close any of these.
 
@@ -213,19 +230,34 @@ Rollback targets: `getchatrealprofilephoto-00007-doq`, `approveavatarcandidate-0
 |---|---|---|---|---|
 | Operator uid on `users/{uid}` (`moderationActionedBy`, `moderationRestoredBy`) | 1 user document, both fields; 0 public posts / comments with the fields (dry runs of 2026-12-12 and 2026-12-13) | 2026-12-13 ≈ 00:30 KST: `scripts/moderation_operator_id_migration.mjs --apply --task strip --allow-production` → 1 document stripped (2 fields deleted, nothing else on the document changed) | the operator stays on the server-only audit record, as designed | second run: 0 documents with the fields. Script tests 2 / 2 (emulator, run alone). |
 | Operator free text on `users/{uid}` (`moderationActionReason`, `moderationRestoreReason`) | 1 user document, both fields; account not under a sanction; both texts already on audit records | 2026-12-13 ≈ 00:30 KST: `scripts/moderation_notice_migration.mjs --apply --task user-reason --allow-production` → 1 document cleaned, 0 audit records created | — | second run: 0 documents with free text. Script tests 4 / 4. |
-| Legacy account reports without `reportKind` | 3 | not back-filled (the `report-kind` task was deliberately not run): they are closed / destroyed by the legacy-report clean-up of this round (§26.2), pending its script and test | — | pending |
+| Legacy account reports without `reportKind` | 3 open, all unlinkable (target and reporter without account or identity record), none case-restricted (dry runs before and after the functions deploy) | 2026-12-13 ≈ 07:06 KST, after batches M1 / M3: `scripts/moderation_legacy_report_cleanup.mjs --apply --expect 3 --allow-production` → `closedAndDestroyed 3`, `closedAndKept 0` | nothing kept | re-run: 0 open, 0 candidates; `reports` collection 0 documents |
 | Reminder tasks | 9 promises scanned, 0 without a task | nothing to do | — | dry run 2026-12-12 |
+
+| Open application of a withdrawn applicant (G13) | 1 open application without a `users` document, solo, not bound to a meeting; 1 questionnaire document | 2026-12-13: `blindx_residue_correction.mjs --apply --allow-production --task withdrawn-applications` → closed 1 | — | re-run 0 |
+| Profile copy of a vacated seat | 1 (in the legacy `awaiting_acceptance` meeting) | task `public-profiles` → deleted 1 | — | re-run 0 |
+| Questionnaires of accounts that no longer exist | 2 documents of missing accounts (1 went with the application above) | task `orphan-questionnaires` → 1 account cleared | questionnaires of the 4 existing accounts | re-run 0 |
+| Team members without an account | 20 entries in 16 of 17 `eventTeamSetups` | task `ghost-team-members` → removed 20; 14 teams emptied → `purge_pending` (existing 30-day purge) | 3 teams with live members | re-run 0; the deployed trigger re-derived the 17 `meetingGroups` mirrors |
+| Team group without a campus-life zone | 5 without any zone field, 1 unambiguous | task `group-zones` → filled 1 | 3 groups not filled (member without a zone 2, roster mismatch 1): not unambiguous, no value invented | re-run: `wouldFill 0` |
+| Blind dispatch records naming recipients | 3 records, 17 recipient entries in the record ids | after batches B2 / B4: task `dispatch-recipients` → moved 3 to uid-free ids | type and timestamps (de-duplication) | re-run: 0 ids / 0 fields name a recipient |
+| Legacy `awaiting_acceptance` meeting | 1 (plus 1 Play review fixture, skipped) | **not applied**: the tool refuses it (`legacy_payment_record`) | whole meeting — a payment record is the owner's decision | open (FND-BLINDX-4) |
+| Verified phone index | 7 adult verification records, 0 indexed, 0 stale / unkeyed / legacy | after batch A1: `verifiedPhoneHashIndexRepairCli --apply` (key through the environment only) → 7 indexed | — | residual dry run: `indexedRecords 7`, every other counter 0; second apply changes nothing; 7 index ids and 7 record hashes all `k1_<64 hex>` and equal |
+| Student mailbox bindings | 8 verified holders, 3 bindings | `studentEmailBindingAuditCli --apply` → 5 documents | — | 8 holders / 8 healthy bindings, 0 leftovers, 0 duplicates |
+| Season schedule mirror (NL-3) | 0 matches | nothing to do | — | dry run 2026-12-13 |
+
+Temporary recovery copies of the small collections the blind-meeting and report clean-ups write were taken outside the repository before the apply and deleted after the residual checks (2026-12-13); nothing destroyed in this round is kept in a copy.
 
 ## 7. Production resources removed
 
 | Resource | Original purpose (first commit → removal from source) | Evidence of non-use | State |
 |---|---|---|---|
-| `saveUserPhoneHash` (callable) | stores the phone hash after Kakao login, for contact blocking (`3f862f20`, 2026-04-08 → removed from source in `a6c95c9c`, 2026-09-03) | no export in `functions/src`, no caller in `lib/`; Cloud Monitoring `request_count`: no series in the last 42 days. Earlier than that cannot be checked (metric retention 6 weeks, `_Default` log bucket 30 days) — not claimed as zero. Live revision `00007-kig` (2026-08-09). | to delete (D5) |
-| `onUserPhoneHashUpsert` (Firestore trigger on `userPrivate/{uid}`) | mutual contact-block edges when a phone hash appears (same commits) | same; no invocation in 42 days. Live revision `00005-tan`. | to delete (D5) |
-| `onFestivalChatMessageCreated` (trigger on `festivalChatRooms/{roomId}/messages/{messageId}`) | festival web chat push (`232e6508`, 2026-05-27 → `8978d53c`, 2026-08-30 "retire festival web") | same; no invocation in 42 days. Live revision `00001-haj`. | to delete (D5) |
-| `sendUpcomingPromiseReminderPushes` (15-minute schedule) | reminder one hour before a promise (`d6dc66b6`, 2026-04-15); replaced by `schedulePromiseReminderTask` + `dispatchPromiseReminder` (Cloud Tasks queue `dispatchPromiseReminder`, RUNNING); export removed in `7e9921a0` (2026-12-02), a unit test pins its absence | the live copy is still invoked by its scheduler job (4,033 runs in 42 days, all 2xx) — the deployed revision is the old no-op. The two replacement functions and the queue are live. | to delete with its scheduler job (D5); the Cloud Tasks queue and its tasks are not touched |
+| `saveUserPhoneHash` (callable) | stores the phone hash after Kakao login, for contact blocking (`3f862f20`, 2026-04-08 → removed from source in `a6c95c9c`, 2026-09-03) | no export in `functions/src`, no caller in `lib/`; Cloud Monitoring `request_count`: no series in the last 42 days. Earlier than that cannot be checked (metric retention 6 weeks, `_Default` log bucket 30 days) — not claimed as zero. Live revision `00007-kig` (2026-08-09). | **deleted 2026-12-13** |
+| `onUserPhoneHashUpsert` (Firestore trigger on `userPrivate/{uid}`) | mutual contact-block edges when a phone hash appears (same commits) | same; no invocation in 42 days. Live revision `00005-tan`. | **deleted 2026-12-13** |
+| `onFestivalChatMessageCreated` (trigger on `festivalChatRooms/{roomId}/messages/{messageId}`) | festival web chat push (`232e6508`, 2026-05-27 → `8978d53c`, 2026-08-30 "retire festival web") | same; no invocation in 42 days. Live revision `00001-haj`. | **deleted 2026-12-13** |
+| `sendUpcomingPromiseReminderPushes` (15-minute schedule) | reminder one hour before a promise (`d6dc66b6`, 2026-04-15); replaced by `schedulePromiseReminderTask` + `dispatchPromiseReminder` (Cloud Tasks queue `dispatchPromiseReminder`, RUNNING); export removed in `7e9921a0` (2026-12-02), a unit test pins its absence | the live copy is still invoked by its scheduler job (4,033 runs in 42 days, all 2xx) — the deployed revision is the old no-op. The two replacement functions and the queue are live. | **deleted 2026-12-13** with its scheduler job (the live body only logged "skipped: exact task queue is active"); queue `dispatchPromiseReminder` untouched, RUNNING |
 
 Checked on 2026-12-12 before deletion (read-only): the collections the three orphan functions act on are empty — `userPrivate` (top-level documents) 0, `festivalChatRooms` 0, `phoneHashIndex` 0. The live `onUserPhoneHashUpsert` code writes `phoneHashIndex` and logs the hash, and the live `saveUserPhoneHash` lets a signed-in caller write a phone hash into `userPrivate/{uid}`; both are a reachable surface until deleted. Reminder replacement: queue `dispatchPromiseReminder` RUNNING, 0 queued tasks; request logs of `dispatchPromiseReminder` / `schedulePromiseReminderTask` in the last 30 days contain only the 403s of 2026-12-06 (unauthenticated probes of that rollout) and no error entry. No reminder was due in that window, so a production dispatch was **not observed**; the evidence for the new path is the emulator suites and the back-fill dry-run (9 promises scanned, 0 without a task). Superseded image `recs-pipeline:zone-3e48faa4-20261212` (first build of this round) is listed here for removal; not removed yet.
+
+**2026-12-13.** Deleted with `firebase functions:delete`: the four above (06:05 KST; afterwards 115 functions, no scheduler job of the reminder name, no Eventarc trigger of the two triggers) and, after the functions deploy, the three callables removed from source — `createFirebaseCustomToken`, `completeStudentEmailLink`, `sendStudentVerificationEmail` (request logs of the last 30 days: only the unauthenticated probes of the 2026-12-06 rollout; no caller in `lib/` or `public/`; earlier than the log retention is not claimed). Live function set afterwards: 117, identical to the exports of the source. Superseded recommender image `recs-pipeline:zone-3e48faa4-20261212` (`sha256:2337c55a…`) deleted after confirming all 11 jobs run `sha256:1aabbb71…`; `latest`, `privacy-gate-501f6dc-20260905` and the recovery tags were not touched.
 
 ## 8. Recommender
 
@@ -291,7 +323,85 @@ with the client clean-up so the newest client always enforces.
 
 ## 9. Deploy log
 
-(filled per batch: target · previous revision · new revision · serving revision · guard · verification)
+### 9.1 Function batches (2026-12-13, guarded script, one deploy per function)
+
+Source: the merged tree (`7e951578`, identical to `9c45bb01`). Every batch: env contract PASS, env regression guard PASS with the declared keys only, predeploy build PASS, then the post-check (new revision ready, 100 % of traffic, declared secrets bound, callables refuse an unauthenticated empty call with 401 / 403 / 400 and never 5xx). "Forced" = the symbol comparison called the function unchanged but a file it runs changed in this round.
+
+| Batch | Function | Previous revision | New revision (serving 100 %) | Note |
+|---|---|---|---|---|
+| A1-phone-hash | `verifyAdultIdentityAfterLogin` | `00004-ful` | `00005-piy` |  |
+| A1-phone-hash | `syncContactBlocks` | `00009-rin` | `00010-gon` |  |
+| A2-primary-auth | `sendPrimaryStudentEmailLink` | `00004-ray` | `00005-foj` |  |
+| A2-primary-auth | `completePrimaryStudentEmailAuth` | `00003-veb` | `00004-bem` |  |
+| A2-primary-auth | `recordTermsAcceptance` | `00002-ciq` | `00003-zax` |  |
+| A2-primary-auth | `purgeExpiredEmailLinkTokens` | `00005-bid` | `00006-yos` |  |
+| A3-onBlockEdgeCreated | `onBlockEdgeCreated` | — | `00001-quq` | new; retry on (`--allow-failure-policy`) |
+| M1-moderation-console | `decideCommunityReport` | `00003-cuz` | `00004-xob` |  |
+| M1-moderation-console | `decideCommunityReporterSanction` | `00001-mof` | `00002-buv` |  |
+| M1-moderation-console | `setCommunityReportReviewing` | `00002-tag` | `00003-vum` |  |
+| M1-moderation-console | `getCommunityModerationReport` | `00001-ref` | `00002-ban` |  |
+| M1-moderation-console | `listCommunityModerationReports` | `00002-mem` | `00003-cuq` |  |
+| M1-moderation-console | `listCommunityReporterFindings` | `00001-hav` | `00002-yub` |  |
+| M1-moderation-console | `liftCommunitySanction` | `00001-kob` | `00002-xax` |  |
+| M1-moderation-console | `decideCommunityAppeal` | `00001-wir` | `00002-hib` |  |
+| M1-moderation-console | `setCommunityLegalHold` | `00001-hih` | `00002-zuf` |  |
+| M1-moderation-console | `clearCommunityLegalHold` | `00001-yuy` | `00002-yoz` |  |
+| M1-moderation-console | `restoreCommunityAccount` | `00002-pog` | `00003-rub` |  |
+| M1-moderation-console | `checkCommunityModerationDeadlines` | `00002-boy` | `00003-soc` |  |
+| M1-moderation-console | `decideCommunityRetentionReview` | `00001-lac` | `00002-yif` |  |
+| M1-moderation-console | `getCommunityAppeal` | `00001-qub` | `00002-dep` |  |
+| M1-moderation-console | `getCommunityModerationAccess` | `00003-yik` | `00004-qoc` |  |
+| M1-moderation-console | `liftDeletedAccountSanction` | `00001-hac` | `00002-val` |  |
+| M1-moderation-console | `listCommunityAppeals` | `00001-miz` | `00002-met` |  |
+| M1-moderation-console | `listCommunityRetentionReviews` | `00001-zim` | `00002-col` |  |
+| M2-new-callables | `refreshMyAccountState` | — | `00001-foy` | new |
+| M2-new-callables | `listCommunityHiddenContent` | — | `00001-xul` | new |
+| M2-new-callables | `decideCommunityHiddenContent` | — | `00001-rup` | new |
+| M3-reports-bamboo-appeal | `reportAndBlockUser` | `00011-wiq` | `00012-lac` |  |
+| M3-reports-bamboo-appeal | `reportBambooContent` | `00002-dip` | `00003-bik` |  |
+| M3-reports-bamboo-appeal | `submitSafetyAppeal` | `00001-jow` | `00002-hek` | forced |
+| M3-reports-bamboo-appeal | `submitSafetyAppealWithTicket` | `00001-zag` | `00002-fod` | forced |
+| M3-reports-bamboo-appeal | `createCommunityComment` | `00004-vux` | `00005-tuv` |  |
+| M3-reports-bamboo-appeal | `createCommunityPost` | `00004-vat` | `00005-den` |  |
+| M3-reports-bamboo-appeal | `deleteCommunityComment` | `00002-joh` | `00003-xep` |  |
+| M3-reports-bamboo-appeal | `deleteCommunityPost` | `00002-jin` | `00003-sec` |  |
+| B1-stamp | `prepareSafetyStampProximity` | — | `00001-fiw` | new |
+| B1-stamp | `submitSafetyStamp` | `00002-med` | `00003-miy` |  |
+| B1-stamp | `submitSafetyStampFollowUp` | `00003-raw` | `00004-xaj` | forced |
+| B2-blind | `blindMeetingAction` | `00020-dip` | `00021-fiw` |  |
+| B2-blind | `blindMeetingOps` | `00004-dux` | `00005-mav` |  |
+| B2-blind | `blindMeetingLifecycleTick` | `00006-jug` | `00007-cip` |  |
+| B3-season | `createSeasonMeetingDepositIntent` | `00003-bav` | `00004-hiv` |  |
+| B3-season | `cancelSeasonMeeting` | `00003-nof` | `00004-yol` |  |
+| B3-season | `reportSeasonMeetingNoShow` | `00003-nar` | `00004-hot` | forced |
+| B3-season | `claimSeasonMeetingReplacementSeat` | `00003-cis` | `00004-xof` | forced |
+| B3-season | `refundSeasonMeetingDeposit` | `00003-fin` | `00004-rik` | forced |
+| B4-matching-tick | `blindMeetingMatchingTick` | `00006-fes` | `00007-zus` |  |
+| B5-match-triggers | `onInteractionCreated` | `00010-gul` | `00011-fun` |  |
+| B5-match-triggers | `onRecEventCreated` | `00009-daq` | `00010-veg` |  |
+| V1-avatar-g12 | `beginAvatarGenerationFromOnboardingPhotos` | `00006-wix` | `00007-duf` | `RESEND_FROM_EMAIL` corrected (LEAD-4) |
+| V2-g14 | `approveAvatarCandidate` | `00019-xir` | `00022-xar` | traffic moved by hand after the tag check (G14); `RESEND_FROM_EMAIL` corrected (LEAD-4) |
+| V2-g14 | `getChatRealProfilePhoto` | `00007-doq` | `00016-tol` | forced; traffic moved by hand after the tag check (G14); `RESEND_FROM_EMAIL` corrected (LEAD-4) |
+| G1-deletion-retention | `cleanupAvatarMedia` | `00016-cap` | `00017-rew` |  |
+| G1-deletion-retention | `purgeAccountDeletionRetention` | `00007-din` | `00008-yus` |  |
+
+Declared environment changes: `--allow-remove-key AVATAR_UPLOAD_ALLOWED_UIDS` (every batch whose live service had it), `--allow-add-key KAKAO_APP_ID` / `IAP_VERIFICATION_MODE` (services last deployed before those keys existed), `--allow-change-key RESEND_FROM_EMAIL` (V1, V2). No other key changed. 62 function services were not deployed and kept their revision.
+
+### 9.2 Secret `PHONE_HASH_HMAC_KEY` after the deploy (read-only check)
+
+Version 1 ENABLED (the only version). Secret-level `secretAccessor`: one member, the runtime (default compute) service account; no public member; no other role bound on the secret. Bound as an environment secret, version 1, to exactly `verifyAdultIdentityAfterLogin` and `syncContactBlocks`; both run as that service account, serve their latest revision and are `Ready`. The value was never printed; the repair CLI received it through its process environment.
+
+### 9.3 Rules, Hosting
+
+| Target | Previous | New | Verification |
+|---|---|---|---|
+| Firestore Rules | ruleset `fef2099d` (2026-12-06; copy kept in `.tmp/lead-tools/deploy2/live_firestore_before.rules`) | `86537756`, released 2026-12-12T22:14:29Z | live source equals `firestore.rules` of the merged tree; compile warning `Invalid variable name: request` at line 1948 is in a function that the previous ruleset already had |
+| Hosting `seolleyeon-final` | release of 2026-12-06 | released 2026-12-12T22:18Z (2026-12-13 07:18 KST) through the publish guard (`policy pages: effective date 2026-12-12`) | 8 public pages fetched and equal to `public/` (privacy, terms, support, account deletion, sign-up guide, e-mail link page, index, child safety). The notice states the effective date 2026-12-12; it went live the following morning — no publish time is stated anywhere on the pages |
+| Storage Rules | `bc7c8aa0` (2026-08-09) | not deployed (file unchanged) | — |
+
+### 9.4 Not verified in production
+
+No sanctioned account, report, account deletion, stamp or adult verification was exercised against production (no real account was sanctioned or deleted, no payment made). Evidence for behaviour is the emulator suites (CI 13 / 13 and the local 63-step sweep); production evidence is limited to: new revisions load and serve, refuse unauthenticated calls, scheduled functions ran once or more on the new revisions with 200 (`blindMeetingMatchingTick`, `blindMeetingLifecycleTick`, `checkCommunityModerationDeadlines`), no error-level log, and the data checks of §6. A real mail round trip: NOT RUN. Devices, BLE, store builds: NOT RUN.
 
 ## 10. Not in this round (kept open)
 
