@@ -16,7 +16,16 @@ class RequiredUpdateScreen extends StatelessWidget {
     required this.onRetry,
     this.onSignOut,
     this.isRetrying = false,
+    this.openExternal,
   });
+
+  /// 업데이트 없이도 열려 있어야 하는 경로. 앱 본 화면이 막혀도 탈퇴,
+  /// 개인정보 열람·삭제 요청, 이용 제한 이의신청, 문의는 막지 않는다 — 이
+  /// 화면이 그 유일한 입구가 될 수 있으므로 웹 안내와 메일 주소를 직접 준다.
+  static const String accountDeletionGuideUrl =
+      'https://seolleyeon.com/account-deletion';
+  static const String supportGuideUrl = 'https://seolleyeon.com/support';
+  static const String supportEmail = 'support@seolleyeon.com';
 
   final String? storeUrl;
 
@@ -30,12 +39,24 @@ class RequiredUpdateScreen extends StatelessWidget {
 
   final bool isRetrying;
 
+  /// 테스트에서 실제 브라우저를 띄우지 않기 위한 주입점.
+  final Future<void> Function(Uri uri)? openExternal;
+
+  Future<void> _open(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    final open = openExternal;
+    if (open != null) {
+      await open(uri);
+      return;
+    }
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
   Future<void> _openStore() async {
     final url = storeUrl;
     if (url == null) return;
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    await _open(url);
   }
 
   @override
@@ -104,6 +125,39 @@ class RequiredUpdateScreen extends StatelessWidget {
                     ),
                   ),
                 ],
+                const SizedBox(height: 24),
+                const Divider(height: 1),
+                const SizedBox(height: 16),
+                Text(
+                  '계정 삭제, 개인정보 열람·삭제 요청, 이용 제한에 대한 이의신청과 '
+                  '문의는 업데이트하지 않아도 할 수 있어요.',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: AppColors.textSecondary,
+                    height: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  children: [
+                    TextButton(
+                      key: const ValueKey('required-update-account-deletion'),
+                      onPressed: () => _open(accountDeletionGuideUrl),
+                      child: const Text('계정 삭제 안내'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('required-update-support'),
+                      onPressed: () => _open(supportGuideUrl),
+                      child: const Text('고객지원'),
+                    ),
+                  ],
+                ),
+                const SelectableText(
+                  supportEmail,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppColors.textSecondary),
+                ),
               ],
             ),
           ),
