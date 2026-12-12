@@ -106,7 +106,12 @@ Rollback targets: `getchatrealprofilephoto-00007-doq`, `approveavatarcandidate-0
 
 ## 6. Production data clean-up
 
-(filled per item: inventory count · deleted · corrected · kept and why · verification)
+| Item | Inventory (read-only) | Applied | Kept and why | Verification |
+|---|---|---|---|---|
+| Operator uid on `users/{uid}` (`moderationActionedBy`, `moderationRestoredBy`) | 1 user document, both fields; 0 public posts / comments with the fields (dry runs of 2026-12-12 and 2026-12-13) | 2026-12-13 ≈ 00:30 KST: `scripts/moderation_operator_id_migration.mjs --apply --task strip --allow-production` → 1 document stripped (2 fields deleted, nothing else on the document changed) | the operator stays on the server-only audit record, as designed | second run: 0 documents with the fields. Script tests 2 / 2 (emulator, run alone). |
+| Operator free text on `users/{uid}` (`moderationActionReason`, `moderationRestoreReason`) | 1 user document, both fields; account not under a sanction; both texts already on audit records | 2026-12-13 ≈ 00:30 KST: `scripts/moderation_notice_migration.mjs --apply --task user-reason --allow-production` → 1 document cleaned, 0 audit records created | — | second run: 0 documents with free text. Script tests 4 / 4. |
+| Legacy account reports without `reportKind` | 3 | not back-filled (the `report-kind` task was deliberately not run): they are closed / destroyed by the legacy-report clean-up of this round (§26.2), pending its script and test | — | pending |
+| Reminder tasks | 9 promises scanned, 0 without a task | nothing to do | — | dry run 2026-12-12 |
 
 ## 7. Production resources removed
 
