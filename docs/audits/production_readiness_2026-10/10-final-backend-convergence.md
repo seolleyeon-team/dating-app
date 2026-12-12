@@ -63,6 +63,109 @@ production verification · left. Rows are filled as work finishes.
 |---|---|---|---|---|---|---|---|---|---|---|
 | PR-161 | merge after verification | 13 / 13, CLEAN | lead | — | CI | `85d6db19` | 13 / 13 at `34cc4ad0` | code candidate `d9702d37` was rolled out on 2026-12-06 (`09` §8.4) | `09` §8.4 | — |
 
+### 3.1 FND items of ledger 09 (every id, none omitted)
+
+Source state only: nothing in this table is deployed until §9 says so. "Tests" are the suites
+of the lead's local CI-equivalent run (2026-12-13) unless marked otherwise; CI is recorded in §9.
+
+| ID | State | What / evidence | Tests (lead run on the final tree unless noted) | Commit |
+|---|---|---|---|---|
+| FND-SAFE-1 | ALREADY_FIXED_AND_VERIFIED | index `edges.counterpartUid` READY since 2026-12-06 (G3) | — | — |
+| FND-SAFE-2 | CONFIRMED_FIXED | appeal of a sign-in-disabled account through a one-use ticket issued by the refused sign-in | moderation findings F5, lifecycle L13 | `852affd0` |
+| FND-SAFE-3 | CONFIRMED_FIXED | block edges carry `ownerVisible`; an owner reads only marked edges (G11) | rules 474, attack 210, reportAndBlock 21 | `cedbffe8` `852affd0` |
+| FND-SAFE-4 | CONFIRMED_FIXED | legacy e-mail completion removed: callables, hosted-page write, rule branch | rules 474, sanctionIdentityRegistry 20, hosted-page contract test | `cedbffe8` `852affd0` |
+| FND-SAFE-5 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists in ledger 09 / 10 or the working notes | — | — |
+| FND-SAFE-6 | ALREADY_FIXED_AND_VERIFIED | the callable that logged the raw uid no longer exists | appCheckPolicy unit pin | `852affd0` |
+| FND-SAFE-7 | ALREADY_FIXED_AND_VERIFIED | no query inside the safety-store transactions | safetyStore 17, contention 24 | — |
+| FND-SAFE-8 | CONFIRMED_OPEN (production data) | 3 unlinkable legacy reports; clean-up script ready, applied after the functions deploy (§6) | script test 3 | `852affd0` |
+| FND-SAFE-9 | ALREADY_FIXED_AND_VERIFIED | console decisions go through the safety store | accounts R5, console M6, closure C4 | — |
+| FND-SAFE-10 | OWNER_REVIEW_PENDING | retention / review-date policy items of ledger 09 line 261; no period invented | — | — |
+| FND-SAFE-11 | ALREADY_FIXED_AND_VERIFIED | the legacy binding hook no longer exists | studentEmailBinding unit pin | `852affd0` |
+| FND-HIDE-1 | CONFIRMED_FIXED | account deletion writes no shared time on a deleted account's Bamboo documents | Bamboo deletion linkage 2 | `852affd0` |
+| FND-HIDE-2 | ALREADY_FIXED_AND_VERIFIED | comments under a hidden post refused by Rules (`bambooPostVisibleAt`); the server now relies on it | rules 474 | — |
+| FND-HIDE-3 | ALREADY_FIXED_AND_VERIFIED | `users/{uid}` client create refused | rules 474 | — |
+| FND-HIDE-4 | CONFIRMED_FIXED (client) · CLIENT_RELEASE_PENDING | sanction screen: withdrawal, settings, support; the sessionless mode names the support address and hosted pages | account_sanction 130 (Flutter 1943) | `8689ee24` |
+| FND-HIDE-5 | CONFIRMED_OPEN (structural, reduced) | content hidden by one decision disappears at one moment | content hide H1–H3 | — |
+| FND-HIDE-6 | CONFIRMED_OPEN — accepted by owner decision D1 | old builds' "my posts" query | — | — |
+| FND-HIDE-7 | CONFIRMED_OPEN — accepted by owner decision D1 | old builds' error on a hidden post detail | — | — |
+| FND-MOD-1 | CONFIRMED_FIXED (server + client) · CLIENT_RELEASE_PENDING | hide job re-writes comments under a held post; the client watches the post document and drops post + comments | content hide H2; post_detail_hidden_content 17 | `852affd0` `8689ee24` |
+| FND-MOD-2 | CONFIRMED_FIXED | ended timed suspension lifted on the server clock (sweep + `refreshMyAccountState`) | suspension expiry 6, lifecycle L14 | `852affd0` |
+| FND-MOD-3 | CONFIRMED_FIXED | which sanction hides content is an explicit decision (`contentAction`) | content hide 7, hardening H3/H7 | `852affd0` |
+| FND-MOD-4 | CONFIRMED_FIXED | restore un-hides | content hide H4–H6, retention M1 | `852affd0` |
+| FND-MOD-5 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists (ledger 09 line 385 lists 1, 2, 3/4, 6, 7, 9, 12, 13, 15, 16) | — | — |
+| FND-MOD-6 | CONFIRMED_FIXED | report after withdrawal: response-time floor + jitter | findings F2 | `852affd0` |
+| FND-MOD-7 | CONFIRMED_FIXED | appeal may cite a sanction that is not in the store | findings F3 | `852affd0` |
+| FND-MOD-8 | NOT_REPRODUCED_WITH_EVIDENCE | as FND-MOD-5 | — | — |
+| FND-MOD-9 | CONFIRMED_OPEN — OWNER_REVIEW_PENDING | a sanction of an account without a verified mailbox cannot follow a withdrawal | safetyStore pin | — |
+| FND-MOD-10 | NOT_REPRODUCED_WITH_EVIDENCE | as FND-MOD-5 | — | — |
+| FND-MOD-11 | NOT_REPRODUCED_WITH_EVIDENCE | as FND-MOD-5 | — | — |
+| FND-MOD-12 | CONFIRMED_FIXED | `createFirebaseCustomToken` removed from source; production function deleted after the deploy (§7) | findings F4, sanctionIdentityRegistry | `852affd0` |
+| FND-MOD-13 | CONFIRMED_FIXED | appeal tickets capped per target | findings F1 | `852affd0` |
+| FND-MOD-14 | NOT_REPRODUCED_WITH_EVIDENCE | as FND-MOD-5 | — | — |
+| FND-MOD-15 | CONFIRMED_FIXED | closed report destroyed; minimal stub only for legal hold / follow-up / reporter review / open appeal | report closure 12, lifecycle 14, retention 4 | `852affd0` |
+| FND-MOD-16 | CONFIRMED_FIXED (ticket appeal) · OWNER_REVIEW_PENDING (FND-MOD3-1) | a sessionless sanctioned account can appeal; in-app withdrawal / consent change need a session | findings F5 | `852affd0` |
+| FND-MOD2-2 | ALREADY_FIXED_AND_VERIFIED | hidden Bamboo content not exposed (P0-3) | bambooPrivacy 10 | — |
+| FND-MOD2-4 | ALREADY_FIXED_AND_VERIFIED | first report raises one operator alert | moderation console | — |
+| FND-MOD2-5 | DATA_CLEANUP_VERIFIED | operator free text and operator uid no longer on `users/{uid}`; the two production documents cleaned 2026-12-13 (§6) | migration scripts 2 + 4; production re-run 0 | — |
+| FND-sanction-1 | ALREADY_FIXED_AND_VERIFIED | `callerAccountIsActive()` on every gated direct write | rules 474 | — |
+| FND-sanction-2 | ALREADY_FIXED_AND_VERIFIED | as FND-sanction-1 | rules 474 | — |
+| FND-sanction-3 | NOT_REPRODUCED_WITH_EVIDENCE (as a defect) | binding id stays a plain digest: unreadable by clients, deleted with the account; a keyed id hides nothing from a database reader and a migration risks the one-mailbox invariant | — | — |
+| FND-sanction-4 | ALREADY_FIXED_AND_VERIFIED | no query inside the mailbox-binding transaction | contention 24 | — |
+| FND-sanction-5 | ALREADY_FIXED_AND_VERIFIED | as FND-sanction-4 | contention 24 | — |
+| FND-ZONE-7 | ALREADY_FIXED_AND_VERIFIED | schedule lock survives an outright cancel | seasonMeetingScheduleLock 17 | — |
+| FND-ZONE-9 | ALREADY_FIXED_AND_VERIFIED | no query inside the team-accept transaction | contention 24 | — |
+| FND-ZONE-10 | CONFIRMED_FIXED (source) · production row pending (G13) | an open application whose applicant is gone is closed by the matching tick / the correction script | withdrawnApplicant 7, script 15 | `852affd0` |
+| FND-C3-1 | ALREADY_FIXED_AND_VERIFIED · REQUIRES_DEVICE_VERIFICATION (radio) | only the opposing side's proximity counts | safetyStampProximity 8, Flutter opposing-side test | — |
+| FND-C3-2 | ALREADY_FIXED (source re-read, no dedicated test) | `TickerCanceled` on closing the stamp screen | — | — |
+| FND-C3-3 | REQUIRES_DEVICE_VERIFICATION | iOS Bluetooth prompt deferred to the stamp flow — NOT COMPILED, NOT RUN on a device | Dart gate test only | — |
+| FND-C3-4 | ALREADY_FIXED_AND_VERIFIED | unused verification-token accessors removed | storage legacy token test | — |
+| FND-STAMP-1 | CONFIRMED_FIXED | blind 3:3 stamp needs opposing-side proximity; the legacy accept branch is removed (G4) | stampProximity 11 | `852affd0` |
+| FND-STAMP-2 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists | — | — |
+| FND-STAMP-3 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists | — | — |
+| FND-STAMP-4 | CONFIRMED_OPEN by design | web cannot stamp (no radio, no evidence) | server ignores client-claimed platform | — |
+| FND-SCHED2-1 | ALREADY_FIXED_AND_VERIFIED | ops dispatch view is paged | dispatch log privacy 6 | — |
+| FND-SCHED2-2 | ALREADY_FIXED_AND_VERIFIED | no Bamboo owner uid in dispatch keys | dispatch log privacy 6, schedulerResidual | — |
+| FND-SCHED2-3 | ALREADY_FIXED_AND_VERIFIED · production rows pending | account deletion removes the uid from the log; 3 old production records go with the correction script (§6) | dispatch log privacy 6 | — |
+| FND-SCHED2-4 | ALREADY_FIXED_AND_VERIFIED | a team with accepted members is never due for the empty-team purge | accountDeletionRetentionScale 10 | — |
+| FND-AUTHX-1 | CONFIRMED_FIXED | block-edge visibility (G11) | rules 474, attack 210, contactBlocks C12/C13 | `cedbffe8` `852affd0` |
+| FND-AUTHX-2 | CONFIRMED_FIXED | as FND-AUTHX-1 | as above | `cedbffe8` `852affd0` |
+| FND-AUTHX-3 | CONFIRMED_FIXED | as FND-AUTHX-1 (rollout: rules after functions) | as above | `cedbffe8` `852affd0` |
+| FND-AUTHX-4 | CONFIRMED_FIXED (source) · production cut-over pending | phone hashes keyed with `PHONE_HASH_HMAC_KEY`; secret created 2026-12-12 | phoneHashKeyring unit, index repair 3 | `852affd0` |
+| FND-AUTHX-5 | CONFIRMED_FIXED (source) · production cut-over pending | verified phone index rebuilt by the repair CLI | index repair 3 | `852affd0` |
+| FND-AUTHX-6 | CONFIRMED_FIXED | a contact match is not a full block for a pair that already matched | contactBlocks C11 | `852affd0` |
+| FND-AUTHX-7 | CONFIRMED_FIXED | leftover reservations ignored and removable; sign-in mail request / rate documents purged in the nightly token purge | contention T4c, binding audit 2, request purge 4 + 4 | `852affd0` |
+| FND-AUTHX-8 | ALREADY_FIXED_AND_VERIFIED | no e-mail hash fragment in logs | studentEmailBinding unit pin | — |
+| FND-AUTHX-9 | CONFIRMED_FIXED (tool) · production run pending | binding audit CLI repairs single verified holders, counts the rest | binding audit 2 | `852affd0` |
+| FND-AUTHX-10 | CONFIRMED_FIXED | adult-identity claim: legacy-holder lookup outside the transaction (25 concurrent claims: 21 ok + 4 engine errors before, 25 ok after — agent's measurement) | adultIdentityOwnership 16 | `852affd0` |
+| FND-AUTHX-11 | CONFIRMED_FIXED | = FND-SAFE-4 | as FND-SAFE-4 | `cedbffe8` `852affd0` |
+| FND-AUTHX-12 | ALREADY_FIXED_AND_VERIFIED | same-mailbox completions serialised: one account, one binding | contention 24 | — |
+| FND-AUTHX-13 | ALREADY_FIXED_AND_VERIFIED · residual FND-AUTHZ3-1 open | `recommendationExclusions` contract; the owner-readable target id of a Kakao friend stays (low) | rules 474 | — |
+| FND-BLINDX-1 | CONFIRMED_FIXED | `detachGroupChatMember` no longer re-creates a placeholder key | participantInfoRelease 7 | `852affd0` |
+| FND-BLINDX-2 | CONFIRMED_FIXED (no dedicated test) | no query inside the fill / cancel transactions | automaticReplacement 12, accountDeletionSeat 9 | `852affd0` |
+| FND-BLINDX-3 | CONFIRMED_FIXED | `ensureGroupChat` repair does not re-add a vacated seat | profileRemnants 11 | `852affd0` |
+| FND-BLINDX-4 | CONFIRMED_OPEN (production data) · tool ready | legacy `awaiting_acceptance` meeting; closed by the correction script task (§6) | legacyAcceptanceClosure unit 8, script 15 | `852affd0` |
+| FND-BLINDX-5 | CONFIRMED_OPEN (production data) · tool ready | legacy rows; the other correction tasks (§6) | script 15 | `852affd0` |
+| FND-BLINDX-6 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists | — | — |
+| FND-BLINDX-7 | CONFIRMED_FIXED | profile snapshots removed under a cancelled meeting | profileRemnants 11 | `852affd0` |
+| FND-BLINDX-8 | CONFIRMED_FIXED (blind pushes) · CONFIRMED_OPEN (other push types, NL-1) | blind dispatch records store no recipient uid; other types keep `userIds` because the account deletion finds key-embedded uids through it | dispatch log privacy 6 | `852affd0` |
+| FND-BLINDX-9 | CONFIRMED_FIXED | `purgeAfter` of an emptied team is not restarted | accountDeletionRetentionScale A6c | `852affd0` |
+| FND-BLINDX-10 | CONFIRMED_FIXED | `requireMeetingId` refuses a path separator | stampProximity 11 | `852affd0` |
+| FND-BLINDX-11 | NOT_REPRODUCED_WITH_EVIDENCE | no descriptive text exists (ledger 09 groups 11 / 13 under MOD) | — | — |
+| FND-BLINDX-12 | CONFIRMED_FIXED | client `verification` blob not trusted; arrival-stamp window enforced by the server | stampProximity 11 | `852affd0` |
+| FND-BLINDX-13 | CONFIRMED_FIXED (test followed the contract) | `bambooPrivacy` moderation test pinned the old hide-on-suspension behaviour; now `contentAction: hide_all` | bambooPrivacy 10 | `852affd0` |
+| FND-BLINDX-14 | NOT_REPRODUCED_WITH_EVIDENCE | no text for this id exists | — | — |
+
+### 3.2 Found in this round
+
+| ID | State | What / evidence | Tests (lead run on the final tree unless noted) | Commit |
+|---|---|---|---|---|
+| FND-MOD3-1 | OWNER_REVIEW_PENDING | a sanctioned account is sessionless within an hour: appeal works (ticket), in-app withdrawal / consent change / appeal result do not; the screen points to the support address and hosted pages | — | `8689ee24` |
+| FND-AUTHZ3-1 | CONFIRMED_OPEN (low) | `recommendationExclusions/{viewer}/targets/{target}` is owner-readable and names a Kakao friend's app uid | — | — |
+| FND-BLIND5-1 | CONFIRMED_OPEN (not reachable with today's data) | legacy normalizers confirm an intact legacy meeting without a zone check; remove them once the legacy meeting is closed | — | — |
+| NL-1 / NL-1b | CONFIRMED_OPEN · RETENTION_POLICY_REVIEW_PENDING | non-blind dispatch records keep recipient uids (needed by the deletion look-up); operator log lines in `shared/notify.ts` carry account ids; dispatch-log TTL undecided | — | — |
+| LEAD-1 | CONFIRMED_FIXED | 1:1 mutual like: zone and account state were checked only before the match transaction; now re-read inside it | mutualMatch 14 (new test M) | `852affd0` |
+| LEAD-2 | OWNER_REVIEW_PENDING | post-meeting mutual choice opens no direct room when the two no longer share a zone (decision "same zone only" applied literally) | zoneGate 9 | `852affd0` |
+
 ## 4. Gates
 
 | Gate | Was blocked by | State now |
