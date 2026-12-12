@@ -42,29 +42,6 @@ class CampusLifeZoneRepairService {
   static const String recommendationConfigDoc = 'current';
   static const String campusLifeZoneEnforcedField = 'campusLifeZoneEnforced';
 
-  /// 추천 정책의 rollout activation 상태를 읽는다.
-  ///
-  /// 클라이언트는 이 값을 **판단하지 않고 따르기만** 한다. authoritative
-  /// 위치는 서버 전용 write 인 `recommendationConfig/current` 문서다.
-  ///
-  /// 상태는 3개다. "문서가 없다"(아직 활성화한 적 없음)와 "조회에 실패했다"
-  /// (지금 상태를 모름)를 같은 OFF 로 뭉개면, 활성화 이후의 일시적 장애가
-  /// 조용히 cross-zone 추천을 다시 허용한다.
-  ///
-  ///   off      = 준비 단계. 안내는 하되 기존 추천을 막지 않는다.
-  ///   enforced = 최종 정책 적용. 생활권이 없으면 추천 이용 불가.
-  ///   unknown  = 조회 실패(timeout / permission-denied / offline).
-  ///              호출부가 각자의 안전한 방식으로 처리한다.
-  ///
-  /// AUD-26 이후: 서버가 설정 문서와 무관하게 항상 강제하므로 조회하지
-  /// 않고 `enforced` 를 돌려준다. 조회 실패가 정책을 "모름"으로 바꾸던
-  /// 경로도 함께 없어진다. (`off` / `unknown` 값은 순수 판정 함수의 입력
-  /// 타입으로만 남는다.)
-  Future<CampusLifeZoneActivation> loadActivation() async {
-    latchEnforcedObserved();
-    return CampusLifeZoneActivation.enforced;
-  }
-
   /// 활성화를 확인한 적이 있는지 (앱 세션 범위의 last-known-good).
   static bool get enforcedObserved => _enforcedObserved;
   static bool _enforcedObserved = false;
@@ -79,21 +56,6 @@ class CampusLifeZoneRepairService {
   /// 테스트 전용: latch 를 비운다 (앱을 새로 켠 상태 재현).
   static void resetEnforcedObservedForTest() {
     _enforcedObserved = false;
-  }
-
-  /// boolean 이 필요한 호출부용 helper.
-  ///
-  /// `unknown` 을 어떻게 볼지는 호출부가 명시한다. 되돌릴 수 있는 안내에는
-  /// `unknownAs: false`, 후보 노출처럼 되돌릴 수 없는 판단에는 `true` 를 쓴다.
-  Future<bool> isEnforcementEnabled({bool unknownAs = false}) async {
-    switch (await loadActivation()) {
-      case CampusLifeZoneActivation.enforced:
-        return true;
-      case CampusLifeZoneActivation.off:
-        return false;
-      case CampusLifeZoneActivation.unknown:
-        return unknownAs;
-    }
   }
 
   /// 저장된 생활권을 읽는다. 값이 없으면 빈 집합.

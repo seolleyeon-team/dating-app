@@ -354,13 +354,15 @@ void main() {
       final keys = RegExp(
         r"'([A-Za-z]+)':",
       ).allMatches(body).map((m) => m.group(1)).toSet();
-      expect(keys, {
-        'roomId',
-        'promiseId',
-        'phase',
-        'verification',
-        'proximity',
-      });
+      expect(keys, {'roomId', 'promiseId', 'phase', 'proximity'});
+      // FND-BLINDX-12: no location, signal strength or device clock is sent
+      // (the stamp record is readable by every participant of the room).
+      expect(body, isNot(contains('verification')));
+      final screen = File(
+        'lib/features/chat/screens/safety_stamp_screen.dart',
+      ).readAsStringSync();
+      expect(screen, isNot(contains('toFirestoreMap')));
+      expect(screen, isNot(contains('verification: verificationMap')));
 
       final service = File(
         'lib/features/chat/services/safety_stamp_verification_service.dart',

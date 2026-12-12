@@ -6,7 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:seolleyeon/features/account_sanction/models/account_sanction.dart';
 import 'package:seolleyeon/features/account_sanction/screens/account_sanction_screen.dart';
 import 'package:seolleyeon/features/account_sanction/screens/safety_appeal_form_screen.dart';
+import 'package:seolleyeon/features/account_sanction/services/account_state_refresh_service.dart';
 import 'package:seolleyeon/features/account_sanction/services/safety_appeal_service.dart';
+import 'package:seolleyeon/features/account_sanction/services/sign_in_refusal_memory.dart';
 import 'package:seolleyeon/models/account_setup_state.dart';
 import 'package:seolleyeon/router/route_names.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -32,6 +34,19 @@ class _FakeEnvironment implements AccountSanctionEnvironment {
     if (error != null) throw error;
     return account;
   }
+
+  // The live sources are quiet here; account_sanction_live_state_test.dart
+  // drives them.
+  @override
+  Stream<Map<String, dynamic>?> watchOwnAccount() =>
+      const Stream<Map<String, dynamic>?>.empty();
+
+  @override
+  Stream<bool> watchSession() => const Stream<bool>.empty();
+
+  @override
+  Future<AccountStateRefreshOutcome> refreshAccountState() async =>
+      const AccountStateRefreshOutcome.unknown();
 
   @override
   Future<void> signOut() async => signOuts += 1;
@@ -150,6 +165,7 @@ Future<void> _submit(WidgetTester tester, String text) async {
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
+    SignInRefusalMemory.clear();
   });
 
   group('signed-in sanctioned account', () {
@@ -540,7 +556,8 @@ void main() {
         .toList();
 
     test('the feature never stores or logs anything', () {
-      expect(sources, hasLength(4));
+      // The model, three screens, four services and the app-level gate.
+      expect(sources, hasLength(9));
       for (final file in sources) {
         final source = file.readAsStringSync();
         for (final banned in const [

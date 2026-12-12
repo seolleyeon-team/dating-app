@@ -19,11 +19,13 @@ import 'safety_stamp_availability.dart';
 /// client knows which promise and which time are in force, and offers the
 /// arrival / goodbye stamp for exactly that.
 ///
-/// A match document written before the mirror existed has no such field.
-/// Then the client falls back to the heuristic below: it offers the arrival
-/// stamp when what it already has says the promise was confirmed before, and
-/// lets the server decide. Either way a refusal (`too_early`, `too_late`, no
-/// active schedule) is an answer, not an error.
+/// The mirror is the ONLY source. Without it (the match document was not
+/// read, or carries no well-formed mirror) nothing is offered: the client
+/// does not guess a schedule from promise documents. Matches created before
+/// the mirror existed are given it by the server-side backfill
+/// (functions/scripts/backfill_season_active_schedule_mirror.js). A refusal
+/// of the server (`too_early`, `too_late`, no active schedule) is an answer,
+/// not an error.
 const String seasonRoomIdPrefix = 'season_';
 
 bool isSeasonMeetingRoomId(String roomId) =>
@@ -43,8 +45,8 @@ enum _SeasonActiveScheduleKind { unknown, none, active }
 /// The server's active schedule of a season meeting, as mirrored for the
 /// client.
 ///
-///  * [unknown]: the document was not read, has no mirror field yet, or the
-///    field is not in a shape this client understands -> use the heuristic.
+///  * [unknown]: the document was not read, has no mirror field, or the
+///    field is not in a shape this client understands -> nothing is offered.
 ///  * [none]: the server holds no active schedule (`activeSchedule: null`).
 ///  * active: [promiseId] at [meetupStartAtMs] is in force;
 ///    [pendingPromiseId] is set while a replacement is waiting for an answer.
@@ -123,31 +125,22 @@ String _status(Map<String, dynamic>? promise) =>
 bool isSeasonPendingReplacementStatus(String? status) =>
     _pendingReplacementStatuses.contains((status ?? '').trim().toLowerCase());
 
-/// What a chat-room screen has seen of confirmed schedules while it is open.
-///
-/// The room mirror shows the confirmed time until somebody asks for another
-/// one; remembering it gives the exact active time for the rest of the
-/// session. It is memory only: nothing is persisted.
+/// Promises the server refused a pending-replacement stamp for while this
+/// chat-room screen is open (it holds no active schedule for them any more).
+/// Memory only: nothing is persisted.
 class SeasonConfirmedScheduleMemory {
-  final Map<String, DateTime> _confirmedTimeByPromise = {};
   final Set<String> _closedPromises = {};
 
-  /// Records the mirror of a confirmed (or running) promise.
+  /// A promise the room mirror shows as confirmed (or running) again: an
+  /// earlier refusal no longer applies.
   void observeMirror(Map<String, dynamic>? activePromise) {
     if (activePromise == null) return;
     if (!isOpenableSafetyStampStatus(activePromise['status']?.toString())) {
       return;
     }
     final promiseId = activePromise['promiseId']?.toString() ?? '';
-    final time = parsePromiseDateTime(activePromise['dateTime']);
-    if (promiseId.isEmpty || time == null) return;
-    _confirmedTimeByPromise[promiseId] = time;
-    // Confirmed again: an earlier refusal no longer applies.
-    _closedPromises.remove(promiseId);
+    if (promiseId.isNotEmpty) _closedPromises.remove(promiseId);
   }
-
-  DateTime? confirmedTimeOf(String promiseId) =>
-      _confirmedTimeByPromise[promiseId];
 
   /// The server said there is nothing (left) to stamp for this promise.
   void markClosed(String promiseId) {
@@ -172,9 +165,8 @@ class SeasonPendingArrivalStamp {
   /// schedule (known only with the server mirror).
   final SafetyStampPhase phase;
 
-  /// The active (previously confirmed) time when this session saw it, else
-  /// null: then only the server knows it.
-  final DateTime? activeTime;
+  /// The active (previously confirmed) time, from the server's mirror.
+  final DateTime activeTime;
   final bool canOpen;
   final String message;
 }
@@ -195,28 +187,6 @@ const String seasonPendingGoodbyeStampMessage = '상대와 헤어질 때 안전�
 /// arrived); the server decides by its own clock anyway.
 const Duration seasonPendingGoodbyeWindow = Duration(hours: 24);
 
-bool _wasConfirmedBefore(
-  Map<String, dynamic> promise,
-  SeasonConfirmedScheduleMemory memory,
-  String promiseId,
-) {
-  if (memory.confirmedTimeOf(promiseId) != null) return true;
-  // A confirmed promise only goes back to `requested` through an edit
-  // (chat_service.dart updatePromise), which marks it.
-  if (promise['isEdited'] == true) return true;
-  // The server recorded a stamp for some schedule of this promise.
-  final safetyStamp = promise['safetyStamp'];
-  return safetyStamp is Map && safetyStamp['stampedForDateTimeMs'] is num;
-}
-
-int _updatedAtMs(Map<String, dynamic> promise) {
-  final updatedAt =
-      parsePromiseDateTime(promise['updatedAt']) ??
-      parsePromiseDateTime(promise['editedAt']) ??
-      parsePromiseDateTime(promise['createdAt']);
-  return updatedAt?.millisecondsSinceEpoch ?? 0;
-}
-
 /// Whether to offer the arrival stamp for a pending season replacement, and
 /// for which promise. Null when it does not apply: not a season room, the
 /// room mirror already shows an openable promise (the ordinary stamp button
@@ -224,9 +194,9 @@ int _updatedAtMs(Map<String, dynamic> promise) {
 ///
 /// [promises] are the room's promise documents (`promises/{promiseId}`).
 ///
-/// [serverSchedule] is the server's mirror of the active schedule. When it
-/// is known it decides alone (which promise, which time, which phase); the
-/// heuristic runs only for a match document without the mirror.
+/// [serverSchedule] is the server's mirror of the active schedule. It
+/// decides alone (which promise, which time, which phase); while it is
+/// unknown nothing is offered.
 SeasonPendingArrivalStamp? evaluateSeasonPendingArrivalStamp({
   required String roomId,
   required Map<String, dynamic>? activePromise,
@@ -242,64 +212,14 @@ SeasonPendingArrivalStamp? evaluateSeasonPendingArrivalStamp({
           _status(activePromise) == 'completed')) {
     return null;
   }
-  // The server holds no active schedule: nothing to stamp, whatever the
-  // promise documents look like.
-  if (serverSchedule.isNone) return null;
-  if (serverSchedule.isActive) {
-    return _evaluateFromServerSchedule(
-      serverSchedule: serverSchedule,
-      promises: promises,
-      memory: memory,
-      now: (now ?? DateTime.now()).toLocal(),
-    );
-  }
-
-  Map<String, dynamic>? candidate;
-  String candidateId = '';
-  for (final promise in promises) {
-    if (!isSeasonPendingReplacementStatus(promise['status']?.toString())) {
-      continue;
-    }
-    // A promise the stamp timeout already cancelled has no schedule left.
-    if (promise['cancelledReason']?.toString() == 'safety_stamp_timeout') {
-      continue;
-    }
-    final promiseId = promise['promiseId']?.toString() ?? '';
-    if (promiseId.isEmpty || memory.isClosed(promiseId)) continue;
-    if (!_wasConfirmedBefore(promise, memory, promiseId)) continue;
-    final current = candidate;
-    if (current == null || _updatedAtMs(promise) >= _updatedAtMs(current)) {
-      candidate = promise;
-      candidateId = promiseId;
-    }
-  }
-  if (candidate == null) return null;
-
-  final activeTime = memory.confirmedTimeOf(candidateId);
-  if (activeTime == null) {
-    // Only the server knows the active time: let the user try.
-    return SeasonPendingArrivalStamp(
-      promiseId: candidateId,
-      activeTime: null,
-      canOpen: true,
-      message: seasonPendingArrivalStampMessage,
-    );
-  }
-
-  final resolvedNow = (now ?? DateTime.now()).toLocal();
-  // Same client-side window as the ordinary arrival stamp; the server
-  // decides by its own clock anyway.
-  if (resolvedNow.isAfter(activeTime.add(const Duration(hours: 1)))) {
-    return null;
-  }
-  final canOpen = canOpenSafetyStamp(activeTime, resolvedNow);
-  return SeasonPendingArrivalStamp(
-    promiseId: candidateId,
-    activeTime: activeTime,
-    canOpen: canOpen,
-    message: canOpen
-        ? seasonPendingArrivalStampMessage
-        : seasonPendingArrivalStampOutsideWindowMessage,
+  // No active schedule on the server, or no mirror to say so: nothing to
+  // stamp, whatever the promise documents look like.
+  if (!serverSchedule.isActive) return null;
+  return _evaluateFromServerSchedule(
+    serverSchedule: serverSchedule,
+    promises: promises,
+    memory: memory,
+    now: (now ?? DateTime.now()).toLocal(),
   );
 }
 

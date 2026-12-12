@@ -84,7 +84,6 @@ class _Harness {
           required roomId,
           required promiseId,
           required phase,
-          verification,
           proximity,
         }) async {
           proximities.add(proximity);
@@ -92,7 +91,6 @@ class _Harness {
             'roomId': roomId,
             'promiseId': promiseId,
             'phase': phase,
-            'verifier': verification?['verifierUserId'],
           });
           final error = submitError;
           if (error != null) throw error;
@@ -181,7 +179,6 @@ void main() {
       'roomId': _roomId,
       'promiseId': _promiseId,
       'phase': 'meetup',
-      'verifier': _me,
     });
     expect(h.logs.single.placeName, '신촌역');
     expect(h.refusals, isEmpty);

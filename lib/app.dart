@@ -10,6 +10,8 @@ import 'router/app_router.dart';
 import 'router/route_names.dart';
 import 'providers/auth_provider.dart';
 import 'providers/theme_provider.dart';
+import 'features/account_sanction/services/account_sanction_monitor.dart';
+import 'features/account_sanction/widgets/account_sanction_gate.dart';
 import 'features/chat/providers/chat_unread_provider.dart';
 import 'features/chat/services/chat_service.dart';
 import 'features/community/providers/community_provider.dart';
@@ -86,6 +88,16 @@ class _SeolleyeonAppState extends State<SeolleyeonApp> {
                     ))
                 ..bindUser(auth.appUserId),
         ),
+        // Follows the signed-in account's own users document for as long as
+        // the app runs: a sanction applied while the app is in use reaches
+        // the user at once (AccountSanctionGate below). Bound to an attached
+        // session only; a cached id never opens the listener.
+        ChangeNotifierProxyProvider<AuthProvider, AccountSanctionMonitor>(
+          create: (_) => AccountSanctionMonitor(),
+          update: (_, auth, monitor) =>
+              (monitor ?? AccountSanctionMonitor())
+                ..bindUser(auth.isAuthenticated ? auth.appUserId : null),
+        ),
         // 온보딩 전체에 걸쳐 아바타 생성을 지켜보는 세션. 리스너는 온보딩 라우트에
         // 들어올 때 오버레이가 시작하고, 벗어나면 멈춘다.
         ChangeNotifierProvider<AvatarGenerationSessionController>(
@@ -114,16 +126,27 @@ class _SeolleyeonAppState extends State<SeolleyeonApp> {
               // 라우트든 푸시 알림이 밀어넣은 라우트든 전부 아래에 깔린다.
               return AppCompatibilityGate(
                 onSignOut: () => context.read<AuthProvider>().logout(),
-                child: AppPrivacySplashOverlay(
-                  child: DefaultTextStyle(
-                    style: fallback.copyWith(decoration: TextDecoration.none),
-                    // 아바타 완료 배너: Navigator 위라 온보딩 화면 전환에
-                    // 살아남고, 화면별 Scaffold 에 묶이지 않는다.
-                    child: AvatarReadyBannerOverlay(
-                      controller: context
-                          .read<AvatarGenerationSessionController>(),
-                      currentRouteName: _routeObserver.currentRouteName,
-                      child: child ?? const SizedBox.shrink(),
+                // The sanction gate sits INSIDE the compatibility gate: an
+                // unsupported build is told to update first, and the
+                // required-update screen covers the sanction screen too.
+                child: AccountSanctionGate(
+                  monitor: context.read<AccountSanctionMonitor>(),
+                  navigatorKey: NavigationService.navigatorKey,
+                  currentRouteName: _routeObserver.currentRouteName,
+                  onSanctionChanged: (document) => context
+                      .read<AuthProvider>()
+                      .applyOwnAccountDocument(document),
+                  child: AppPrivacySplashOverlay(
+                    child: DefaultTextStyle(
+                      style: fallback.copyWith(decoration: TextDecoration.none),
+                      // 아바타 완료 배너: Navigator 위라 온보딩 화면 전환에
+                      // 살아남고, 화면별 Scaffold 에 묶이지 않는다.
+                      child: AvatarReadyBannerOverlay(
+                        controller: context
+                            .read<AvatarGenerationSessionController>(),
+                        currentRouteName: _routeObserver.currentRouteName,
+                        child: child ?? const SizedBox.shrink(),
+                      ),
                     ),
                   ),
                 ),
@@ -196,19 +219,21 @@ class _SeolleyeonAppState extends State<SeolleyeonApp> {
                   .textStyle
                   .copyWith(fontFamily: SeolleyeonApp.fontFamily),
               navTitleTextStyle:
-                  CupertinoThemeData(
-                    brightness: Brightness.light,
-                  ).textTheme.navTitleTextStyle.copyWith(
-                    fontFamily: SeolleyeonApp.fontFamily,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  CupertinoThemeData(brightness: Brightness.light)
+                      .textTheme
+                      .navTitleTextStyle
+                      .copyWith(
+                        fontFamily: SeolleyeonApp.fontFamily,
+                        fontWeight: FontWeight.w600,
+                      ),
               navLargeTitleTextStyle:
-                  CupertinoThemeData(
-                    brightness: Brightness.light,
-                  ).textTheme.navLargeTitleTextStyle.copyWith(
-                    fontFamily: SeolleyeonApp.fontFamily,
-                    fontWeight: FontWeight.w700,
-                  ),
+                  CupertinoThemeData(brightness: Brightness.light)
+                      .textTheme
+                      .navLargeTitleTextStyle
+                      .copyWith(
+                        fontFamily: SeolleyeonApp.fontFamily,
+                        fontWeight: FontWeight.w700,
+                      ),
             ),
       ),
       pageTransitionsTheme: const PageTransitionsTheme(
@@ -314,13 +339,14 @@ class _SeolleyeonAppState extends State<SeolleyeonApp> {
                     color: darkText,
                   ),
               navLargeTitleTextStyle:
-                  CupertinoThemeData(
-                    brightness: Brightness.dark,
-                  ).textTheme.navLargeTitleTextStyle.copyWith(
-                    fontFamily: SeolleyeonApp.fontFamily,
-                    fontWeight: FontWeight.w700,
-                    color: darkText,
-                  ),
+                  CupertinoThemeData(brightness: Brightness.dark)
+                      .textTheme
+                      .navLargeTitleTextStyle
+                      .copyWith(
+                        fontFamily: SeolleyeonApp.fontFamily,
+                        fontWeight: FontWeight.w700,
+                        color: darkText,
+                      ),
             ),
       ),
       dialogTheme: const DialogThemeData(

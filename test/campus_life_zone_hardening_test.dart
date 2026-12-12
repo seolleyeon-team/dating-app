@@ -1,17 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
-import 'package:seolleyeon/services/ai_recommendation_service.dart';
 import 'package:seolleyeon/services/campus_life_zone_repair_service.dart';
 import 'package:seolleyeon/shared/utils/campus_life_zone_values.dart';
 import 'package:seolleyeon/shared/utils/recommendation_eligibility.dart';
 
 Map<String, dynamic> _profile(dynamic zones) => <String, dynamic>{
   'onboarding': <String, dynamic>{'campusLifeZones': zones},
-};
-
-Map<String, dynamic> _recDoc(String? policyState) => <String, dynamic>{
-  'items': <dynamic>[],
-  if (policyState != null)
-    'policy': <String, dynamic>{'campusLifeZone': policyState},
 };
 
 void main() {
@@ -79,13 +74,9 @@ void main() {
         isEmpty,
       );
       expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: true,
-          viewerZones: const {'sinchon'},
-          candidateZones: RecommendationEligibility.campusLifeZonesOf(
-            _profile('sinchon'),
-          ),
-        ),
+        RecommendationEligibility.hasCompatibleCampusLifeZone(const {
+          'sinchon',
+        }, RecommendationEligibility.campusLifeZonesOf(_profile('sinchon'))),
         isFalse,
       );
     });
@@ -116,112 +107,78 @@ void main() {
     });
   });
 
-  group('serving guard 의 활성화 판정 (stale 문서 포함)', () {
-    setUp(CampusLifeZoneRepairService.resetEnforcedObservedForTest);
+  group('serving guard 는 무조건 적용된다 (stale 문서 포함)', () {
+    // The server has no rollout switch. These tests used to pin when the
+    // client guard was skipped (document stamped `off`, activation OFF or
+    // unknown); the contract is now that nothing skips it.
+    final service = File('lib/services/ai_recommendation_service.dart')
+        .readAsStringSync();
 
-    test('Case A — 문서는 off 인데 config 가 ON 이면 강제한다', () {
-      // 어제자 문서를 그대로 쓰면 cross-zone 이 노출된다.
+    test('문서의 정책 stamp 를 읽지 않는다 (off 로 찍힌 문서도 걸러진다)', () {
+      expect(service, isNot(contains('policyStateOf')));
+      expect(service, isNot(contains('documentPolicyState')));
+      expect(service, isNot(contains("['policy']")));
+      expect(service, isNot(contains("'campusLifeZone'")));
+    });
+
+    test('activation 조회·판정 경로가 서비스에 없다', () {
+      expect(service, isNot(contains('shouldEnforceCampusLifeZone')));
+      expect(service, isNot(contains('CampusLifeZoneActivation')));
+      expect(service, isNot(contains('loadActivation')));
+      expect(service, isNot(contains('enforcedObserved')));
+      expect(service, isNot(contains('passesCampusLifeZoneGate')));
+      expect(service, isNot(contains('recommendationConfig')));
+    });
+
+    test('후보 hydrate 는 조건 없이 생활권 교집합을 요구한다', () {
+      final start = service.indexOf(
+        'Future<List<AiRecommendedProfile>> '
+        '_hydrateProfiles(',
+      );
+      expect(start, isNonNegative);
+      final body = service.substring(
+        start,
+        service.indexOf('_emptyFeedBecauseNoModelRecs(', start),
+      );
+      // The viewer zones are always read ...
       expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: 'off',
-          activation: CampusLifeZoneActivation.enforced,
-          enforcedObserved: false,
+        body,
+        contains(
+          'final viewerZones = RecommendationEligibility.campusLifeZonesOf(',
         ),
-        isTrue,
+      );
+      // ... and every candidate goes through the fail-closed intersection.
+      expect(
+        body,
+        contains('if (!RecommendationEligibility.hasCompatibleCampusLifeZone('),
+      );
+      expect(body, isNot(contains('enforce')));
+      // The Play review feed uses the same hydrate: no exemption argument.
+      expect(service, isNot(contains("'off'")));
+    });
+
+    test('생활권이 없는 viewer 는 문서와 무관하게 보충 안내만 받는다', () {
+      final start = service.indexOf(
+        'final viewerZones = RecommendationEligibility.campusLifeZonesOf(',
+        service.indexOf(
+          'Future<RecommendationFeedResult> fetchMysteryFeedResult',
+        ),
+      );
+      expect(start, isNonNegative);
+      final next = service.substring(start, start + 700);
+      expect(next, contains('if (viewerZones.isEmpty) {'));
+      expect(next, contains('RecommendationFeedStatus.campusLifeZoneRequired'));
+      // Decided before any recommendation document is fetched.
+      expect(
+        service.indexOf('if (viewerZones.isEmpty) {', start),
+        lessThan(service.indexOf("_fetchRawRecs(uid, 'rrf')")),
       );
     });
 
-    test('Case B — 문서가 enforced 면 config 조회 실패여도 강제한다', () {
+    test('차단 목록 조회는 ownerVisible 조건 그대로다', () {
       expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: 'enforced',
-          activation: CampusLifeZoneActivation.unknown,
-          enforcedObserved: false,
-        ),
-        isTrue,
-      );
-    });
-
-    test('Case C — metadata 가 없어도 config 가 ON 이면 강제한다', () {
-      expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: null,
-          activation: CampusLifeZoneActivation.enforced,
-          enforcedObserved: false,
-        ),
-        isTrue,
-      );
-    });
-
-    test('Case D — metadata 없음 + 조회 실패는 준비 단계 기본값(미적용)', () {
-      // 활성화를 한 번도 확인한 적 없는 상태다. 여기서 강제하면 준비 단계의
-      // 장애가 기존 사용자 전원의 피드를 비운다.
-      expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: null,
-          activation: CampusLifeZoneActivation.unknown,
-          enforcedObserved: false,
-        ),
-        isFalse,
-      );
-    });
-
-    test('Case D+ — 활성화를 확인한 적이 있으면 조회 실패에도 유지한다', () {
-      expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: null,
-          activation: CampusLifeZoneActivation.unknown,
-          enforcedObserved: true,
-        ),
-        isTrue,
-      );
-    });
-
-    test('명시적 OFF 는 강제하지 않는다 (준비 단계 정상 동작)', () {
-      expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: null,
-          activation: CampusLifeZoneActivation.off,
-          enforcedObserved: false,
-        ),
-        isFalse,
-      );
-      expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: 'off',
-          activation: CampusLifeZoneActivation.off,
-          enforcedObserved: false,
-        ),
-        isFalse,
-      );
-    });
-
-    test('한 번 확인된 활성화는 OFF config 로만 내려간다', () {
-      // 조회에 성공해 명시적으로 off 를 받으면 rollback 이 즉시 반영된다.
-      expect(
-        AiRecommendationService.shouldEnforceCampusLifeZone(
-          documentPolicyState: null,
-          activation: CampusLifeZoneActivation.off,
-          enforcedObserved: true,
-        ),
-        isFalse,
-        reason: 'rollback 은 재배포 없이 즉시 반영돼야 한다',
-      );
-    });
-
-    test('문서 metadata 를 읽는 규칙', () {
-      expect(
-        AiRecommendationService.policyStateOf(_recDoc('enforced')),
-        'enforced',
-      );
-      expect(AiRecommendationService.policyStateOf(_recDoc('off')), 'off');
-      expect(AiRecommendationService.policyStateOf(_recDoc(null)), isNull);
-      expect(AiRecommendationService.policyStateOf(null), isNull);
-      expect(
-        AiRecommendationService.policyStateOf(<String, dynamic>{
-          'policy': 'off',
-        }),
-        isNull,
+        service,
+        contains('.where(ownerVisibleBlockField, isEqualTo: true)'),
       );
     });
   });

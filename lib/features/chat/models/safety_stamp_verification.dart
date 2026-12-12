@@ -21,21 +21,13 @@ class SafetyStampLocationSnapshot {
   final double longitude;
   final double accuracyMeters;
   final DateTime capturedAt;
-
-  Map<String, dynamic> toMap() {
-    return {
-      'latitude': latitude,
-      'longitude': longitude,
-      'accuracyMeters': accuracyMeters,
-      'capturedAt': capturedAt.toIso8601String(),
-    };
-  }
 }
 
 /// The advertisement this device observed: a beacon the server issued to a
 /// participant of the other side. It is sent with the stamp as `proximity`
 /// and checked by the server; it is never stored with the stamp record
-/// (the token is a short-lived secret of the observed device).
+/// (the token is a short-lived secret of the observed device). It is the
+/// only part of the check that leaves the device.
 class SafetyStampProximityEvidence {
   const SafetyStampProximityEvidence({required this.serviceUuid, this.token});
 
@@ -90,18 +82,5 @@ class SafetyStampVerificationResult {
       message: message,
       failure: failure,
     );
-  }
-
-  Map<String, dynamic> toFirestoreMap({
-    required String phase,
-    required String verifierUserId,
-  }) {
-    return {
-      'phase': phase,
-      'verifierUserId': verifierUserId,
-      'verifiedAt': DateTime.now().toIso8601String(),
-      'rssi': rssi,
-      'location': location?.toMap(),
-    };
   }
 }

@@ -20,7 +20,7 @@ import '../../../services/friend_invite_service.dart';
 import '../../../services/storage_service.dart';
 import '../../../utils/open_mail_app.dart';
 import '../../account_sanction/models/account_sanction.dart';
-import '../../account_sanction/screens/account_sanction_screen.dart';
+import '../../account_sanction/services/sign_in_refusal_memory.dart';
 import '../utils/email_link_continue_url.dart';
 
 /// 연세 이메일 인증 = 설레연 PRIMARY 로그인 화면.
@@ -135,9 +135,8 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
     setState(() => _statusMessage = failure.userMessage);
     await _showDialogMessage('약관 동의 필요', failure.userMessage);
     if (!mounted) return;
-    Navigator.of(
-      context,
-    ).pushNamedAndRemoveUntil(RouteNames.terms, (route) => false);
+    Navigator.of(context)
+        .pushNamedAndRemoveUntil(RouteNames.terms, (route) => false);
   }
 
   /// 이메일 인증이 끝난 뒤 보류 중인 초대를 확인 화면으로 복원한다.
@@ -340,16 +339,29 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
       // screen. The refusal (and its single-use appeal ticket) is passed as
       // an in-memory route argument only; the error is never shown or logged.
       final refusal = SanctionSignInRefusal.fromError(e);
-      if (refusal != null) {
+      // A refusal without details (no notice, no ticket) is still a refusal
+      // of the account: the user gets the generic refusal and "try again
+      // later", never the raw error.
+      final refusedWithoutDetails =
+          refusal == null && SanctionSignInRefusal.isRefusalWithoutDetails(e);
+      if (refusal != null || refusedWithoutDetails) {
         // `signInWithEmailLink()` left a temporary session attached; a
         // refused sign-in keeps no session.
         await _authService.clearTemporaryEmailLinkSession();
         if (!mounted) return;
         setState(() => _statusMessage = null);
+        // The app-wide link handler receives the same error object: exactly
+        // one of the two shows it.
+        if (!SignInRefusalMemory.claimPresentation(e)) return;
+        if (refusal != null) SignInRefusalMemory.remember(refusal);
         Navigator.of(context).pushNamedAndRemoveUntil(
           RouteNames.accountSanction,
           (route) => false,
-          arguments: AccountSanctionRouteArgs.refusedSignIn(refusal),
+          arguments: refusal != null
+              ? AccountSanctionRouteArgs.refusedSignIn(refusal)
+              : AccountSanctionRouteArgs.refusedWithoutDetails(
+                  refusal: SignInRefusalMemory.held(DateTime.now()),
+                ),
         );
         return;
       }
@@ -561,9 +573,8 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
                             final local = raw.contains('@')
                                 ? raw.split('@').first
                                 : raw;
-                            final isValidLocal = RegExp(
-                              r'^[a-z0-9._-]{2,}$',
-                            ).hasMatch(local);
+                            final isValidLocal = RegExp(r'^[a-z0-9._-]{2,}$')
+                                .hasMatch(local);
                             if (!isValidLocal) return '아이디 형식을 확인해주세요';
                             return null;
                           },

@@ -305,15 +305,20 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
           const SizedBox(height: 12),
           BlindMeetingErrorState(message: _actionError!),
         ],
-        const SizedBox(height: 24),
-        _teamSection(palette, '우리 팀 3명', view.myTeam, isMyTeam: true),
-        const SizedBox(height: 8),
-        _teamSection(palette, '상대 팀 3명', view.opponentTeam, isMyTeam: false),
-        const SizedBox(height: 12),
-        Text(
-          '블라인드 미팅에서는 얼굴 사진과 비공개 답변을 공개하지 않아요.',
-          style: BlindMeetingText.caption(palette.inkFaint),
-        ),
+        // FND-BLINDX-7: a cancelled meeting keeps no participant profile
+        // snapshots (the server deletes them at cancellation), so there is
+        // no team to show.
+        if (session.status != BlindMeetingStatus.cancelled) ...[
+          const SizedBox(height: 24),
+          _teamSection(palette, '우리 팀 3명', view.myTeam, isMyTeam: true),
+          const SizedBox(height: 8),
+          _teamSection(palette, '상대 팀 3명', view.opponentTeam, isMyTeam: false),
+          const SizedBox(height: 12),
+          Text(
+            '블라인드 미팅에서는 얼굴 사진과 비공개 답변을 공개하지 않아요.',
+            style: BlindMeetingText.caption(palette.inkFaint),
+          ),
+        ],
       ],
     );
   }

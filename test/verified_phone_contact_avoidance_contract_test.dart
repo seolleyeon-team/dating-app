@@ -64,38 +64,62 @@ void main() {
       }
       expect(screen, isNot(contains('설레연 사용자 매칭')));
       expect(screen, isNot(contains('상호 차단')));
+      // FND-AUTHX-6: what the screen promises is what the server does
+      // (ensureMutualContactBlock skips a pair with a match or a direct room).
+      expect(screen, contains('연락처에 저장된 지인과 서로 추천되지 않아요.'));
+      expect(screen, contains('기존 매치나 채팅은 그대로 유지돼요.'));
+      expect(server, contains('room.exists || match.exists'));
     },
   );
 
-  test(
-    'AUD-05: block edges are read only through the client-visible filter',
-    () {
-      const filter = ".where('source', whereIn: clientVisibleBlockSources)";
-      for (final path in [
-        'lib/services/ai_recommendation_service.dart',
-        'lib/services/contact_block_service.dart',
-      ]) {
-        final source = _read(path);
+  test('G11: block edges are read only through the owner-visible filter', () {
+    const filter = '.where(ownerVisibleBlockField, isEqualTo: true)';
+    expect(ownerVisibleBlockField, 'ownerVisible');
+
+    // The feed is the only reader of block edges in the client.
+    final feed = _read('lib/services/ai_recommendation_service.dart');
+    expect(RegExp(r"collection\('blocks'\)").allMatches(feed).length, 1);
+    final query = feed.substring(feed.indexOf("collection('blocks')"));
+    expect(query.substring(0, query.indexOf('.get(')), contains(filter));
+    expect(
+      _read('lib/services/contact_block_service.dart'),
+      isNot(contains("collection('blocks')")),
+    );
+    for (final entity in Directory('lib').listSync(recursive: true)) {
+      if (entity is! File || !entity.path.endsWith('.dart')) continue;
+      final source = entity.readAsStringSync();
+      expect(
+        source,
+        isNot(contains('clientVisibleBlockSources')),
+        reason: entity.path,
+      );
+      if (source.contains("collection('blocks')")) {
         expect(
-          RegExp(r"collection\('blocks'\)").allMatches(source).length,
-          1,
-          reason: path,
-        );
-        final query = source.substring(source.indexOf("collection('blocks')"));
-        expect(
-          query.substring(0, query.indexOf('.get(')),
-          contains(filter),
-          reason: path,
+          entity.path.replaceAll(r'\', '/'),
+          'lib/services/ai_recommendation_service.dart',
         );
       }
-      // Contact-sourced edges are never client-visible; the server's source
-      // value for them must not be in the list.
-      final server = _read('functions/src/contactBlocks.ts');
-      expect(server, contains('CONTACT_BLOCK_SOURCE = "contacts"'));
-      expect(clientVisibleBlockSources, isNot(contains('contacts')));
-      expect(clientVisibleBlockSources, ['report', 'report_mutual', 'block']);
-    },
-  );
+    }
+
+    // Rules: the same field, a get / list split, and no client write at all.
+    final rules = _read('firestore.rules');
+    final block = rules.substring(rules.indexOf('match /blocks/{viewerUid} {'));
+    final targets = block.substring(0, block.indexOf('match /reports/'));
+    expect(targets, contains('resource.data.ownerVisible == true'));
+    expect(targets, contains('allow create, update, delete: if false;'));
+    expect(targets, isNot(contains('allow read: if isSelf(viewerUid);')));
+
+    // A contact edge is written without the field.
+    final server = _read('functions/src/contactBlocks.ts');
+    expect(server, contains('CONTACT_BLOCK_SOURCE = "contacts"'));
+    final edge = server.substring(
+      server.indexOf('const edge = (from: string, to: string) => ({'),
+    );
+    expect(
+      edge.substring(0, edge.indexOf('});')),
+      isNot(contains('ownerVisible')),
+    );
+  });
 
   test('Kakao login does not read or submit a phone number', () {
     final source = _read('lib/services/auth_service.dart');

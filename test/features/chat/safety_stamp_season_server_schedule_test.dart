@@ -10,8 +10,9 @@ import 'package:seolleyeon/features/chat/utils/safety_stamp_submit_failure.dart'
 
 // S3: the server mirrors the active schedule of a season meeting onto the
 // match document (`eventThreeVsThreeMatches/{id}.activeSchedule`). With the
-// mirror the chat room knows which promise / time / phase the stamp is for;
-// the old heuristic only runs for a document without the mirror.
+// mirror the chat room knows which promise / time / phase the stamp is for.
+// It is the only source: without it nothing is offered (the heuristic that
+// guessed a schedule from promise documents is removed).
 //
 // LOGIC VERIFIED WITH PLAIN DATA: no Firestore. That the server really writes
 // the mirror in the lock transaction is covered by
@@ -157,10 +158,9 @@ void main() {
 
   group('the stamp button with the mirror', () {
     test('NOT MISSING: a confirmed schedule whose promise was cancelled '
-        'outright is still offered (the heuristic alone would not)', () {
+        'outright is still offered', () {
       final promises = [_promise(status: 'cancelled')];
-      // The heuristic has nothing to go by: never edited, no stamp, nothing
-      // remembered.
+      // Without the mirror there is nothing to go by.
       expect(
         _evaluate(
           server: SeasonActiveScheduleState.unknown,
@@ -184,13 +184,13 @@ void main() {
     test('NOT WRONGLY SHOWN: an edited promise that was never confirmed is '
         'not offered when the server holds no schedule', () {
       final promises = [_promise(isEdited: true)];
-      // The heuristic takes "edited" for "was confirmed before".
+      // "Edited" is not "was confirmed before": no guess without the mirror.
       expect(
         _evaluate(
           server: SeasonActiveScheduleState.unknown,
           promises: promises,
         ),
-        isNotNull,
+        isNull,
       );
       expect(
         _evaluate(server: SeasonActiveScheduleState.none, promises: promises),
@@ -372,25 +372,33 @@ void main() {
     });
   });
 
-  group('fallback for a document without the mirror', () {
-    test('unknown behaves exactly like the heuristic did', () {
+  group('a document without the mirror', () {
+    test('no fallback: unknown offers nothing and the heuristic is gone', () {
       final promises = [_promise(isEdited: true)];
-      final withDefault = evaluateSeasonPendingArrivalStamp(
-        roomId: _room,
-        activePromise: null,
-        promises: promises,
-        memory: SeasonConfirmedScheduleMemory(),
-        now: _active,
+      expect(
+        evaluateSeasonPendingArrivalStamp(
+          roomId: _room,
+          activePromise: null,
+          promises: promises,
+          memory: SeasonConfirmedScheduleMemory(),
+          now: _active,
+        ),
+        isNull,
       );
-      final withUnknown = _evaluate(
-        server: SeasonActiveScheduleState.unknown,
-        promises: promises,
+      expect(
+        _evaluate(
+          server: SeasonActiveScheduleState.unknown,
+          promises: promises,
+        ),
+        isNull,
       );
-      expect(withDefault, isNotNull);
-      expect(withUnknown?.promiseId, withDefault!.promiseId);
-      expect(withUnknown?.activeTime, isNull);
-      expect(withUnknown?.canOpen, isTrue);
-      expect(withUnknown?.phase, SafetyStampPhase.meetup);
+      final source = File(
+        'lib/features/chat/utils/safety_stamp_season_pending.dart',
+      ).readAsStringSync();
+      expect(source, isNot(contains('_wasConfirmedBefore')));
+      expect(source, isNot(contains("promise['isEdited']")));
+      expect(source, isNot(contains('confirmedTimeOf')));
+      expect(source, contains('if (!serverSchedule.isActive) return null;'));
     });
   });
 
@@ -405,7 +413,7 @@ void main() {
       expect(
         chatRoom,
         contains('scheduleSnapshot.data ??'),
-        reason: 'no snapshot yet (or an error) falls back to unknown',
+        reason: 'no snapshot yet (or an error) is unknown: nothing offered',
       );
     });
   });

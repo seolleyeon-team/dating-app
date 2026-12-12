@@ -390,6 +390,25 @@ class CommunityProvider extends ChangeNotifier {
     await _reloadLoadedTabs();
   }
 
+  /// Drops a post that is no longer available (deleted, taken down, missing)
+  /// from every in-memory list at once, without waiting for a reload: the
+  /// feed, the category tabs, "my posts" and the "mine" marks. Nothing of it
+  /// is kept anywhere else in the client.
+  void removePost(String postId) {
+    if (postId.isEmpty) return;
+    var changed = _myPostIds.remove(postId);
+    for (final tab in tabs) {
+      final current = _postsByTab[tab];
+      if (current == null || !current.any((p) => p.postId == postId)) continue;
+      _postsByTab[tab] = [
+        for (final post in current)
+          if (post.postId != postId) post,
+      ];
+      changed = true;
+    }
+    if (changed) notifyListeners();
+  }
+
   Future<void> _reloadLoadedTabs() async {
     for (final tab in tabs) {
       if ((_postsByTab[tab] ?? []).isNotEmpty || tab == _selectedTab) {

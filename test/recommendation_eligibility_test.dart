@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:seolleyeon/shared/utils/recommendation_eligibility.dart';
 
@@ -144,8 +146,7 @@ void main() {
             overrides: {
               'avatar': {
                 'status': 'approved',
-                'approvedAvatarUrl':
-                    'https://storage.googleapis.com/seolleyeon-private-source-photos/a.png',
+                'approvedAvatarUrl': 'https://storage.googleapis.com/seolleyeon-private-source-photos/a.png',
               },
             },
           ),
@@ -363,82 +364,10 @@ void main() {
     });
   });
 
-  group('serving 단계 생활권 게이트 (rollout activation)', () {
-    // OFF: 아직 적용 전이므로 생활권으로 후보를 거르지 않는다.
-    test('OFF 면 생활권이 달라도 후보를 유지한다', () {
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: false,
-          viewerZones: const <String>{'sinchon'},
-          candidateZones: const <String>{'songdo'},
-        ),
-        isTrue,
-      );
-    });
-
-    test('OFF 면 양쪽 생활권이 비어 있어도 후보를 유지한다', () {
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: false,
-          viewerZones: const <String>{},
-          candidateZones: const <String>{},
-        ),
-        isTrue,
-      );
-    });
-
-    // ON: 기존에 검증된 hard filter semantics 그대로여야 한다.
-    test('ON 이면 생활권이 다른 후보를 제외한다', () {
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: true,
-          viewerZones: const <String>{'sinchon'},
-          candidateZones: const <String>{'songdo'},
-        ),
-        isFalse,
-      );
-    });
-
-    test('ON 이면 값이 없는 쪽을 fail-closed 로 제외한다', () {
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: true,
-          viewerZones: const <String>{'sinchon'},
-          candidateZones: const <String>{},
-        ),
-        isFalse,
-      );
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: true,
-          viewerZones: const <String>{},
-          candidateZones: const <String>{'sinchon'},
-        ),
-        isFalse,
-      );
-    });
-
-    test('ON 이면 교집합이 있는 후보는 통과한다 (dual-zone 포함)', () {
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: true,
-          viewerZones: const <String>{'sinchon'},
-          candidateZones: const <String>{'sinchon'},
-        ),
-        isTrue,
-      );
-      expect(
-        RecommendationEligibility.passesCampusLifeZoneGate(
-          enforced: true,
-          viewerZones: const <String>{'songdo'},
-          candidateZones: const <String>{'sinchon', 'songdo'},
-        ),
-        isTrue,
-      );
-    });
-
-    test('OFF 는 생활권만 풀어주고 다른 자격 판정을 바꾸지 않는다', () {
-      // 게이트는 생활권만 본다. 다른 조건은 호출부가 그대로 적용한다.
+  group('serving 단계 생활권 게이트 (무조건 적용)', () {
+    // The gate has no switch any more: the tests that pinned "OFF keeps a
+    // candidate from another zone" now pin that such a candidate is refused.
+    test('생활권이 다른 후보는 항상 제외한다 (끄는 인자가 없다)', () {
       expect(
         RecommendationEligibility.hasCompatibleCampusLifeZone(
           const <String>{'sinchon'},
@@ -446,6 +375,56 @@ void main() {
         ),
         isFalse,
       );
+    });
+
+    test('양쪽 생활권이 비어 있으면 후보를 제외한다', () {
+      expect(
+        RecommendationEligibility.hasCompatibleCampusLifeZone(
+          const <String>{},
+          const <String>{},
+        ),
+        isFalse,
+      );
+    });
+
+    test('값이 없는 쪽을 fail-closed 로 제외한다', () {
+      expect(
+        RecommendationEligibility.hasCompatibleCampusLifeZone(const <String>{
+          'sinchon',
+        }, const <String>{}),
+        isFalse,
+      );
+      expect(
+        RecommendationEligibility.hasCompatibleCampusLifeZone(
+          const <String>{},
+          const <String>{'sinchon'},
+        ),
+        isFalse,
+      );
+    });
+
+    test('교집합이 있는 후보는 통과한다 (dual-zone 포함)', () {
+      expect(
+        RecommendationEligibility.hasCompatibleCampusLifeZone(
+          const <String>{'sinchon'},
+          const <String>{'sinchon'},
+        ),
+        isTrue,
+      );
+      expect(
+        RecommendationEligibility.hasCompatibleCampusLifeZone(
+          const <String>{'songdo'},
+          const <String>{'sinchon', 'songdo'},
+        ),
+        isTrue,
+      );
+    });
+
+    test('게이트에 enforced 스위치가 남아 있지 않다', () {
+      final source = File('lib/shared/utils/recommendation_eligibility.dart')
+          .readAsStringSync();
+      expect(source, isNot(contains('passesCampusLifeZoneGate')));
+      expect(source, isNot(contains('required bool enforced')));
     });
   });
 }

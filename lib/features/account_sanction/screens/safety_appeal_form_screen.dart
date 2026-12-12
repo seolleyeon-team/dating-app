@@ -21,6 +21,7 @@ class SafetyAppealFormScreen extends StatefulWidget {
     required this.gateway,
     this.ticket,
     this.onSubmitted,
+    this.onSessionExpired,
     this.now,
   });
 
@@ -30,8 +31,25 @@ class SafetyAppealFormScreen extends StatefulWidget {
   /// Called once, when the appeal has been sent.
   final VoidCallback? onSubmitted;
 
+  /// The signed-in appeal was refused because the session is gone (the
+  /// server ends the session of a sanctioned account).
+  final VoidCallback? onSessionExpired;
+
   @visibleForTesting
   final DateTime Function()? now;
+
+  /// Signed in: the stored state of the appeal is shown on the sanction
+  /// screen (`refreshMyAccountState().appeal`).
+  static const String signedInSentMessage =
+      '운영팀이 보내주신 내용을 확인할 예정이에요.\n'
+      '접수 상태와 검토 결과는 이용 제한 안내 화면에서 확인할 수 있어요.';
+
+  /// No session: there is no way to look the outcome up and nothing is
+  /// sent for it; it is noticed by signing in again.
+  static const String ticketSentMessage =
+      '운영팀이 보내주신 내용을 확인할 예정이에요.\n'
+      '검토 결과는 앱 알림이나 메일로 오지 않아요. 나중에 학교 이메일로 다시 '
+      '로그인해 확인해 주세요.';
 
   static const String ticketExpiredMessage =
       '이의 신청 가능 시간이 지났어요. 학교 이메일 인증을 다시 진행한 뒤 시도해 주세요.';
@@ -103,12 +121,16 @@ class _SafetyAppealFormScreenState extends State<SafetyAppealFormScreen> {
     } on SafetyAppealException catch (failure) {
       if (!mounted) return;
       setState(() => _error = failure.userMessage);
+      if (failure.failure == SafetyAppealFailure.sessionExpired &&
+          ticket == null) {
+        widget.onSessionExpired?.call();
+      }
     } catch (_) {
       if (!mounted) return;
       setState(
-        () => _error = const SafetyAppealException(
-          SafetyAppealFailure.retryLater,
-        ).userMessage,
+        () =>
+            _error = const SafetyAppealException(SafetyAppealFailure.retryLater)
+                .userMessage,
       );
     } finally {
       if (mounted) setState(() => _sending = false);
@@ -143,9 +165,12 @@ class _SafetyAppealFormScreenState extends State<SafetyAppealFormScreen> {
             ),
           ),
           const SizedBox(height: 14),
-          const Text(
-            '운영팀이 보내주신 내용을 확인할 예정이에요.\n이번 버전에서는 검토 결과가 앱에 표시되지 않아요.',
-            style: TextStyle(
+          Text(
+            widget.ticket == null
+                ? SafetyAppealFormScreen.signedInSentMessage
+                : SafetyAppealFormScreen.ticketSentMessage,
+            key: const ValueKey('safety-appeal-sent-detail'),
+            style: const TextStyle(
               fontSize: 15,
               height: 1.55,
               fontWeight: FontWeight.w500,

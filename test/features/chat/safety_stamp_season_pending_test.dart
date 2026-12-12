@@ -6,9 +6,12 @@ import 'package:seolleyeon/features/chat/utils/safety_stamp_submit_failure.dart'
 // The arrival stamp of a season meeting while a schedule replacement is
 // pending: when the chat room offers it, and what the stamp screen shows.
 //
-// The server lock that holds the active schedule is not readable by clients,
-// so everything here is about what the client may OFFER; the decision is the
-// server's (functions/src/safetyStamp.ts resolveSafetyStampSchedule).
+// The server lock that holds the active schedule is not readable by clients;
+// the server mirrors it onto the match document (`activeSchedule`). That
+// mirror is the ONLY thing the offer follows: the client no longer guesses a
+// schedule from promise documents (the old-client heuristic is removed). The
+// decision itself stays the server's (functions/src/safetyStamp.ts
+// resolveSafetyStampSchedule).
 
 const _seasonRoom = 'season_match1';
 final DateTime _confirmedTime = DateTime.utc(2026, 12, 5, 9).toLocal();
@@ -37,22 +40,83 @@ Map<String, dynamic> _confirmedMirror({String id = 'p1', DateTime? time}) => {
   'dateTime': time ?? _confirmedTime,
 };
 
+SeasonActiveScheduleState _mirror({String id = 'p1', DateTime? time}) =>
+    SeasonActiveScheduleState.active(
+      promiseId: id,
+      meetupStartAtMs: (time ?? _confirmedTime).millisecondsSinceEpoch,
+      pendingPromiseId: id,
+    );
+
 void main() {
   group('offering the arrival stamp', () {
+    test('without the server mirror nothing is offered, whatever the promise '
+        'documents and this session say (no schedule guessing)', () {
+      final stamped = {
+        'stampedForDateTimeMs': _confirmedTime.millisecondsSinceEpoch,
+        'meetupStampedUserIds': ['user-b'],
+      };
+      for (final server in [
+        SeasonActiveScheduleState.unknown,
+        SeasonActiveScheduleState.none,
+        // A match document without the field, and a malformed field.
+        SeasonActiveScheduleState.fromMatchData(const {'eventType': 'x'}),
+        SeasonActiveScheduleState.fromMatchData(const {
+          'activeSchedule': {'promiseId': 'p1'},
+        }),
+        SeasonActiveScheduleState.fromMatchData(null),
+      ]) {
+        for (final status in ['requested', 'rejected', 'cancelled']) {
+          for (final promise in [
+            // Everything the removed heuristic took for "was confirmed".
+            _promise(status: status),
+            _promise(status: status, isEdited: false, safetyStamp: stamped),
+          ]) {
+            expect(
+              evaluateSeasonPendingArrivalStamp(
+                roomId: _seasonRoom,
+                activePromise: null,
+                promises: [promise],
+                memory: SeasonConfirmedScheduleMemory()
+                  ..observeMirror(_confirmedMirror()),
+                serverSchedule: server,
+                now: _confirmedTime,
+              ),
+              isNull,
+              reason: '$status ${server.isNone ? 'none' : 'unknown'}',
+            );
+          }
+        }
+      }
+      // The default argument is "unknown" as well.
+      expect(
+        evaluateSeasonPendingArrivalStamp(
+          roomId: _seasonRoom,
+          activePromise: null,
+          promises: [_promise(status: 'requested')],
+          memory: SeasonConfirmedScheduleMemory(),
+          now: _confirmedTime,
+        ),
+        isNull,
+      );
+    });
+
     for (final status in ['requested', 'rejected', 'cancelled']) {
-      test('season room, replacement $status: offered, the server decides', () {
+      test('season room, replacement $status: offered for the promise and '
+          'the time of the server mirror', () {
         final pending = evaluateSeasonPendingArrivalStamp(
           roomId: _seasonRoom,
           activePromise: null,
-          promises: [_promise(status: status)],
+          // Never edited, no stamp: only the mirror says it is in force.
+          promises: [_promise(status: status, isEdited: false)],
           memory: SeasonConfirmedScheduleMemory(),
+          serverSchedule: _mirror(),
           now: _confirmedTime,
         );
 
         expect(pending, isNotNull);
         expect(pending!.promiseId, 'p1');
         expect(pending.canOpen, isTrue);
-        expect(pending.activeTime, isNull, reason: 'the lock is unreadable');
+        expect(pending.activeTime, _confirmedTime);
         expect(pending.message, seasonPendingArrivalStampMessage);
         expect(pending.message, contains('이전에 확정된 일정이 유지'));
       });
@@ -65,27 +129,14 @@ void main() {
             roomId: roomId,
             activePromise: null,
             promises: [_promise(status: 'requested')],
-            memory: SeasonConfirmedScheduleMemory()
-              ..observeMirror(_confirmedMirror()),
+            memory: SeasonConfirmedScheduleMemory(),
+            serverSchedule: _mirror(),
             now: _confirmedTime,
           ),
           isNull,
           reason: roomId,
         );
       }
-    });
-
-    test('not for a first proposal that was never confirmed', () {
-      expect(
-        evaluateSeasonPendingArrivalStamp(
-          roomId: _seasonRoom,
-          activePromise: null,
-          promises: [_promise(status: 'requested', isEdited: false)],
-          memory: SeasonConfirmedScheduleMemory(),
-          now: _confirmedTime,
-        ),
-        isNull,
-      );
     });
 
     test('not while the room mirror shows an openable promise (the ordinary '
@@ -97,6 +148,7 @@ void main() {
             activePromise: {..._confirmedMirror(), 'status': status},
             promises: [_promise(status: 'requested')],
             memory: SeasonConfirmedScheduleMemory(),
+            serverSchedule: _mirror(),
             now: _confirmedTime,
           ),
           isNull,
@@ -105,53 +157,25 @@ void main() {
       }
     });
 
-    test('not for confirmed / running / finished / timed-out promises', () {
-      for (final promise in [
-        _promise(status: 'confirmed'),
-        _promise(status: 'in_progress'),
-        _promise(status: 'completed'),
-        _promise(status: 'cancelled', cancelledReason: 'safety_stamp_timeout'),
-      ]) {
+    test('not for a confirmed / running / finished promise document', () {
+      for (final status in ['confirmed', 'in_progress', 'completed']) {
         expect(
           evaluateSeasonPendingArrivalStamp(
             roomId: _seasonRoom,
             activePromise: null,
-            promises: [promise],
+            promises: [_promise(status: status)],
             memory: SeasonConfirmedScheduleMemory(),
+            serverSchedule: _mirror(),
             now: _confirmedTime,
           ),
           isNull,
-          reason: '$promise',
+          reason: status,
         );
       }
     });
 
-    test('a server-recorded stamp is evidence of an earlier confirmation', () {
-      final pending = evaluateSeasonPendingArrivalStamp(
-        roomId: _seasonRoom,
-        activePromise: null,
-        promises: [
-          _promise(
-            status: 'requested',
-            isEdited: false,
-            safetyStamp: {
-              'stampedForDateTimeMs': _confirmedTime.millisecondsSinceEpoch,
-              'meetupStampedUserIds': ['user-b'],
-            },
-          ),
-        ],
-        memory: SeasonConfirmedScheduleMemory(),
-        now: _confirmedTime,
-      );
-      expect(pending, isNotNull);
-      expect(
-        pending!.activeTime,
-        isNull,
-        reason: 'a stored stamp may belong to an older schedule',
-      );
-    });
-
-    test('the latest replaced promise is the one offered', () {
+    test('the promise the server names is the one offered, not the most '
+        'recently changed document', () {
       final pending = evaluateSeasonPendingArrivalStamp(
         roomId: _seasonRoom,
         activePromise: null,
@@ -168,30 +192,29 @@ void main() {
           ),
         ],
         memory: SeasonConfirmedScheduleMemory(),
+        serverSchedule: _mirror(id: 'old'),
         now: _confirmedTime,
       );
-      expect(pending!.promiseId, 'new');
+      expect(pending!.promiseId, 'old');
     });
   });
 
-  group('when this session saw the confirmed time', () {
+  group('the window follows the server mirror', () {
     late SeasonConfirmedScheduleMemory memory;
 
-    setUp(() {
-      memory = SeasonConfirmedScheduleMemory()
-        ..observeMirror(_confirmedMirror());
-    });
+    setUp(() => memory = SeasonConfirmedScheduleMemory());
 
-    SeasonPendingArrivalStamp? at(Duration offset) =>
+    SeasonPendingArrivalStamp? at(Duration offset, {DateTime? mirrorTime}) =>
         evaluateSeasonPendingArrivalStamp(
           roomId: _seasonRoom,
           activePromise: null,
           promises: [_promise(status: 'requested', isEdited: false)],
           memory: memory,
+          serverSchedule: _mirror(time: mirrorTime),
           now: _confirmedTime.add(offset),
         );
 
-    test('the stamp follows the PREVIOUS time, not the proposed one', () {
+    test('the stamp follows the ACTIVE time, not the proposed one', () {
       final pending = at(Duration.zero)!;
       expect(pending.activeTime, _confirmedTime);
       expect(pending.canOpen, isTrue);
@@ -208,22 +231,20 @@ void main() {
       expect(at(const Duration(minutes: 61)), isNull, reason: 'window over');
     });
 
-    test('a mirror that is not confirmed teaches nothing', () {
-      final fresh = SeasonConfirmedScheduleMemory()
-        ..observeMirror({..._confirmedMirror(), 'status': 'requested'})
-        ..observeMirror(null);
-      expect(fresh.confirmedTimeOf('p1'), isNull);
-    });
-
     test('a final refusal of the server stops the offer, a new confirmation '
         'brings it back', () {
       memory.markClosed('p1');
       expect(at(Duration.zero), isNull);
 
-      memory.observeMirror(
-        _confirmedMirror(time: _confirmedTime.add(const Duration(days: 1))),
-      );
-      expect(at(const Duration(days: 1)), isNotNull);
+      // A mirror that is not confirmed changes nothing.
+      memory
+        ..observeMirror({..._confirmedMirror(), 'status': 'requested'})
+        ..observeMirror(null);
+      expect(at(Duration.zero), isNull);
+
+      final nextDay = _confirmedTime.add(const Duration(days: 1));
+      memory.observeMirror(_confirmedMirror(time: nextDay));
+      expect(at(const Duration(days: 1), mirrorTime: nextDay), isNotNull);
     });
   });
 

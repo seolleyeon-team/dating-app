@@ -10,9 +10,8 @@ import '../utils/safety_stamp_season_pending.dart';
 /// The mirror is written only by the server, in the transaction that changes
 /// the schedule lock. A participant may read the match document; nobody may
 /// write it. Anything that keeps the client from reading it (not a
-/// participant any more, offline, a document from before the mirror) yields
-/// [SeasonActiveScheduleState.unknown], and the caller falls back to the
-/// heuristic of safety_stamp_season_pending.dart.
+/// participant any more, offline, a document without the mirror) yields
+/// [SeasonActiveScheduleState.unknown], and nothing is offered for it.
 class SafetyStampSeasonScheduleService {
   SafetyStampSeasonScheduleService({FirebaseFirestore? firestore})
     : _firestore = firestore;
