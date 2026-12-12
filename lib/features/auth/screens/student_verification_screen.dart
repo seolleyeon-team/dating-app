@@ -135,8 +135,9 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
     setState(() => _statusMessage = failure.userMessage);
     await _showDialogMessage('약관 동의 필요', failure.userMessage);
     if (!mounted) return;
-    Navigator.of(context)
-        .pushNamedAndRemoveUntil(RouteNames.terms, (route) => false);
+    Navigator.of(
+      context,
+    ).pushNamedAndRemoveUntil(RouteNames.terms, (route) => false);
   }
 
   /// 이메일 인증이 끝난 뒤 보류 중인 초대를 확인 화면으로 복원한다.
@@ -573,8 +574,9 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
                             final local = raw.contains('@')
                                 ? raw.split('@').first
                                 : raw;
-                            final isValidLocal = RegExp(r'^[a-z0-9._-]{2,}$')
-                                .hasMatch(local);
+                            final isValidLocal = RegExp(
+                              r'^[a-z0-9._-]{2,}$',
+                            ).hasMatch(local);
                             if (!isValidLocal) return '아이디 형식을 확인해주세요';
                             return null;
                           },

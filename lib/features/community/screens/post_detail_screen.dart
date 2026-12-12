@@ -253,8 +253,9 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         _isLoading = false;
       });
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('게시글을 불러오지 못했어요: $e')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('게시글을 불러오지 못했어요: $e')));
     }
   }
 
@@ -367,8 +368,9 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         _post = previousPost;
       });
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('좋아요 처리에 실패했어요: $e')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('좋아요 처리에 실패했어요: $e')));
     }
   }
 
@@ -481,8 +483,9 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         }
         if (!mounted || _postGone) return;
       }
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('댓글 등록에 실패했어요: $e')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('댓글 등록에 실패했어요: $e')));
     } finally {
       if (mounted && !_postGone) {
         setState(() {
@@ -536,8 +539,9 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         _comments = previousComments;
       });
 
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('댓글 좋아요 처리에 실패했어요: $e')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('댓글 좋아요 처리에 실패했어요: $e')));
     }
   }
 

@@ -146,7 +146,8 @@ void main() {
             overrides: {
               'avatar': {
                 'status': 'approved',
-                'approvedAvatarUrl': 'https://storage.googleapis.com/seolleyeon-private-source-photos/a.png',
+                'approvedAvatarUrl':
+                    'https://storage.googleapis.com/seolleyeon-private-source-photos/a.png',
               },
             },
           ),
@@ -421,8 +422,9 @@ void main() {
     });
 
     test('게이트에 enforced 스위치가 남아 있지 않다', () {
-      final source = File('lib/shared/utils/recommendation_eligibility.dart')
-          .readAsStringSync();
+      final source = File(
+        'lib/shared/utils/recommendation_eligibility.dart',
+      ).readAsStringSync();
       expect(source, isNot(contains('passesCampusLifeZoneGate')));
       expect(source, isNot(contains('required bool enforced')));
     });

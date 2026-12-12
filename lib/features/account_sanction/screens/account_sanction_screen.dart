@@ -336,8 +336,9 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     _leaving = true;
     _countdownTimer?.cancel();
     _deviceClockTimer?.cancel();
-    Navigator.of(context)
-        .pushNamedAndRemoveUntil(RouteNames.splash, (route) => false);
+    Navigator.of(
+      context,
+    ).pushNamedAndRemoveUntil(RouteNames.splash, (route) => false);
   }
 
   /// The session ended under a restricted account (tokens revoked, or the
@@ -513,8 +514,9 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
       // The terms screen is the logged-out entry either way.
     }
     if (!mounted) return;
-    Navigator.of(context)
-        .pushNamedAndRemoveUntil(RouteNames.terms, (route) => false);
+    Navigator.of(
+      context,
+    ).pushNamedAndRemoveUntil(RouteNames.terms, (route) => false);
   }
 
   SafetyAppealTicket? get _ticket => widget.refusal?.appealTicket;
@@ -695,9 +697,9 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
             _LinkRow(
               key: const ValueKey('account-sanction-notification-settings'),
               label: '알림 설정',
-              onPressed: () =>
-                  Navigator.of(context)
-                      .pushNamed(RouteNames.notificationSettings),
+              onPressed: () => Navigator.of(
+                context,
+              ).pushNamed(RouteNames.notificationSettings),
             ),
             const SizedBox(height: 8),
             _LinkRow(

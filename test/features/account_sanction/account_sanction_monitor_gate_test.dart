@@ -912,8 +912,9 @@ void main() {
       expect(hook, contains('SignInRefusalMemory.claimPresentation(e)'));
       expect(hook, contains('AccountSanctionRouteArgs.refusedWithoutDetails('));
 
-      final provider = File('lib/providers/auth_provider.dart')
-          .readAsStringSync();
+      final provider = File(
+        'lib/providers/auth_provider.dart',
+      ).readAsStringSync();
       final surface = provider.indexOf(
         'Future<void> _surfaceRefusedSignIn(Object error)',
       );

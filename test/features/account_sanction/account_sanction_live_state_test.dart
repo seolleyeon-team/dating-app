@@ -1005,10 +1005,9 @@ void main() {
       final source = File(
         'lib/features/account_sanction/screens/account_sanction_screen.dart',
       ).readAsStringSync();
-      final routes = RegExp(r'RouteNames\.(\w+)')
-          .allMatches(source)
-          .map((match) => match.group(1))
-          .toSet();
+      final routes = RegExp(
+        r'RouteNames\.(\w+)',
+      ).allMatches(source).map((match) => match.group(1)).toSet();
       expect(routes, {
         'splash',
         'terms',
@@ -1098,8 +1097,9 @@ void main() {
         expect(screen, contains('savePrivacySettings('));
         expect(screen, contains("{'avoidSameDepartment': value}"));
 
-        final service = File('lib/services/user_service.dart')
-            .readAsStringSync();
+        final service = File(
+          'lib/services/user_service.dart',
+        ).readAsStringSync();
         final start = service.indexOf('Future<void> savePrivacySettings(');
         expect(start, isNonNegative);
         final body = service.substring(

@@ -111,8 +111,9 @@ void main() {
     // The server has no rollout switch. These tests used to pin when the
     // client guard was skipped (document stamped `off`, activation OFF or
     // unknown); the contract is now that nothing skips it.
-    final service = File('lib/services/ai_recommendation_service.dart')
-        .readAsStringSync();
+    final service = File(
+      'lib/services/ai_recommendation_service.dart',
+    ).readAsStringSync();
 
     test('문서의 정책 stamp 를 읽지 않는다 (off 로 찍힌 문서도 걸러진다)', () {
       expect(service, isNot(contains('policyStateOf')));

@@ -219,21 +219,19 @@ class _SeolleyeonAppState extends State<SeolleyeonApp> {
                   .textStyle
                   .copyWith(fontFamily: SeolleyeonApp.fontFamily),
               navTitleTextStyle:
-                  CupertinoThemeData(brightness: Brightness.light)
-                      .textTheme
-                      .navTitleTextStyle
-                      .copyWith(
-                        fontFamily: SeolleyeonApp.fontFamily,
-                        fontWeight: FontWeight.w600,
-                      ),
+                  CupertinoThemeData(
+                    brightness: Brightness.light,
+                  ).textTheme.navTitleTextStyle.copyWith(
+                    fontFamily: SeolleyeonApp.fontFamily,
+                    fontWeight: FontWeight.w600,
+                  ),
               navLargeTitleTextStyle:
-                  CupertinoThemeData(brightness: Brightness.light)
-                      .textTheme
-                      .navLargeTitleTextStyle
-                      .copyWith(
-                        fontFamily: SeolleyeonApp.fontFamily,
-                        fontWeight: FontWeight.w700,
-                      ),
+                  CupertinoThemeData(
+                    brightness: Brightness.light,
+                  ).textTheme.navLargeTitleTextStyle.copyWith(
+                    fontFamily: SeolleyeonApp.fontFamily,
+                    fontWeight: FontWeight.w700,
+                  ),
             ),
       ),
       pageTransitionsTheme: const PageTransitionsTheme(
@@ -339,14 +337,13 @@ class _SeolleyeonAppState extends State<SeolleyeonApp> {
                     color: darkText,
                   ),
               navLargeTitleTextStyle:
-                  CupertinoThemeData(brightness: Brightness.dark)
-                      .textTheme
-                      .navLargeTitleTextStyle
-                      .copyWith(
-                        fontFamily: SeolleyeonApp.fontFamily,
-                        fontWeight: FontWeight.w700,
-                        color: darkText,
-                      ),
+                  CupertinoThemeData(
+                    brightness: Brightness.dark,
+                  ).textTheme.navLargeTitleTextStyle.copyWith(
+                    fontFamily: SeolleyeonApp.fontFamily,
+                    fontWeight: FontWeight.w700,
+                    color: darkText,
+                  ),
             ),
       ),
       dialogTheme: const DialogThemeData(

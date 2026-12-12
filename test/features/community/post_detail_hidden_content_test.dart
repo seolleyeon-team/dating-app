@@ -455,8 +455,9 @@ void main() {
       final source = StreamController<Map<String, dynamic>?>();
       final received = <bool>[];
       var errors = 0;
-      final sub = FirestoreCommunityRepository.postAvailability(source.stream)
-          .listen(received.add, onError: (Object _) => errors += 1);
+      final sub = FirestoreCommunityRepository.postAvailability(
+        source.stream,
+      ).listen(received.add, onError: (Object _) => errors += 1);
       source.add({'isDeleted': false});
       source.addError(
         FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'),

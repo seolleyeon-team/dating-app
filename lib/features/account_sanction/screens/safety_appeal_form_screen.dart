@@ -128,9 +128,9 @@ class _SafetyAppealFormScreenState extends State<SafetyAppealFormScreen> {
     } catch (_) {
       if (!mounted) return;
       setState(
-        () =>
-            _error = const SafetyAppealException(SafetyAppealFailure.retryLater)
-                .userMessage,
+        () => _error = const SafetyAppealException(
+          SafetyAppealFailure.retryLater,
+        ).userMessage,
       );
     } finally {
       if (mounted) setState(() => _sending = false);

@@ -9,9 +9,8 @@ import 'account_state_refresh_service.dart';
 /// The own `users/{uid}` document as a stream of snapshots (`null` = the
 /// document does not exist). Production listens to Firestore; tests inject
 /// a controller.
-typedef OwnAccountDocumentWatcher = Stream<Map<String, dynamic>?> Function(
-  String uid,
-);
+typedef OwnAccountDocumentWatcher =
+    Stream<Map<String, dynamic>?> Function(String uid);
 
 Stream<Map<String, dynamic>?> watchOwnAccountDocument(String uid) {
   return FirebaseFirestore.instance

@@ -145,8 +145,9 @@ void main() {
     test('서비스에는 activation 을 읽거나 끄는 경로가 없다', () {
       // The server enforces the zone unconditionally, so the client has no
       // loader a caller (or a fake) could answer "off" / "unknown" through.
-      final source = File('lib/services/campus_life_zone_repair_service.dart')
-          .readAsStringSync();
+      final source = File(
+        'lib/services/campus_life_zone_repair_service.dart',
+      ).readAsStringSync();
       expect(source, isNot(contains('loadActivation')));
       expect(source, isNot(contains('isEnforcementEnabled')));
       expect(source, isNot(contains('.get()')));
