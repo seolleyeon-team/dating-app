@@ -39,7 +39,6 @@ class SafetyStampScreenSeams {
     required String roomId,
     required String promiseId,
     required String phase,
-    Map<String, dynamic>? verification,
     Map<String, dynamic>? proximity,
   })
   submitStamp;
@@ -548,12 +547,10 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
           : SafetyStampPhase.meetup.name;
       final wasPendingAttempt = _pendingMode;
       // uid 는 서버가 auth 컨텍스트에서 정한다 (클라이언트가 지정하지 않는다).
-      final verificationMap = verification.toFirestoreMap(
-        phase: submitPhase,
-        verifierUserId: widget.currentUserId,
-      );
-      // What was observed goes to the server as evidence, separately from
-      // the stored record above (it holds the observed device's token).
+      // Only what was observed goes to the server, as evidence. The signal
+      // strength and the location of the check stay on this device (the
+      // local stamp log below): the server's stamp record is readable by
+      // every participant of the room.
       final proximityMap = verification.proximity?.toRequestMap();
       final seams = widget.seams;
       if (seams != null) {
@@ -561,7 +558,6 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
           roomId: widget.roomId,
           promiseId: widget.promiseId,
           phase: submitPhase,
-          verification: verificationMap,
           proximity: proximityMap,
         );
       } else {
@@ -569,7 +565,6 @@ class _SafetyStampScreenState extends State<SafetyStampScreen>
           roomId: widget.roomId,
           promiseId: widget.promiseId,
           phase: submitPhase,
-          verification: verificationMap,
           proximity: proximityMap,
         );
       }

@@ -241,10 +241,15 @@ test("FND-SCHED2-3: the account-deletion executor runs it (deletePublicProfile s
   assert.ok(blindNotifications, "blindMeeting/notifications module");
   // What the seat release of the cleanup pushes to the members who stay.
   await blindNotifications.notifyBlindMeeting({
-    userIds: [stay], meetingId, kind: "cancelled", dedupeSuffix: gone, relatedUserIds: [gone],
+    userIds: [stay], meetingId, kind: "cancelled", dedupeSuffix: gone,
   });
   await blindNotifications.notifyBlindMeeting({ userIds: [gone, stay], meetingId, kind: "matched" });
-  assert.equal((await allRecords()).filter((doc) => namesUid(doc, gone)).length, 2);
+  // FND-BLINDX-8: a record written now names nobody to begin with. One left by
+  // the previous build (uid in the id and in `userIds`) is what the cleanup moves.
+  assert.equal((await allRecords()).filter((doc) => namesUid(doc, gone)).length, 0);
+  const oldShape = `blind_meeting_push_checkin_${meetingId}_${[gone, stay].sort().join("-")}`;
+  await seedLegacy(oldShape, "blind_meeting_checkin", [gone, stay]);
+  assert.equal((await allRecords()).filter((doc) => namesUid(doc, gone)).length, 1);
 
   const executor = cleanup.createAvatarCleanupFirestoreExecutor(db, gone);
   await executor.apply({ kind: "deletePublicProfile" });
@@ -252,13 +257,67 @@ test("FND-SCHED2-3: the account-deletion executor runs it (deletePublicProfile s
 
   assert.equal((await db.collection("publicProfiles").doc(gone).get()).exists, false);
   const records = await allRecords();
-  assert.equal(records.length, 2, "both records are still there");
+  assert.equal(records.length, 3, "all three records are still there");
   assert.deepEqual(records.filter((doc) => namesUid(doc, gone)), []);
   // The remaining member is not pushed twice by a re-run of either notification.
   const pushesBefore = records.length;
   await blindNotifications.notifyBlindMeeting({
-    userIds: [stay], meetingId, kind: "cancelled", dedupeSuffix: gone, relatedUserIds: [gone],
+    userIds: [stay], meetingId, kind: "cancelled", dedupeSuffix: gone,
   });
   await blindNotifications.notifyBlindMeeting({ userIds: [gone, stay], meetingId, kind: "matched" });
-  assert.equal((await allRecords()).length, pushesBefore, "no new dispatch record: both were suppressed");
+  // ... nor by the notification whose old-shape record the cleanup moved.
+  await blindNotifications.notifyBlindMeeting({ userIds: [gone, stay], meetingId, kind: "checkin" });
+  assert.equal((await allRecords()).length, pushesBefore, "no new dispatch record: all were suppressed");
+});
+
+test("FND-BLINDX-8: a blind-meeting / party push record names no uid anywhere, de-duplication stays exact, and the previous build's record still suppresses", async () => {
+  assert.ok(blindNotifications, "blindMeeting/notifications module");
+  const a = fresh("ua"), b = fresh("ub"), left = fresh("left");
+  const meetingId = fresh("meet").padEnd(20, "0").slice(0, 20), partyId = fresh("party");
+  const count = async () => (await allRecords()).length;
+
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId, kind: "cancelled", dedupeSuffix: left });
+  assert.equal(await count(), 1);
+  const [record] = await allRecords();
+  assert.deepEqual(Object.keys(record.data() ?? {}).sort(), ["createdAt", "expireAt", "key", "meetingId", "recipientCount", "type", "userIds"]);
+  assert.deepEqual([record.get("userIds"), record.get("recipientCount"), record.get("meetingId")], [[], 2, meetingId]);
+  assert.match(record.id, new RegExp(`^blind_meeting_push_cancelled_${meetingId}_r[0-9a-f]{32}$`));
+  for (const uid of [a, b, left]) assert.equal(namesUid(record, uid), false, "no recipient and no suffix uid in the id or the fields");
+
+  // Exact: the same dispatch again (recipient order does not matter) is suppressed ...
+  await blindNotifications.notifyBlindMeeting({ userIds: [b, a], meetingId, kind: "cancelled", dedupeSuffix: left });
+  assert.equal(await count(), 1);
+  // ... another recipient set, another suffix, another kind and another meeting are not.
+  await blindNotifications.notifyBlindMeeting({ userIds: [a], meetingId, kind: "cancelled", dedupeSuffix: left });
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId, kind: "cancelled", dedupeSuffix: "other" });
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId, kind: "cancelled" });
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId, kind: "checkin", dedupeSuffix: left });
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId: `${meetingId}x`, kind: "cancelled", dedupeSuffix: left });
+  assert.equal(await count(), 6);
+
+  // The record the previous build wrote for a dispatch (uids in the id), and
+  // the id the account deletion moves such a record to, still suppress it.
+  const oldKey = `blind_meeting_push_matched_${meetingId}_${[a, b].sort().join("-")}`;
+  await seedLegacy(oldKey, "blind_meeting_matched", [a, b]);
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId, kind: "matched" });
+  const oldMoved = notify.redactedDispatchLogId(`blind_meeting_push_checkout_${meetingId}_${[a, b].sort().join("-")}`);
+  await log.doc(oldMoved).set({ key: oldMoved, type: "blind_meeting_checkout", userIds: [a], createdAt: Timestamp.now() });
+  await blindNotifications.notifyBlindMeeting({ userIds: [a, b], meetingId, kind: "checkout" });
+  assert.equal(await count(), 8, "only the two seeded records were added");
+
+  // Party pushes: same shape (no meeting id).
+  await blindNotifications.notifyBlindMeetingParty({ userIds: [a, b], partyId, kind: "party_ready" });
+  await blindNotifications.notifyBlindMeetingParty({ userIds: [b, a], partyId, kind: "party_ready" });
+  const party = (await allRecords()).filter((doc) => doc.id.startsWith("blind_meeting_party_push_"));
+  assert.equal(party.length, 1);
+  assert.match(party[0].id, new RegExp(`^blind_meeting_party_push_party_ready_${partyId}_r[0-9a-f]{32}$`));
+  assert.deepEqual([party[0].get("userIds"), party[0].get("recipientCount")], [[], 2]);
+  for (const uid of [a, b]) assert.equal(namesUid(party[0], uid), false);
+
+  // The ops view still finds the meeting's dispatches (field query + id prefix).
+  const view = await opsView(meetingId);
+  assert.equal(view.dispatches.length, 6, "5 new-shape records of this meeting + the seeded old-shape one");
+  const newShape = view.dispatches.filter((d) => /_r[0-9a-f]{32}$/.test(d.key));
+  assert.equal(newShape.length, 5);
+  for (const uid of [a, b, left]) assert.equal(JSON.stringify(newShape).includes(uid), false, "the view shows no uid for them");
 });

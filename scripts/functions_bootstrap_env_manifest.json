@@ -28,7 +28,7 @@
   ],
   "expected_secret_bindings": [],
   "parameter_authority_functions": [
-    "sendStudentVerificationEmail",
+    "sendPrimaryStudentEmailLink",
     "appStoreServerNotifications",
     "cleanupAvatarMedia"
   ],

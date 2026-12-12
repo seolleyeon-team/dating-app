@@ -34,20 +34,10 @@ class RecommendationEligibility {
   ///
   /// 생활권은 랭킹 점수가 아니라 hard eligibility이며, 어느 한쪽이라도
   /// 값이 없으면 추천하지 않는다 (fail-closed).
-  /// serving 단계의 생활권 게이트.
   ///
-  /// [enforced] 는 서버가 정한 rollout activation 상태다. 적용 전(OFF)에는
-  /// 생활권으로 후보를 거르지 않는다. 적용 후(ON)에는 값이 없으면
-  /// fail-closed 로 제외한다 (교집합이 없으면 실제로 만날 수 없으므로).
-  static bool passesCampusLifeZoneGate({
-    required bool enforced,
-    required Set<String> viewerZones,
-    required Set<String> candidateZones,
-  }) {
-    if (!enforced) return true;
-    return hasCompatibleCampusLifeZone(viewerZones, candidateZones);
-  }
-
+  /// This is the serving gate and it has no switch: the server enforces the
+  /// same zone for every recommendation and match unconditionally, so there
+  /// is no "not enforced yet" state a caller could pass in.
   static bool hasCompatibleCampusLifeZone(
     Set<String> viewerZones,
     Set<String> candidateZones,

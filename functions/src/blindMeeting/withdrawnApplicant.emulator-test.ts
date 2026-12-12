@@ -169,3 +169,184 @@ test("bounded and resumable: one run handles at most its cap and the next run co
   assert.deepEqual([second.closed, second.stoppedBy], [3, "end"]);
   assert.equal(await openCount(), 0, "nobody is waiting any more: the matcher's one-read short cut applies again");
 });
+
+test("G13: the questionnaire goes with the closed application of a missing account (solo and party) — never that of an account that exists, nor of an application left open", async () => {
+  assert.ok(withdrawn, "withdrawnApplicant module");
+  const db = firestore();
+  const tag = tagOf();
+  const dna = async (uid: string) => [
+    (await db.collection("blindMeetingDna").doc(uid).get()).exists,
+    (await db.collection("blindMeetingDnaDrafts").doc(uid).get()).exists,
+  ];
+  const seedQuestionnaire = async (uid: string) => {
+    await db.collection("blindMeetingDna").doc(uid).set({ availableDateKeys: [dateKeyInWindow(5)] }, { merge: true });
+    await db.collection("blindMeetingDnaDrafts").doc(uid).set({ step: 2 });
+  };
+
+  // Solo: closed -> both documents deleted in the same transaction.
+  const solo = `${tag}_solo`;
+  const here = `${tag}_here`;
+  const bound = `${tag}_bound`;
+  for (const uid of [solo, here, bound]) {
+    await seedApplicant(uid, "male", [dateKeyInWindow(5)]);
+    await seedQuestionnaire(uid);
+  }
+  await db.collection("blindMeetingApplications").doc(bound).set({ meetingId: `${tag}_meeting` }, { merge: true });
+  await removeUser(solo);
+  await removeUser(bound);
+  assert.equal(await withdrawn.closeOpenApplicationOfWithdrawnApplicant(solo), "closed");
+  assert.deepEqual(await dna(solo), [false, false]);
+  assert.equal(await withdrawn.closeOpenApplicationOfWithdrawnApplicant(here), "applicant_exists");
+  assert.deepEqual(await dna(here), [true, true], "an account that exists keeps its questionnaire");
+  assert.equal(await withdrawn.closeOpenApplicationOfWithdrawnApplicant(bound), "not_cancellable");
+  assert.deepEqual(await dna(bound), [true, true], "an application that is not closed here is not touched at all");
+  // The helper itself re-reads the account.
+  assert.equal(await withdrawn.deleteQuestionnaireOfMissingAccount(db, here), false);
+  assert.deepEqual(await dna(here), [true, true]);
+  assert.equal(await withdrawn.deleteQuestionnaireOfMissingAccount(db, "../x"), false);
+
+  // Party: dissolved by the lifecycle -> the missing member's questionnaire goes, the others' stay.
+  const members = [`${tag}_pa`, `${tag}_pb`, `${tag}_pc`];
+  await formParty(members, "female", "ready", [dateKeyInWindow(7)]);
+  for (const uid of members) await seedQuestionnaire(uid);
+  await removeUser(members[0]);
+  assert.equal(await withdrawn.closeOpenApplicationOfWithdrawnApplicant(members[0]), "party_dissolved");
+  assert.deepEqual(await dna(members[0]), [false, false]);
+  for (const uid of members.slice(1)) assert.deepEqual(await dna(uid), [true, true], `${uid}: a member who exists keeps the questionnaire`);
+
+  // Idempotent.
+  assert.equal(await withdrawn.closeOpenApplicationOfWithdrawnApplicant(solo), "not_open");
+  assert.deepEqual(await dna(solo), [false, false]);
+});
+
+// ---------------------------------------------------------------------------
+// G13 — the first run of the matching tick on data shaped like production
+// (inventory 2026-12-04: 7 applications of which 1 open orphan, a legacy
+// `awaiting_acceptance` meeting naming two accounts that no longer exist, a
+// `chat_open` meeting, 3 dispatch records of the old shape, 5 team groups
+// without zones). The run may write the orphan application, delete that
+// applicant's own questionnaire, and write the tick's own state — nothing
+// else.
+// ---------------------------------------------------------------------------
+
+/** Every document of the database: path -> JSON of its data. */
+async function snapshotDatabase(): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const walk = async (collection: FirebaseFirestore.CollectionReference): Promise<void> => {
+    for (const ref of await collection.listDocuments()) {
+      const snap = await ref.get();
+      if (snap.exists) out.set(ref.path, JSON.stringify(snap.data()));
+      for (const sub of await ref.listCollections()) await walk(sub);
+    }
+  };
+  for (const root of await firestore().listCollections()) await walk(root);
+  return out;
+}
+
+test("G13: the first matching tick on production-shaped data closes the orphan application, deletes that applicant's questionnaire and writes its own state — no legacy row, no meeting, no room, no ledger, no notification", async () => {
+  const db = firestore();
+  const tag = tagOf();
+  const long_ago = new Date(Date.now() - 94 * 86_400_000);
+  const uid = (name: string) => `${tag}_${name}`;
+  const seat = (status: string) => ({ status, serverStatus: status, updatedAt: long_ago });
+
+  // -- the orphan: open, solo, no users document, no charge field ------------
+  const orphan = uid("orphan");
+  await db.collection("blindMeetingApplications").doc(orphan).set({
+    userId: orphan, open: true, status: "applied", serverStatus: "applied", stage: "searchingCandidates",
+    requestedDateKeys: ["2026-09-02"], meetingId: null, appliedAt: long_ago,
+  });
+  await db.collection("blindMeetingDna").doc(orphan).set({ availableDateKeys: ["2026-09-02"] });
+  await db.collection("blindMeetingDnaDrafts").doc(orphan).set({ step: 3 });
+
+  // -- a normal waiting applicant (account exists, future date, nobody to match with)
+  const waiting = uid("waiting");
+  await seedApplicant(waiting, "female", [dateKeyInWindow(5)]);
+
+  // -- the legacy awaiting_acceptance meeting: 4 accounts + 2 that are gone ---
+  const legacyMeeting = db.collection("blindMeetings").doc(`${tag}legacy`.padEnd(20, "0").slice(0, 20));
+  const legacyLive = ["l1", "l2", "l3", "l4"].map(uid);
+  const legacyGoneAccepted = uid("lgone1");
+  const legacyGoneCancelled = uid("lgone2");
+  for (const [i, member] of legacyLive.entries()) await seedUser(member, i < 2 ? "male" : "female");
+  const legacyRoster = [...legacyLive, legacyGoneAccepted, legacyGoneCancelled];
+  await legacyMeeting.set({
+    meetingId: legacyMeeting.id, status: "awaitingAcceptance", serverStatus: "awaiting_acceptance",
+    participantIds: legacyRoster, teamAUserIds: [legacyLive[0], legacyLive[1], legacyGoneAccepted],
+    teamBUserIds: [legacyLive[2], legacyLive[3], legacyGoneCancelled], matchedDateKey: "2026-09-02", createdAt: long_ago,
+  });
+  for (const member of legacyRoster) {
+    await legacyMeeting.collection("participants").doc(member).set({ userId: member, ...seat(member === legacyGoneCancelled ? "cancelled" : "accepted") });
+    await legacyMeeting.collection("publicProfiles").doc(member).set({ userId: member, nickname: `nick ${member}`, intro: "legacy snapshot" });
+    await db.collection("blindMeetingApplications").doc(member).set({
+      userId: member, open: false, status: "accepted", serverStatus: "accepted", meetingId: legacyMeeting.id,
+      requestedDateKeys: ["2026-09-02"], appliedAt: long_ago,
+    });
+  }
+
+  // -- the chat_open meeting with its room ------------------------------------
+  const openMeeting = db.collection("blindMeetings").doc(`${tag}open`.padEnd(20, "0").slice(0, 20));
+  const openRoster = ["o1", "o2", "o3", "o4", "o5", "o6"].map(uid);
+  for (const [i, member] of openRoster.entries()) await seedUser(member, i < 3 ? "male" : "female");
+  await openMeeting.set({
+    meetingId: openMeeting.id, status: "chatOpen", serverStatus: "chat_open", participantIds: openRoster,
+    teamAUserIds: openRoster.slice(0, 3), teamBUserIds: openRoster.slice(3), groupChatId: `blind_${openMeeting.id}`,
+    matchedDateKey: "2026-09-10", createdAt: long_ago,
+  });
+  for (const member of openRoster) {
+    await openMeeting.collection("participants").doc(member).set({ userId: member, ...seat("confirmed") });
+    await openMeeting.collection("publicProfiles").doc(member).set({ userId: member, nickname: `nick ${member}` });
+  }
+  await db.collection("chat_rooms").doc(`blind_${openMeeting.id}`).set({
+    roomType: "blind_meeting_group", participantIds: openRoster, writable: true, status: "active",
+  });
+
+  // -- 3 dispatch records of the old shape, 5 team groups without zones -------
+  for (const kind of ["matched", "acceptance_request", "cancelled"]) {
+    const id = `blind_meeting_push_${kind}_${legacyMeeting.id}_${legacyRoster.slice().sort().join("-")}`;
+    await db.collection("notificationDispatchLog").doc(id).set({ key: id, type: `blind_meeting_${kind}`, userIds: legacyRoster, createdAt: long_ago });
+  }
+  for (let i = 0; i < 5; i += 1) {
+    const members = i < 3 ? [uid(`g${i}a`)] : [uid(`g${i}a`), uid(`g${i}b`), uid(`g${i}c`)];
+    await db.collection("meetingGroups").doc(`${tag}_group${i}`).set({
+      memberUids: members, membersSnapshot: members.map((member) => ({ uid: member })), status: i < 3 ? "draft" : "open", isActive: i >= 3,
+    });
+    await db.collection("eventTeamSetups").doc(`${tag}_group${i}`).set({ acceptedUserIds: members, leaderUserId: members[0], pendingInviteeIds: [] });
+  }
+
+  const before = await snapshotDatabase();
+  const report = await scheduled.runBlindMeetingMatchingTick();
+  assert.ok(report.ran.includes("matching"));
+  const after = await snapshotDatabase();
+
+  const changed = [...new Set([...before.keys(), ...after.keys()])]
+    .filter((path) => before.get(path) !== after.get(path))
+    .sort();
+  const outsideTickState = changed.filter((path) => !path.startsWith("blindMeetingTickState/"));
+  assert.deepEqual(
+    outsideTickState,
+    [`blindMeetingApplications/${orphan}`, `blindMeetingDna/${orphan}`, `blindMeetingDnaDrafts/${orphan}`],
+    "the only documents touched outside the tick's own state: the orphan application and that applicant's questionnaire"
+  );
+  assert.deepEqual(
+    changed.filter((path) => !after.has(path)).sort(),
+    [`blindMeetingDna/${orphan}`, `blindMeetingDnaDrafts/${orphan}`],
+    "nothing but the questionnaire of the account that is gone is deleted"
+  );
+  // The questionnaire of an applicant who exists stays.
+  assert.ok(after.has(`blindMeetingDna/${waiting}`), "a present applicant keeps the questionnaire");
+
+  const closed = await applicationData(orphan);
+  assert.deepEqual([closed.open, closed.serverStatus, closed.closedReason, closed.accountDeleted], [false, "cancelled", "applicant_account_missing", true]);
+  assert.equal((await userSnap(orphan)).exists, false, "no users document is created");
+  assert.equal((await db.collection("heartTransactions").get()).docs.filter((doc) => JSON.stringify(doc.data()).includes(tag)).length, 0, "no ledger entry");
+  assert.equal((await db.collection("blindMeetings").get()).size, [...before.keys()].filter((path) => /^blindMeetings\/[^/]+$/.test(path)).length, "no meeting is created");
+
+  // A second run changes nothing but the tick's own state.
+  const again = await (async () => { await scheduled.runBlindMeetingMatchingTick(); return snapshotDatabase(); })();
+  assert.deepEqual(
+    [...again.keys()].filter((path) => again.get(path) !== after.get(path) && !path.startsWith("blindMeetingTickState/")),
+    []
+  );
+});
+

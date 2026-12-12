@@ -7,6 +7,13 @@
  * and ticket), legal hold, and the prompt normalisation of an ended timed
  * suspension at the callable gate.
  *
+ * 2026-12-12 (owner decision, FND-MOD-15): a closed report is DESTROYED with
+ * its material (safety/reportClosure.ts). The pins below were moved to that
+ * contract: what used to be asserted on the closed report document is now
+ * asserted where it lives on — the sanction record, the sanction's audit
+ * record, the response — together with "the report is gone". Decision ids are
+ * derived from the report id AND its creation time (`caseOf`).
+ *
  * Reports are filed through the real `reportAndBlockUser` export; the console
  * callables are built from the factories index.ts uses (Auth is a recorder).
  * Wipes nothing. Its own emulator session (it lists whole report queues):
@@ -157,7 +164,25 @@ async function register(email: string, uid: string) {
     return hook;
   });
 }
-const reportDoc = async (id: string) => (await db.collection("reports").doc(id).get()).data() ?? {};
+const reportSnap = (id: string) => db.collection("reports").doc(id).get();
+const reportDoc = async (id: string) => (await reportSnap(id)).data() ?? {};
+const reportGone = async (id: string) => !(await reportSnap(id)).exists;
+/** The decision ids of ONE report instance (salted with its creation time). Call while the report exists. */
+async function caseOf(id: string) {
+  const created = ((await reportDoc(id)).createdAt as Timestamp).toMillis();
+  return {
+    created,
+    sanctionId: reportSanctionId(id, created),
+    restrictionId: reportRestrictionId(id, created),
+    reporterSanctionId: reporterSanctionId(id, created),
+  };
+}
+const auditDoc = async (id: string) => (await db.collection("moderation_audit_logs").doc(id).get()).data() ?? null;
+const DESTROYED = { code: "not-found", detail: "report_not_found_or_destroyed" };
+const refusal = async (promise: Promise<unknown>) => {
+  const { code, detail } = await failure(promise);
+  return { code, detail };
+};
 const userSnap = (id: string) => db.collection("users").doc(id).get();
 const userDoc = async (id: string) => (await userSnap(id)).data() ?? {};
 const sanctionDoc = async (id: string) => (await db.collection(SAFETY_SANCTION_COLLECTION).doc(id).get()).data() ?? null;
@@ -183,7 +208,8 @@ test("L1 [M1] a temporary suspension is bounded, bound to the identity, written 
   for (const bad of [{}, { durationHours: 0.5 }, { durationHours: 366 * 24 }, { durationHours: 24, endsAt: Date.now() + DAY }, { endsAt: "tomorrow" }, { endsAt: Date.now() - HOUR }]) {
     assert.equal((await failure(decide(op, id, "suspend_temporary", bad))).code, "invalid-argument", JSON.stringify(bad));
   }
-  assert.equal(await sanctionDoc(reportSanctionId(id)), null);
+  const { sanctionId } = await caseOf(id);
+  assert.equal(await sanctionDoc(sanctionId), null);
   assert.equal((await reportDoc(id)).status, "pending");
 
   authCalls.length = 0;
@@ -195,8 +221,9 @@ test("L1 [M1] a temporary suspension is bounded, bound to the identity, written 
   assert.equal(decided.sanctionRecorded, true);
   const endsAt = Number(decided.suspensionEndsAt);
   assert.ok(endsAt >= before + 48 * HOUR && endsAt <= Date.now() + 48 * HOUR);
+  assert.equal(decided.sanctionId, sanctionId, "the id the sanction keeps after its report is gone");
+  assert.equal(decided.materialDestroyed, true);
 
-  const sanctionId = reportSanctionId(id);
   const account = await userDoc(b);
   assert.equal(account.status, "suspended");
   assert.equal(account.moderationActionType, "temporary_suspension");
@@ -213,22 +240,26 @@ test("L1 [M1] a temporary suspension is bounded, bound to the identity, written 
   const stored = await sanctionDoc(sanctionId);
   assert.ok(stored);
   assert.equal(stored.kind, "suspension");
-  assert.equal(stored.sourceReportId, id);
+  assert.equal(stored.sourceReportId, null, "no pointer to the destroyed report");
   assert.equal(stored.auditLogId, sanctionId);
   assert.equal(typeof stored.identityId, "string");
   assert.ok(!JSON.stringify(stored).includes("operator words"), "free text only in moderation_audit_logs");
   const identity = await identityOf(b);
   assert.ok(identity && Object.prototype.hasOwnProperty.call(identity.sanctions as object, sanctionId));
 
-  const [audit] = (await audits("reportId", id)).filter((entry) => entry.id === sanctionId);
+  // The sanction's own audit record (same id) outlives the report, without a pointer to it.
+  const audit = await auditDoc(sanctionId);
+  assert.ok(audit);
   assert.equal(audit.type, "temporary_suspension");
   assert.equal(audit.actorId, op);
   assert.equal(audit.reason, "suspend_temporary — operator words");
-  const stateOfReport = await reportDoc(id);
-  assert.equal(stateOfReport.status, "actioned");
-  assert.equal(stateOfReport.actionType, "temporary_suspension");
-  assert.equal(stateOfReport.sanctionId, sanctionId);
-  assert.equal(stateOfReport.sanctionIdentityBound, true);
+  assert.equal(audit.decisionActionType, "temporary_suspension");
+  assert.equal(audit.sanctionApplied, true);
+  assert.equal("reportId" in audit, false);
+  // The report itself (reporter, statement, operator text) is destroyed with the decision.
+  assert.equal(await reportGone(id), true);
+  assert.deepEqual(await audits("reportId", id), []);
+  assert.equal((await db.collection("moderation_alerts").where("reportId", "==", id).get()).size, 0);
   // a suspension that ends by itself: tokens revoked, sign-in not disabled, content not hidden
   assert.deepEqual(authOf(b), [{ op: "revoke", uid: b }]);
   assert.equal((await jobsOf(b)).length, 0);
@@ -239,25 +270,35 @@ test("L2 [M1] confirm_violation and warn record the decision without restricting
   for (const [decision, kind] of [["confirm_violation", "confirmed_violation"], ["warn", "warning"]] as const) {
     const { a, b } = await pair();
     const id = await file(a, b);
+    const { sanctionId } = await caseOf(id);
     authCalls.length = 0;
     const decided = await decide(op, id, decision);
     assert.equal(decided.sanctionRecorded, true);
     assert.equal(decided.suspensionEndsAt, undefined);
+    assert.equal(decided.materialDestroyed, true);
     const account = await userDoc(b);
     assert.equal(account.status, "active");
     assert.equal(account.moderationSanctionId, undefined);
-    const stored = await sanctionDoc(reportSanctionId(id));
+    const stored = await sanctionDoc(sanctionId);
     assert.equal(stored?.kind, kind);
-    const stateOfReport = await reportDoc(id);
-    assert.equal(stateOfReport.status, "actioned");
-    assert.equal(stateOfReport.actionType, kind);
-    assert.equal(stateOfReport.sanctionApplied, false);
+    // What the report said about the decision is on the sanction's audit record now.
+    const audit = await auditDoc(sanctionId);
+    assert.equal(audit?.type, kind);
+    assert.equal(audit?.decisionActionType, kind);
+    assert.equal(audit?.sanctionApplied, false);
+    assert.equal(await reportGone(id), true);
     assert.deepEqual(authOf(b), []);
     assert.equal((await jobsOf(b)).length, 0);
-    const history = (await call("getCommunityModerationReport", asOperator(op), { reportId: id })).target as Result;
-    const listed = ((history.caseHistory as Result).sanctions as Result[]).find((entry) => entry.sanctionId === reportSanctionId(id));
+    // The destroyed report cannot be opened; the case history is read through
+    // another open report against the same account.
+    assert.deepEqual(await refusal(call("getCommunityModerationReport", asOperator(op), { reportId: id })), DESTROYED);
+    const witness = fresh("w");
+    await seedUser(witness);
+    const openId = await file(witness, b);
+    const history = (await call("getCommunityModerationReport", asOperator(op), { reportId: openId })).target as Result;
+    const listed = ((history.caseHistory as Result).sanctions as Result[]).find((entry) => entry.sanctionId === sanctionId);
     assert.equal(listed?.kind, kind);
-    assert.equal(listed?.sourceReportId, id);
+    assert.equal(listed?.sourceReportId, null, "the history does not point at the destroyed report");
   }
 });
 
@@ -266,14 +307,22 @@ test("L3 [M1] one decision per report: a repeat adds nothing, a different decisi
   const other = await seedOperator();
   const { a, b } = await pair();
   const id = await file(a, b);
+  const first = await caseOf(id);
   await decide(op, id, "warn");
+  // The decided report is destroyed: every later decision on it — the same
+  // one or another — is refused as "not found" and writes nothing.
   for (const again of ["warn", "ban", "dismiss", "close", "suspend_temporary"]) {
     const extra = again === "close" ? { closureCode: "no_further_action" } : again === "suspend_temporary" ? { durationHours: 24 } : {};
-    assert.equal((await failure(decide(other, id, again, extra))).code, "failed-precondition", again);
+    assert.deepEqual(await refusal(decide(other, id, again, extra)), DESTROYED, again);
   }
-  assert.equal((await sanctionDoc(reportSanctionId(id)))?.kind, "warning");
+  assert.equal((await sanctionDoc(first.sanctionId))?.kind, "warning");
   assert.equal((await userDoc(b)).status, "active");
-  assert.equal((await audits("reportId", id)).filter((entry) => entry.type !== "report_reviewing").length, 1);
+  // exactly one record of the decision: the sanction's own audit record
+  assert.equal((await auditDoc(first.sanctionId))?.type, "warning");
+  assert.equal((await auditDoc(first.sanctionId))?.actorId, op);
+  assert.equal(await auditDoc(first.restrictionId), null);
+  assert.deepEqual(await audits("reportId", id), []);
+  assert.equal(await reportGone(id), true);
 
   const kinds: Record<string, string | null> = {
     confirm_violation: "confirmed_violation", warn: "warning", suspend_temporary: "suspension", ban: "permanent_ban",
@@ -282,6 +331,7 @@ test("L3 [M1] one decision per report: a repeat adds nothing, a different decisi
   for (let round = 0; round < 6; round++) {
     const next = await pair();
     const reportId = await file(next.a, next.b);
+    const ids = await caseOf(reportId);
     const decisions = Object.keys(kinds);
     const results = await Promise.allSettled(decisions.map((decision, index) => decide(index % 2 ? op : other, reportId, decision, {
       ...(decision === "close" ? { closureCode: "no_further_action" } : {}),
@@ -290,22 +340,30 @@ test("L3 [M1] one decision per report: a repeat adds nothing, a different decisi
     const won = results.map((r, i) => ({ r, decision: decisions[i] })).filter(({ r }) => r.status === "fulfilled");
     assert.equal(won.length, 1, `round ${round}: exactly one decision`);
     const winner = won[0].decision;
-    const stored = await sanctionDoc(reportSanctionId(reportId));
+    const stored = await sanctionDoc(ids.sanctionId);
     const account = await userDoc(next.b);
-    const stateOfReport = await reportDoc(reportId);
-    assert.equal((await audits("reportId", reportId)).filter((entry) => entry.type !== "report_reviewing").length, 1, `round ${round}: one record`);
+    const audit = await auditDoc(ids.sanctionId);
+    // Whoever won, the report is destroyed and nothing else names it.
+    assert.equal(await reportGone(reportId), true, `round ${round}: the report is destroyed`);
+    assert.deepEqual(await audits("reportId", reportId), [], `round ${round}`);
     if (kinds[winner] === null) {
-      // the losing sanctions wrote NOTHING: no sanction record, no restriction
+      // the losing sanctions wrote NOTHING: no sanction record, no restriction, no audit record
       assert.equal(stored, null, `round ${round}: ${winner} won, no sanction was stored`);
+      assert.equal(audit, null, `round ${round}: a closure without a violation leaves no record`);
       assert.equal(account.status, "active", `round ${round}`);
-      assert.equal(stateOfReport.status, winner === "dismiss" ? "dismissed" : "closed");
+      assert.deepEqual(
+        { decision: (won[0].r as PromiseFulfilledResult<Result>).value.decision, destroyed: (won[0].r as PromiseFulfilledResult<Result>).value.materialDestroyed },
+        { decision: winner, destroyed: true },
+      );
     } else {
       assert.equal(stored?.kind, kinds[winner], `round ${round}: the stored sanction is the winner's`);
-      assert.equal(stateOfReport.status, "actioned");
+      assert.equal(audit?.decisionActionType, winner === "suspend_temporary" ? "temporary_suspension" : kinds[winner], `round ${round}: one record, the winner's`);
       assert.equal(account.status, winner === "ban" ? "banned" : winner === "suspend_temporary" ? "suspended" : "active", `round ${round}`);
     }
+    // A loser met the report closed (failed-precondition) or already destroyed (not-found).
     for (const lost of results.filter((r) => r.status === "rejected")) {
-      assert.equal(((lost as PromiseRejectedResult).reason as { code?: string }).code, "failed-precondition");
+      const code = ((lost as PromiseRejectedResult).reason as { code?: string }).code;
+      assert.ok(code === "failed-precondition" || code === "not-found", `round ${round}: ${code}`);
     }
   }
 });
@@ -330,7 +388,7 @@ test("L4 [M1] the investigation restriction is set by an operator with an effect
   }
   authCalls.length = 0;
   const restricted = await decide(op, id, "restrict", { effect: "suspend_account", endConditionCode: "case_decided" });
-  const restrictionId = reportRestrictionId(id);
+  const { restrictionId } = await caseOf(id);
   assert.equal(restricted.restrictionId, restrictionId);
   assert.equal(restricted.restrictionRecorded, true);
   assert.equal(restricted.appliedToLiveAccount, true);
@@ -360,16 +418,19 @@ test("L4 [M1] the investigation restriction is set by an operator with an effect
   const lifted = await sanctionDoc(restrictionId);
   assert.ok(lifted?.liftedAt instanceof Timestamp);
   assert.equal(lifted?.liftDisposition, "cleared");
-  stateOfReport = await reportDoc(id);
-  assert.ok(stateOfReport.investigationRestrictionClearedAt instanceof Timestamp);
+  // The clearance was the last follow-up of the dismissed case: the report is destroyed.
+  assert.equal(dismissed.materialDestroyed, true);
+  assert.equal(await reportGone(id), true);
+  assert.equal("reportId" in ((await auditDoc(restrictionId)) ?? { reportId: id }), false, "the restriction's record lost its pointer");
 
   // a closed report gets no restriction: nothing is stored, the account is untouched
-  const closedRefusal = await failure(decide(op, id, "restrict", { effect: "suspend_account", endConditionCode: "operator_review" }));
-  assert.equal(closedRefusal.code, "failed-precondition");
+  assert.deepEqual(await refusal(decide(op, id, "restrict", { effect: "suspend_account", endConditionCode: "operator_review" })), DESTROYED);
   assert.equal((await userDoc(target)).status, "active");
+  assert.ok((await sanctionDoc(restrictionId))?.liftedAt instanceof Timestamp, "the cleared restriction was not set again");
 
   // restriction, then a real suspension on the same case: the suspension stands alone afterwards
   const second = ids[1];
+  const secondIds = await caseOf(second);
   await decide(op, second, "restrict", { effect: "suspend_account", endConditionCode: "evidence_reviewed", durationHours: 72 });
   authCalls.length = 0;
   const suspended = await decide(op, second, "suspend");
@@ -377,26 +438,28 @@ test("L4 [M1] the investigation restriction is set by an operator with an effect
   account = await userDoc(target);
   assert.equal(account.status, "suspended");
   assert.equal(account.moderationActionType, "indefinite_suspension");
-  assert.equal(account.moderationSanctionId, reportSanctionId(second));
+  assert.equal(account.moderationSanctionId, secondIds.sanctionId);
   assert.equal(account.suspensionEndsAt, undefined);
   assert.ok(authOf(target).some((entry) => entry.op === "updateUser" && entry.disabled === true));
-  assert.ok((await sanctionDoc(reportRestrictionId(second)))?.liftedAt instanceof Timestamp);
+  assert.ok((await sanctionDoc(secondIds.restrictionId))?.liftedAt instanceof Timestamp);
 
   // a restriction racing the closing decision never survives a closed report
   for (let round = 0; round < 5; round++) {
     const next = await pair();
     const reportId = await file(next.a, next.b);
-    await Promise.allSettled([
+    const raceIds = await caseOf(reportId);
+    const [, dismissal] = await Promise.allSettled([
       decide(op, reportId, "restrict", { effect: "suspend_account", endConditionCode: "case_decided" }),
       decide(op, reportId, "dismiss", { finding: "factually_wrong" }),
     ]);
-    const final = await reportDoc(reportId);
-    if (final.status === "dismissed") {
+    if (dismissal.status === "fulfilled") {
+      // dismissed: the report is destroyed, and no restriction outlives it
+      assert.equal(await reportGone(reportId), true, `round ${round}`);
       assert.equal((await userDoc(next.b)).status, "active", `round ${round}: no restriction outlives the dismissal`);
-      const restriction = await sanctionDoc(reportRestrictionId(reportId));
+      const restriction = await sanctionDoc(raceIds.restrictionId);
       assert.ok(restriction === null || restriction.liftedAt instanceof Timestamp, `round ${round}`);
     } else {
-      assert.equal(final.status, "reviewing", `round ${round}`);
+      assert.equal((await reportDoc(reportId)).status, "reviewing", `round ${round}`);
       assert.equal((await userDoc(next.b)).status, "suspended", `round ${round}`);
     }
   }
@@ -431,6 +494,7 @@ test("L5 [M1][M2] a withdrawal cancels no report; the decision binds to the iden
   const listed = ((await call("listCommunityModerationReports", asOperator(op), { queue: "account" })).reports as Result[]).find((row) => row.reportId === id);
   assert.equal((listed?.account as Result).status, "withdrawn");
 
+  const { sanctionId } = await caseOf(id);
   authCalls.length = 0;
   const decided = await decide(op, id, "ban");
   assert.equal(decided.targetState, "withdrawn");
@@ -439,12 +503,16 @@ test("L5 [M1][M2] a withdrawal cancels no report; the decision binds to the iden
   assert.equal((await userSnap(b)).exists, false, "the deleted account is not restored");
   assert.deepEqual(authCalls, [], "no Auth user is touched or re-created");
   assert.equal((await jobsOf(b)).length, 0);
-  const stored = await sanctionDoc(reportSanctionId(id));
+  const stored = await sanctionDoc(sanctionId);
   assert.equal(stored?.kind, "permanent_ban");
   assert.equal(stored?.identityId, identityId);
-  const stateOfReport = await reportDoc(id);
-  assert.equal(stateOfReport.status, "actioned");
-  assert.equal(stateOfReport.targetStateAtDecision, "withdrawn");
+  // The decision is on the sanction's audit record; the report and the reporter's words are destroyed.
+  const audit = await auditDoc(sanctionId);
+  assert.equal(audit?.type, "permanent_ban");
+  assert.equal(audit?.targetState, "withdrawn");
+  assert.equal(decided.materialDestroyed, true);
+  assert.equal(await reportGone(id), true);
+  assert.ok(!JSON.stringify(audit).includes("what happened, in the reporter's words"));
   // the ban follows the mailbox: a new registration is refused
   const again = await register(email, fresh("b2"));
   assert.equal(again.refused, true);
@@ -471,7 +539,9 @@ test("L6 [M2] re-registration while the case is open: the case follows the new a
   assert.equal(decided.targetState, "withdrawn");
   const account = await userDoc(b2);
   assert.equal(account.status, "suspended");
-  assert.equal(account.moderationSanctionId, reportSanctionId(id));
+  assert.equal(account.moderationSanctionId, decided.sanctionId);
+  assert.match(String(decided.sanctionId), /^rs_[0-9a-f]{40}$/);
+  assert.equal((await sanctionDoc(String(decided.sanctionId)))?.kind, "suspension");
   assert.ok(authOf(b2).some((entry) => entry.op === "updateUser" && entry.disabled === true));
   assert.deepEqual(authOf(b), []);
   assert.equal((await userSnap(b)).exists, false);
@@ -499,24 +569,26 @@ test("L7 [M1][M2] an unbindable target is said to be unbindable; the report can 
   assert.equal(restrictRefused.detail, "target_unbindable");
   assert.equal((await reportDoc(id)).status, "pending");
   assert.equal((await userSnap(b)).exists, false);
-  assert.equal(await sanctionDoc(reportSanctionId(id)), null);
+  const unbindable = await caseOf(id);
+  assert.equal(await sanctionDoc(unbindable.sanctionId), null);
 
   assert.equal((await failure(decide(op, id, "close"))).code, "invalid-argument", "a closure needs its code");
   const closed = await decide(op, id, "close", { closureCode: "target_unbindable" });
-  assert.deepEqual(closed, { ok: true, decision: "close", closureCode: "target_unbindable" });
-  const stateOfReport = await reportDoc(id);
-  assert.equal(stateOfReport.status, "closed");
-  assert.equal(stateOfReport.closureCode, "target_unbindable");
-  assert.equal(stateOfReport.closedBy, op);
-  // closure without a confirmed violation: the reporter's free text is destroyed, the pair record stays
-  assert.equal(stateOfReport.details, undefined);
-  assert.ok(stateOfReport.materialDestroyedAt instanceof Timestamp);
-  assert.equal(stateOfReport.reporterId, a);
-  assert.equal(stateOfReport.reportedId, b);
-  assert.equal(stateOfReport.reason, "harassment");
-  const [record] = (await audits("reportId", id)).filter((entry) => entry.type === "report_closed");
-  assert.equal(record.closureCode, "target_unbindable");
-  assert.equal(record.actorId, op);
+  assert.deepEqual(closed, { ok: true, decision: "close", closureCode: "target_unbindable", materialDestroyed: true });
+  // Owner decision 2026-12-12: closure without a confirmed violation destroys
+  // the whole report — the reporter's free text AND the pair record, the
+  // operator's closure text, the alert. No closure marker and no audit record
+  // is kept (before: a reduced closure record with both uids stayed).
+  assert.equal(await reportGone(id), true);
+  assert.deepEqual(await audits("reportId", id), []);
+  assert.equal((await db.collection("moderation_alerts").where("reportId", "==", id).get()).size, 0);
+  const everyAudit = (await db.collection("moderation_audit_logs").where("actorId", "==", op).get()).docs;
+  for (const doc of everyAudit) {
+    const dump = JSON.stringify(doc.data());
+    assert.ok(!dump.includes(a) && !dump.includes(b) && !dump.includes("free text that may name third parties"), "nothing of the report moved into an audit record");
+  }
+  assert.equal(await sanctionDoc(unbindable.sanctionId), null);
+  assert.deepEqual(await refusal(decide(op, id, "close", { closureCode: "target_unbindable" })), DESTROYED);
 
   // M7: the three production reports predate reportKind / deadlineAt / dataPartition and both
   // accounts are gone. They are read as account reports before and after the report-kind backfill.
@@ -534,8 +606,9 @@ test("L7 [M1][M2] an unbindable target is said to be unbindable; the report can 
     const legacyTarget = (await call("getCommunityModerationReport", asOperator(op), { reportId: legacy })).target as Result;
     assert.equal(legacyTarget.sanctionBindable, false);
     assert.equal((await failure(decide(op, legacy, "ban"))).detail, "target_unbindable");
-    await decide(op, legacy, "close", { closureCode: "target_unbindable" });
-    assert.equal((await reportDoc(legacy)).status, "closed");
+    const legacyClosed = await decide(op, legacy, "close", { closureCode: "target_unbindable" });
+    assert.equal(legacyClosed.materialDestroyed, true);
+    assert.equal(await reportGone(legacy), true, "a legacy report is destroyed at closure like any other");
   }
 });
 
@@ -543,21 +616,27 @@ test("L8 [M2] closure without a confirmed violation destroys the unneeded materi
   const op = await seedOperator();
   const first = await pair();
   const dismissedId = await file(first.a, first.b, { details: "details of a report that is dismissed" });
-  await decide(op, dismissedId, "dismiss", { finding: "factually_wrong" });
-  let stored = await reportDoc(dismissedId);
-  assert.equal(stored.details, undefined);
-  assert.equal(stored.contentSnapshot, undefined);
-  assert.ok(stored.materialDestroyedAt instanceof Timestamp);
-  assert.equal(stored.retentionCategory, "unsubstantiated_report");
-  assert.equal(stored.dismissalFinding, "factually_wrong");
-  assert.equal(stored.dismissalReason, "dismiss — operator words", "the operator's closure reason is part of the closure record");
+  const dismissed = await decide(op, dismissedId, "dismiss", { finding: "factually_wrong" });
+  // Unsubstantiated: destroyed at closure, whole — no reduced record, no
+  // finding, no operator text left anywhere (a dismissed report is never
+  // carried as anything).
+  assert.deepEqual(dismissed, { ok: true, decision: "dismiss", finding: "factually_wrong", materialDestroyed: true });
+  assert.equal(await reportGone(dismissedId), true);
+  assert.deepEqual(await audits("reportId", dismissedId), []);
+  assert.equal(await identityOf(first.b), null, "a dismissal creates no safety record for the reported account");
+  assert.equal(await identityOf(first.a), null, "…nor for the reporter");
 
+  // Upheld: the report material is destroyed as well; what stays is the
+  // separate sanction record (and its audit record), without the reporter's words.
   const second = await pair();
   const upheldId = await file(second.a, second.b, { details: "details of an upheld report" });
-  await decide(op, upheldId, "warn");
-  stored = await reportDoc(upheldId);
-  assert.equal(stored.details, "details of an upheld report");
-  assert.equal(stored.materialDestroyedAt, undefined);
+  const upheld = await caseOf(upheldId);
+  assert.equal((await decide(op, upheldId, "warn")).materialDestroyed, true);
+  assert.equal(await reportGone(upheldId), true);
+  assert.equal((await sanctionDoc(upheld.sanctionId))?.kind, "warning");
+  const upheldTrace = JSON.stringify([await sanctionDoc(upheld.sanctionId), await auditDoc(upheld.sanctionId)]);
+  assert.ok(!upheldTrace.includes("details of an upheld report") && !upheldTrace.includes(second.a));
+  let stored: Record<string, unknown>;
 
   // serious-incident evidence: a legal hold defers the destruction until it is released
   const third = await pair();
@@ -570,21 +649,29 @@ test("L8 [M2] closure without a confirmed violation destroys the unneeded materi
     reportId: heldId, basisCode: "serious_incident_evidence", ownerRole: "safety_lead", reviewAt, reason: "police request pending",
   });
   assert.deepEqual(held, { ok: true, caseHeld: true, identityHeld: false }, "a live account without a safety record: only the case is held");
-  await decide(op, heldId, "dismiss", { finding: "insufficient_evidence" });
+  const heldDecision = await decide(op, heldId, "dismiss", { finding: "insufficient_evidence" });
+  assert.equal(heldDecision.materialDestroyed, false);
+  assert.deepEqual(heldDecision.heldFor, ["legal_hold"]);
   stored = await reportDoc(heldId);
+  assert.equal(stored.status, "dismissed");
   assert.equal(stored.details, "evidence under a hold");
-  assert.equal(stored.materialDestructionDeferred, "legal_hold");
-  assert.equal(stored.materialDestroyedAt, undefined);
+  assert.equal(stored.reporterId, third.a, "under a legal hold the document stays whole");
+  assert.deepEqual((stored.closureHold as Result).purposes, ["legal_hold"]);
   const viewed = (await call("getCommunityModerationReport", asOperator(op), { reportId: heldId })).report as Result;
   assert.deepEqual(viewed.legalHold, { basisCode: "serious_incident_evidence", ownerRole: "safety_lead", reviewAt });
   const cleared = await call("clearCommunityLegalHold", asOperator(op), { reportId: heldId, reason: "request withdrawn" });
   assert.deepEqual(cleared, { ok: true, caseReleased: true, identityReleased: false, materialDestroyed: true });
-  stored = await reportDoc(heldId);
-  assert.equal(stored.details, undefined);
-  assert.equal(stored.legalHold, false);
-  assert.equal(stored.caseLegalHold, undefined);
-  assert.ok(stored.materialDestroyedAt instanceof Timestamp);
-  assert.deepEqual((await audits("reportId", heldId)).map((entry) => entry.type).filter((type) => String(type).startsWith("legal_hold")).sort(), ["legal_hold_cleared", "legal_hold_set"]);
+  // The hold was the only purpose: releasing it destroys the closed report,
+  // and the records that pointed at it. The release itself stays on record,
+  // without a pointer to the destroyed report.
+  assert.equal(await reportGone(heldId), true);
+  assert.deepEqual(await audits("reportId", heldId), []);
+  const holdTrail = (await db.collection("moderation_audit_logs").where("actorId", "==", op).get()).docs
+    .map((doc) => doc.data()).filter((entry) => String(entry.type).startsWith("legal_hold"));
+  assert.deepEqual(holdTrail.map((entry) => entry.type), ["legal_hold_cleared"]);
+  assert.equal(holdTrail[0].materialDestroyed, true);
+  assert.equal("reportId" in holdTrail[0], false);
+  assert.ok(!JSON.stringify(holdTrail[0]).includes("evidence under a hold"));
 
   // a hold on the case of a sanctioned, withdrawn target holds its identity too — by role, never by operator uid
   const fourth = await pair();
@@ -697,12 +784,24 @@ test("L10 [M3] a new account report raises one operator alert: deterministic, no
   assert.equal((await db.collection("moderation_alerts").where("reportId", "==", id).get()).size, 1);
 
   // the next report of the pair (after the first was closed) is a new report with its own alert
+  // The first report is closed: it is destroyed together with its alert. The
+  // pair's next report is a NEW instance — the pair's deterministic id is free
+  // again — with its own creation time and its own unread alert.
   const op = await seedOperator();
+  const firstCreated = ((await reportDoc(id)).createdAt as Timestamp).toMillis();
   await decide(op, id, "dismiss", { finding: "good_faith_mistake" });
+  assert.equal(await reportGone(id), true);
+  assert.equal((await alerts[0].ref.get()).exists, false, "the alert of the closed report is destroyed with it");
   const next = String((await report(a, { reportedUserId: b, reason: "new incident", source: "profile" })).reportId);
-  assert.notEqual(next, id);
-  assert.equal((await db.collection("moderation_alerts").doc(newReportAlertId(next)).get()).get("unread"), true);
-  assert.equal((await alerts[0].ref.get()).get("unread"), false, "the earlier alert keeps its read state");
+  assert.equal(next, accountReportId(a, b));
+  const reopened = await reportDoc(next);
+  assert.equal(reopened.status, "pending");
+  assert.equal(reopened.reason, "new incident");
+  assert.ok((reopened.createdAt as Timestamp).toMillis() > firstCreated, "a new report instance, not the closed one");
+  assert.notEqual(reportSanctionId(next, (reopened.createdAt as Timestamp).toMillis()), reportSanctionId(id, firstCreated), "its decisions never address the first one's");
+  const nextAlert = await db.collection("moderation_alerts").doc(newReportAlertId(next)).get();
+  assert.equal(nextAlert.get("unread"), true, "raised again, unread");
+  assert.ok((nextAlert.get("createdAt") as Timestamp).toMillis() > createdAt);
 
   // review fixtures raise their alert in their own partition
   const ra = fresh("ra"), rb = fresh("rb");
@@ -727,33 +826,68 @@ test("L11 [M4] a dismissal records a finding and never sanctions the reporter; a
     targets.push(target);
   }
   const ids = [] as string[];
-  for (const target of targets) ids.push(await file(reporter, target));
+  const cases = [] as Array<Awaited<ReturnType<typeof caseOf>>>;
+  for (const target of targets) {
+    const id = await file(reporter, target);
+    ids.push(id);
+    cases.push(await caseOf(id));
+  }
   assert.equal((await failure(decide(op, ids[0], "dismiss", { finding: "liar" }))).code, "invalid-argument");
   const findings = ["insufficient_evidence", "good_faith_mistake", "deliberately_false", "repeated_malicious"];
   for (let i = 0; i < 4; i++) {
-    assert.deepEqual(await decide(op, ids[i], "dismiss", { finding: findings[i] }), { ok: true, decision: "dismiss", finding: findings[i] });
+    // The two findings that allow a reporter sanction open an explicit
+    // follow-up, and the report is kept — reduced — only for it. Every other
+    // dismissal destroys the report at once.
+    const followUp = i >= 2;
+    assert.deepEqual(await decide(op, ids[i], "dismiss", { finding: findings[i] }), {
+      ok: true, decision: "dismiss", finding: findings[i],
+      ...(followUp ? { materialDestroyed: false, heldFor: ["reporter_review"] } : { materialDestroyed: true }),
+    });
+    assert.equal(await reportGone(ids[i]), !followUp, findings[i]);
   }
   await decide(op, ids[4], "warn");
   // four dismissals, two of them "deliberately false" / "repeated": nothing happened to the reporter
   assert.equal((await userDoc(reporter)).status, "active");
   assert.equal(await identityOf(reporter), null);
-  for (const id of ids) assert.equal(await sanctionDoc(reporterSanctionId(id)), null);
+  for (const entry of cases) assert.equal(await sanctionDoc(entry.reporterSanctionId), null);
 
+  // A finding is never a history: what is listed is what still exists — here
+  // the two reports of the open follow-ups. The destroyed dismissals and the
+  // upheld report left nothing to count.
   const listed = await call("listCommunityReporterFindings", asOperator(op), { reportId: ids[2] });
   assert.equal(listed.reporterId, reporter);
   assert.deepEqual(listed.counts, {
-    insufficient_evidence: 1, factually_wrong: 0, good_faith_mistake: 1, deliberately_false: 1, repeated_malicious: 1, unspecified: 0,
+    insufficient_evidence: 0, factually_wrong: 0, good_faith_mistake: 0, deliberately_false: 1, repeated_malicious: 1, unspecified: 0,
   });
-  assert.equal(listed.upheldReports, 1, "upheld reports are shown next to the dismissals");
+  assert.equal(listed.upheldReports, 0, "an upheld report is destroyed at its decision: nothing is counted from it");
   assert.equal(listed.openReports, 0);
-  assert.deepEqual((listed.findings as Result[]).map((entry) => entry.reportId), ids.slice(0, 4));
+  assert.deepEqual((listed.findings as Result[]).map((entry) => entry.reportId), [ids[2], ids[3]]);
+  const heldForReview = await reportDoc(ids[2]);
+  assert.equal(heldForReview.reporterId, reporter);
+  assert.equal("reportedId" in heldForReview, false, "the follow-up about the reporter keeps nothing of the reported account");
+  assert.ok(!JSON.stringify(heldForReview).includes(targets[2]));
 
-  // only after a finding that allows it
+  // only after a finding that allows it: a destroyed report can sanction nobody…
   for (const id of [ids[0], ids[1], ids[4]]) {
-    const refused = await failure(call("decideCommunityReporterSanction", asOperator(op), { reportId: id, decision: "warn", reason: "x" }));
-    assert.equal(refused.code, "failed-precondition");
-    assert.equal(refused.detail, "finding_not_sanctionable");
+    assert.deepEqual(await refusal(call("decideCommunityReporterSanction", asOperator(op), { reportId: id, decision: "warn", reason: "x" })), DESTROYED);
   }
+  // …and a report that still exists (an open one; one kept whole under a legal
+  // hold with a finding that does not allow it) is refused by its finding.
+  const other = await pair();
+  const stillOpen = await file(other.a, other.b);
+  const heldPlain = await pair();
+  const heldPlainId = await file(heldPlain.a, heldPlain.b);
+  const reviewAt = Date.now() + 90 * DAY;
+  await call("setCommunityLegalHold", asOperator(op), {
+    reportId: heldPlainId, basisCode: "serious_incident_evidence", ownerRole: "safety_lead", reviewAt, reason: "hold",
+  });
+  assert.deepEqual((await decide(op, heldPlainId, "dismiss", { finding: "insufficient_evidence" })).heldFor, ["legal_hold"]);
+  for (const id of [stillOpen, heldPlainId]) {
+    const refused = await failure(call("decideCommunityReporterSanction", asOperator(op), { reportId: id, decision: "warn", reason: "x" }));
+    assert.equal(refused.code, "failed-precondition", id);
+    assert.equal(refused.detail, "finding_not_sanctionable", id);
+  }
+  assert.equal(await identityOf(heldPlain.a), null);
   assert.equal((await failure(call("decideCommunityReporterSanction", asOperator(op), { reportId: ids[2], decision: "dismiss", reason: "x" }))).code, "invalid-argument");
   assert.equal(await identityOf(reporter), null);
 
@@ -761,23 +895,51 @@ test("L11 [M4] a dismissal records a finding and never sanctions the reporter; a
   const warned = await call("decideCommunityReporterSanction", asOperator(op), { reportId: ids[2], decision: "warn", reason: "filed a report he knew was false" });
   assert.equal(warned.subject, "reporter");
   assert.equal(warned.sanctionRecorded, true);
-  const sanctionId = reporterSanctionId(ids[2]);
+  const sanctionId = cases[2].reporterSanctionId;
+  assert.equal(warned.sanctionId, sanctionId);
   const stored = await sanctionDoc(sanctionId);
   assert.equal(stored?.kind, "warning");
   assert.equal(stored?.categoryCode, "false_reporting");
   assert.equal(stored?.subjectUid, reporter);
+  assert.equal(stored?.sourceReportId, null);
   assert.equal((await userDoc(reporter)).status, "active");
   assert.deepEqual(authCalls, []);
-  const [record] = (await audits("reportId", ids[2])).filter((entry) => entry.id === sanctionId);
+  // The follow-up is decided: the report is destroyed; the decision stays on
+  // the sanction's own audit record, without a pointer to the report.
+  assert.equal(warned.materialDestroyed, true);
+  assert.equal(await reportGone(ids[2]), true);
+  const record = (await auditDoc(sanctionId)) as Result;
   assert.equal(record.subject, "reporter");
   assert.equal(record.finding, "deliberately_false");
   assert.equal(record.actorId, op);
-  // idempotent on the report; a different decision for the same report is refused
-  await call("decideCommunityReporterSanction", asOperator(op), { reportId: ids[2], decision: "warn", reason: "again" });
-  assert.equal((await audits("reportId", ids[2])).filter((entry) => entry.subject === "reporter").length, 1);
-  const conflict = await failure(call("decideCommunityReporterSanction", asOperator(op), { reportId: ids[2], decision: "ban", reason: "x" }));
-  assert.equal(conflict.detail, "decision_conflict");
+  assert.equal("reportId" in record, false);
+  assert.deepEqual(await audits("reportId", ids[2]), []);
+  // the destroyed report decides nothing a second time
+  assert.deepEqual(await refusal(call("decideCommunityReporterSanction", asOperator(op), { reportId: ids[2], decision: "warn", reason: "again" })), DESTROYED);
+  assert.deepEqual(await refusal(call("decideCommunityReporterSanction", asOperator(op), { reportId: ids[2], decision: "ban", reason: "x" })), DESTROYED);
+  assert.equal(Object.keys(((await identityOf(reporter)) as Result).sanctions as object).length, 1);
   assert.equal((await userDoc(reporter)).status, "active");
+
+  // idempotent on the report; a different decision for the same report is
+  // refused — shown on a report that outlives its decision (legal hold).
+  const heldFalse = await pair();
+  const heldFalseId = await file(heldFalse.a, heldFalse.b);
+  const heldFalseCase = await caseOf(heldFalseId);
+  await call("setCommunityLegalHold", asOperator(op), {
+    reportId: heldFalseId, basisCode: "serious_incident_evidence", ownerRole: "safety_lead", reviewAt, reason: "hold",
+  });
+  assert.deepEqual((await decide(op, heldFalseId, "dismiss", { finding: "deliberately_false" })).heldFor, ["legal_hold", "reporter_review"]);
+  const heldWarn = await call("decideCommunityReporterSanction", asOperator(op), { reportId: heldFalseId, decision: "warn", reason: "first" });
+  assert.equal(heldWarn.sanctionId, heldFalseCase.reporterSanctionId);
+  assert.equal(heldWarn.materialDestroyed, false);
+  assert.deepEqual(heldWarn.heldFor, ["legal_hold"]);
+  await call("decideCommunityReporterSanction", asOperator(op), { reportId: heldFalseId, decision: "warn", reason: "again" });
+  assert.equal((await audits("reportId", heldFalseId)).filter((entry) => entry.subject === "reporter").length, 1);
+  assert.equal(Object.keys(((await identityOf(heldFalse.a)) as Result).sanctions as object).length, 1);
+  const conflict = await failure(call("decideCommunityReporterSanction", asOperator(op), { reportId: heldFalseId, decision: "ban", reason: "x" }));
+  assert.equal(conflict.detail, "decision_conflict");
+  assert.equal((await userDoc(heldFalse.a)).status, "active");
+  assert.equal((await reportDoc(heldFalseId)).reporterSanctionDecision, "warning");
 
   // a suspension for the reporter is the same store path: identity-bound, follows the mailbox
   const suspended = await call("decideCommunityReporterSanction", asOperator(op), {
@@ -787,9 +949,11 @@ test("L11 [M4] a dismissal records a finding and never sanctions the reporter; a
   const account = await userDoc(reporter);
   assert.equal(account.status, "suspended");
   assert.equal(account.moderationCategoryCode, "false_reporting");
-  assert.equal(account.moderationSanctionId, reporterSanctionId(ids[3]));
+  assert.equal(account.moderationSanctionId, cases[3].reporterSanctionId);
   assert.ok(!JSON.stringify(account).includes("repeated malicious reports"));
-  assert.equal((await reportDoc(ids[3])).reporterSanctionDecision, "temporary_suspension");
+  assert.equal(suspended.materialDestroyed, true);
+  assert.equal(await reportGone(ids[3]), true);
+  assert.equal(((await auditDoc(cases[3].reporterSanctionId)) as Result).decisionActionType, "temporary_suspension");
   const identity = await identityOf(reporter);
   assert.ok(identity && Object.keys(identity.sanctions as object).length === 2);
   assert.ok(reporterEmail.length > 0);
@@ -803,8 +967,8 @@ test("L12 [M5] an appeal of a sanctioned account: listed, viewed with its case h
   const op = await seedOperator();
   const { a, b, email } = await pair();
   const id = await file(a, b);
+  const { sanctionId } = await caseOf(id);
   await decide(op, id, "suspend");
-  const sanctionId = reportSanctionId(id);
   const stored = await submitSafetyAppeal(db, {
     proof: "account_session", uid: b, userData: await userDoc(b), mailbox: email, partition: "production",
     text: "I did not send those messages; my account was used by someone else.",
@@ -865,6 +1029,7 @@ test("L12 [M5] an appeal of a sanctioned account: listed, viewed with its case h
   // a rejected appeal changes nothing but the appeal
   const second = await pair();
   const secondReport = await file(second.a, second.b);
+  const banId = (await caseOf(secondReport)).sanctionId;
   await decide(op, secondReport, "ban");
   await submitSafetyAppeal(db, {
     proof: "account_session", uid: second.b, userData: await userDoc(second.b), mailbox: second.email, partition: "production",
@@ -875,11 +1040,11 @@ test("L12 [M5] an appeal of a sanctioned account: listed, viewed with its case h
   assert.equal(rejected.decided, true);
   assert.deepEqual(rejected.liftedSanctionIds, []);
   assert.equal((await userDoc(second.b)).status, "banned");
-  assert.equal((await sanctionDoc(reportSanctionId(secondReport)))?.liftedAt ?? null, null);
+  assert.equal((await sanctionDoc(banId))?.kind, "permanent_ban");
+  assert.equal((await sanctionDoc(banId))?.liftedAt ?? null, null);
   assert.equal(((await call("listCommunityAppeals", asOperator(op), { status: "rejected" })).appeals as Result[]).some((entry) => entry.appealId === rejectedAppeal.appealId), true);
 
   // the console lift needs the explicit flag for a permanent ban
-  const banId = reportSanctionId(secondReport);
   assert.equal((await failure(call("liftCommunitySanction", asOperator(op), { sanctionId: banId, disposition: "clemency", reason: "x" }))).code, "failed-precondition");
   assert.equal((await failure(call("liftCommunitySanction", asOperator(op), { sanctionId: banId, disposition: "cleared", reason: "x", includePermanentBan: true }))).code, "invalid-argument");
   authCalls.length = 0;
@@ -898,6 +1063,7 @@ test("L13 [M5][FND-SAFE-2] the appeal ticket of a refused registration: opaque, 
   const op = await seedOperator();
   const { a, b, email } = await pair();
   const id = await file(a, b);
+  const banned = await caseOf(id);
   await decide(op, id, "ban");
   await withdraw(b);
 
@@ -964,7 +1130,7 @@ test("L13 [M5][FND-SAFE-2] the appeal ticket of a refused registration: opaque, 
   assert.equal(listed.subjectKind, "permanent_ban");
   authCalls.length = 0;
   const accepted = await call("decideCommunityAppeal", asOperator(op), { appealId: stored[0].id, decision: "accepted", reason: "ban overturned" });
-  assert.deepEqual(accepted.liftedSanctionIds, [reportSanctionId(id)]);
+  assert.deepEqual(accepted.liftedSanctionIds, [banned.sanctionId]);
   assert.equal(accepted.accountsRestored, 0);
   assert.deepEqual(authCalls, []);
   assert.equal((await userSnap(b)).exists, false);
@@ -1038,11 +1204,12 @@ test("L14 [M1] the callable gate normalises an ended timed suspension on the use
   const op = await seedOperator();
   const { a, b } = await pair();
   const id = await file(a, b);
+  const timed = await caseOf(id);
   await decide(op, id, "suspend_temporary", { durationHours: 2 });
   await db.collection("users").doc(b).update({ suspensionEndsAt: Timestamp.fromMillis(Date.now() - 1000) });
   await requireActiveAccount(db, b);
   account = await userDoc(b);
   assert.equal(account.status, "active");
   assert.equal(account.moderationSanctionId, undefined);
-  assert.equal((await sanctionDoc(reportSanctionId(id)))?.kind, "suspension", "the record of the sanction stays for its retention period");
+  assert.equal((await sanctionDoc(timed.sanctionId))?.kind, "suspension", "the record of the sanction stays for its retention period");
 });

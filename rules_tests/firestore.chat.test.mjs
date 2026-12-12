@@ -118,46 +118,33 @@ test("a participant cannot reassign senderId on a text message", async () => {
   );
 });
 
-test("P0-2 retirement: per-message receipts are tolerated only as an old build's own-uid append (NEW-18), nothing else", async () => {
+test("NEW-18: every per-message receipt write is refused, including the old build's own-uid append; the message is untouched", async () => {
   await withClearedDb(seedChatRoom);
   const bob = await kakaoSession(BOB);
 
-  // Anything but "append exactly my uid" is refused: replacing the list,
-  // naming another user, or touching another field alongside.
-  await assertFails(
-    updateDoc(doc(bob, "chat_rooms", ROOM, "messages", "m_text"), {
-      readBy: [ALICE, BOB],
-      updatedAt: new Date(),
-    })
-  );
-  await assertFails(
-    updateDoc(doc(bob, "chat_rooms", ROOM, "messages", "m_text"), {
-      readBy: [ALICE],
-      updatedAt: new Date(),
-    })
-  );
-  await assertFails(
-    updateDoc(doc(bob, "chat_rooms", ROOM, "messages", "m_text"), {
-      readBy: [BOB],
-      text: "rewritten",
-    })
-  );
-  // Transitional: the old build's own receipt append (seed has no readBy → [BOB]).
-  await assertSucceeds(
-    updateDoc(doc(bob, "chat_rooms", ROOM, "messages", "m_text"), {
-      readBy: [BOB],
-      updatedAt: new Date(),
-    })
-  );
+  for (const update of [
+    { readBy: [ALICE, BOB], updatedAt: new Date() },
+    { readBy: [ALICE], updatedAt: new Date() },
+    { readBy: [BOB], text: "rewritten" },
+    // The exact shape an old build sent when it opened a room.
+    { readBy: [BOB], updatedAt: new Date() },
+    { readBy: [BOB] },
+    { readBy: [] },
+  ]) {
+    await assertFails(
+      updateDoc(doc(bob, "chat_rooms", ROOM, "messages", "m_text"), update)
+    );
+  }
 
   const alice = await kakaoSession(ALICE);
   const snap = await assertSucceeds(
     getDoc(doc(alice, "chat_rooms", ROOM, "messages", "m_text"))
   );
   assert.equal(snap.data().text, "original evidence");
+  assert.equal("readBy" in snap.data(), false);
 });
 
-test("P0-2 retirement: a promise message is accepted without readBy; with readBy only as the old build's own uid (NEW-18)", async () => {
+test("NEW-18: a promise message is accepted without readBy and refused with it in ANY shape (own uid included)", async () => {
   await withClearedDb(seedChatRoom);
   const alice = await kakaoSession(ALICE);
   const base = {
@@ -177,8 +164,7 @@ test("P0-2 retirement: a promise message is accepted without readBy; with readBy
     updatedAt: new Date(),
   };
   await assertSucceeds(setDoc(doc(alice, "chat_rooms", ROOM, "messages", "m_promise_new"), base));
-  // Transitional tolerance (NEW-18): exactly [own uid], as the old build writes it.
-  await assertSucceeds(
+  await assertFails(
     setDoc(doc(alice, "chat_rooms", ROOM, "messages", "m_promise_old_build"), { ...base, readBy: [ALICE] })
   );
   await assertFails(
@@ -189,6 +175,14 @@ test("P0-2 retirement: a promise message is accepted without readBy; with readBy
   );
   await assertFails(
     setDoc(doc(alice, "chat_rooms", ROOM, "messages", "m_promise_forged_3"), { ...base, readBy: [] })
+  );
+  // A promise card edit cannot smuggle the field in either.
+  await assertFails(
+    updateDoc(doc(alice, "chat_rooms", ROOM, "messages", "m_promise_new"), {
+      place: "홍대",
+      readBy: [ALICE],
+      updatedAt: new Date(),
+    })
   );
 });
 

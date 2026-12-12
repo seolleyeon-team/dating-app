@@ -232,7 +232,9 @@ export async function inspectLegacyMatch(meeting: MeetingDoc): Promise<string[]>
       const bound =
         snap.exists && asStr(snap.data()?.meetingId, "").trim() === meetingId;
       if (!bound) {
-        reasons.push("application_detached:" + snap.id);
+        // No id: an application id is the applicant's uid, and the reasons
+        // are logged and stored (meeting document, operator review).
+        reasons.push("application_detached");
         continue;
       }
       const status = normalizeLegacyParticipantStatus(

@@ -240,10 +240,19 @@ export function createCommunitySafetyCallables(firestore: Firestore, resolveUser
 
       await firestore.runTransaction(async (tx) => {
         const parentRef = firestore.collection(root.posts).doc(postId);
-        const [content, owner, existing, parent] = await Promise.all([
+        const [content, owner, existingReport, parent, hiddenBefore] = await Promise.all([
           tx.get(contentRef), tx.get(ownerRef), tx.get(reportRef),
           commentId ? tx.get(parentRef) : Promise.resolve(null),
+          tx.get(hiddenRef),
         ]);
+        // One report per reporter and content. A closed report is destroyed
+        // with its material (safety/reportClosure.ts), so the report document
+        // alone no longer says "reported before": the reporter's own hidden
+        // entry does — only this callable writes it, together with the
+        // report, and it holds content ids only. Without this a destroyed
+        // (dismissed) report could be filed again and again for the same
+        // content.
+        const existing = { exists: existingReport.exists || hiddenBefore.exists };
         if (!content.exists) throw new HttpsError("not-found", "신고할 콘텐츠를 찾을 수 없어요.");
         const resolution = resolveBambooOwner(owner.exists ? owner.data() : null, { postId, commentId: commentId ?? undefined });
         const ownerUid = resolution.status === "mapped" ? resolution.ownerUid : null;

@@ -70,6 +70,7 @@ import {
   canTransitionMeeting,
   canTransitionParticipant,
   hasVacatedSeat,
+  isVacatedSeatServerStatus,
   holdsChatMembership,
   isMeetingSettled,
   isRecord,
@@ -1074,7 +1075,7 @@ export async function loadParticipants(
 // -----------------------------------------------------------------------------
 
 /** camelCase(앱 표기) → snake_case(서버 표기) 역매핑. 레거시 문서 파싱용. */
-const APP_STATUS_TO_SERVER: Record<string, ParticipantStatus> = Object.fromEntries(
+export const APP_STATUS_TO_SERVER: Record<string, ParticipantStatus> = Object.fromEntries(
   (Object.entries(PARTICIPANT_STATUS_TO_APP) as [ParticipantStatus, string][])
     .flatMap(([server, app]) => [
       [server, server],
@@ -2457,14 +2458,50 @@ export async function ensureGroupChat(params: {
     );
   }
 
-  const participantInfo = groupChatParticipantInfo(
+  // FND-BLINDX-3: the roster above is the meeting's `participantIds`, which
+  // keeps a vacated seat (left / account deleted, waiting for a replacement)
+  // until it is filled. Such a member is NOT a room member: the seat release
+  // took them and their display snapshot out of the room. The repair of a
+  // `confirmed` meeting must not put them back, so the room is built from the
+  // seats that are still held. The seat documents are read by id — before the
+  // transaction to skip the profile read of somebody who is gone, and again
+  // inside it (one tx.getAll with the room) so a release that commits in
+  // between is honoured. The 3M+3F check above stays on the full roster (the
+  // genders recorded at confirmation).
+  const seatsRef = db()
+    .collection(BLIND_MEETING_COLLECTIONS.meetings)
+    .doc(params.meetingId)
+    .collection(BLIND_MEETING_COLLECTIONS.participants);
+  const seatRefs = params.memberIds.map((userId) => seatsRef.doc(userId));
+  const vacatedIn = (snaps: readonly DocumentSnapshot[]): Set<string> =>
+    new Set(
+      snaps
+        .filter((seat) => isVacatedSeatServerStatus(seat.data()?.serverStatus))
+        .map((seat) => seat.id)
+    );
+  const vacatedBefore = vacatedIn(
+    seatRefs.length > 0 ? await db().getAll(...seatRefs) : []
+  );
+  const participantInfoOfAll = groupChatParticipantInfo(
     await Promise.all(
-      params.memberIds.map((userId) => buildPublicProfile(userId))
+      params.memberIds
+        .filter((userId) => !vacatedBefore.has(userId))
+        .map((userId) => buildPublicProfile(userId))
     )
   );
 
   const created = await db().runTransaction(async (tx) => {
-    const snap = await tx.get(roomRef);
+    const [snap, ...seatSnaps] = await tx.getAll(roomRef, ...seatRefs);
+    const vacated = vacatedIn(seatSnaps);
+    const memberIds = params.memberIds.filter(
+      (userId) => !vacated.has(userId) && !vacatedBefore.has(userId)
+    );
+    const participantInfo: Record<string, unknown> = {};
+    for (const userId of memberIds) {
+      if (userId in participantInfoOfAll) {
+        participantInfo[userId] = participantInfoOfAll[userId];
+      }
+    }
     if (snap.exists) {
       // 방 id 는 meetingId 에서 결정되므로 불일치는 손상 신호다.
       const existingMeetingId = snap.data()?.meetingId;
@@ -2486,12 +2523,12 @@ export async function ensureGroupChat(params: {
         : {};
       const staleInfo: Record<string, unknown> = {};
       for (const key of Object.keys(existingInfo)) {
-        if (!params.memberIds.includes(key)) staleInfo[key] = FieldValue.delete();
+        if (!memberIds.includes(key)) staleInfo[key] = FieldValue.delete();
       }
       tx.set(
         roomRef,
         {
-          participantIds: params.memberIds,
+          participantIds: memberIds,
           participantInfo: { ...staleInfo, ...participantInfo },
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -2503,7 +2540,7 @@ export async function ensureGroupChat(params: {
       roomRef,
       groupChatRoomDocument({
         meetingId: params.meetingId,
-        memberIds: params.memberIds,
+        memberIds,
         participantInfo,
         isAlcoholFree: params.isAlcoholFree,
       })
@@ -2642,6 +2679,37 @@ export async function deletePublicProfilesOfVacatedSeats(
   const batch = db().batch();
   for (const userId of new Set(userIds)) batch.delete(profiles.doc(userId));
   await batch.commit();
+}
+
+/**
+ * FND-BLINDX-7: the participant profile snapshots of a meeting that will not
+ * take place. `publicProfiles/{uid}` (nickname, department, MBTI, interests)
+ * stayed readable by everybody in `participantIds` for as long as the
+ * cancelled meeting document existed — until each account was deleted. No
+ * server path reads them after the cancellation (reports carry their own
+ * evidence; the cancelled result screen shows no team), so they go with it.
+ *
+ * Bounded and idempotent: a meeting has at most its six seats plus the seats
+ * replaced during its life; the ids are listed (document references only,
+ * no field is read) and deleted in batches. Safe to call again.
+ */
+export const CANCELLED_MEETING_PROFILE_PURGE_LIMIT = 100;
+
+export async function deletePublicProfilesOfCancelledMeeting(
+  meetingId: string
+): Promise<number> {
+  const profiles = db()
+    .collection(BLIND_MEETING_COLLECTIONS.meetings)
+    .doc(meetingId)
+    .collection(BLIND_MEETING_COLLECTIONS.publicProfiles);
+  const refs = (
+    await profiles.limit(CANCELLED_MEETING_PROFILE_PURGE_LIMIT).select().get()
+  ).docs.map((doc) => doc.ref);
+  if (refs.length === 0) return 0;
+  const batch = db().batch();
+  for (const ref of refs) batch.delete(ref);
+  await batch.commit();
+  return refs.length;
 }
 
 export async function setGroupChatWritable(

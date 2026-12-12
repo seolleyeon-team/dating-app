@@ -68,6 +68,7 @@ from seolleyeon_rec_common_v3 import (
 from seolleyeon_recommendation_privacy import (
     filter_recommendations,
     load_recommendation_privacy_policy,
+    plan_stale_source_documents,
 )
 
 
@@ -226,10 +227,19 @@ def export_to_firestore(
     if source_status_by_uid:
         export_uids.update(source_status_by_uid)
 
+    written_viewer_ids = set()
     for uid in sorted(export_uids):
         items = recommendations.get(uid, [])
         status_meta = (source_status_by_uid or {}).get(uid, {})
         status = str(status_meta.get("status") or ("ready" if items else "empty"))
+        if uid not in privacy_policy.ready_user_ids or (
+            status == "ready" and not items
+        ):
+            # Not allowed to see recommendations, or every candidate was
+            # removed by the privacy filter: the stale-document pass below
+            # writes the honest status instead of "ready" with no items.
+            continue
+        written_viewer_ids.add(uid)
         doc_ref = db.document(f"modelRecs/{uid}/daily/{date_key}/sources/clip")
         payload: Dict[str, Any] = {
             "status": status,
@@ -254,20 +264,25 @@ def export_to_firestore(
     existing_viewer_ids = {
         doc.id for doc in db.collection("modelRecs").list_documents()
     }
-    for uid in (generated_viewer_ids | existing_viewer_ids) - set(recommendations):
+    stale_plan = plan_stale_source_documents(
+        written_viewer_ids=written_viewer_ids,
+        known_viewer_ids=generated_viewer_ids | existing_viewer_ids | export_uids,
+        ready_user_ids=privacy_policy.ready_user_ids,
+    )
+    for uid, stale in sorted(stale_plan.items()):
         doc_ref = db.document(f"modelRecs/{uid}/daily/{date_key}/sources/clip")
-        bw.set(
-            doc_ref,
-            {
-                "status": "ineligible",
-                "algorithmVersion": algorithm_version,
-                "model": model_meta,
-                "generatedAt": gen_at,
-                "topN": 0,
-                "items": [],
-            },
-            merge=False,
-        )
+        stale_payload: Dict[str, Any] = {
+            "status": stale["status"],
+            "reason": stale["reason"],
+            "algorithmVersion": algorithm_version,
+            "model": model_meta,
+            "generatedAt": gen_at,
+            "topN": 0,
+            "items": [],
+        }
+        if policy_provenance is not None:
+            stale_payload["policy"] = policy_provenance
+        bw.set(doc_ref, stale_payload, merge=False)
 
     bw.close()
 

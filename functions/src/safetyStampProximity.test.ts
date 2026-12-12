@@ -7,13 +7,14 @@
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { BLIND_MEETING_COLLECTIONS } from "./blindMeeting/types";
 import {
   SAFETY_STAMP_BEACON_ACCEPTED_PAST_SLOTS,
   SAFETY_STAMP_BEACON_SLOT_MS,
-  SAFETY_STAMP_LEGACY_CLIENT_POLICY,
   SAFETY_STAMP_NAMELESS_CLOCK_GRACE_MS,
   SAFETY_STAMP_NAMELESS_WINDOW_MS,
   SAFETY_STAMP_PRESENCE_FRESH_MS,
@@ -21,7 +22,6 @@ import {
   beaconSlot,
   beaconToken,
   classifySafetyStampRoom,
-  decideLegacySubmission,
   evaluateProximityEvidence,
   readProximityClaim,
   resolveSafetyStampSides,
@@ -316,15 +316,48 @@ describe("safety stamp proximity evidence — only the other side counts", () =>
   });
 });
 
-describe("requests without evidence (clients built before the contract)", () => {
-  it("the shipped policy refuses them", () => {
-    assert.equal(SAFETY_STAMP_LEGACY_CLIENT_POLICY, "refuse");
-    assert.equal(decideLegacySubmission({ policy: "refuse", mode: "one_to_one" }), "refuse");
-    assert.equal(decideLegacySubmission({ policy: "refuse", mode: "team" }), "refuse");
+describe("requests without evidence", () => {
+  const read = (file: string) => readFileSync(join(__dirname, "..", "src", file), "utf8");
+
+  it("there is no legacy policy, switch or self-attested evidence kind left", () => {
+    for (const file of ["safetyStampProximity.ts", "safetyStamp.ts", join("blindMeeting", "stampProximity.ts")]) {
+      const source = read(file);
+      assert.doesNotMatch(source, /LEGACY_CLIENT_POLICY|decideLegacySubmission|accept_two_person_rooms/, file);
+      assert.doesNotMatch(source, /legacy_client_unverified|accept_unverified/, file);
+    }
   });
 
-  it("the transition policy keeps two-person rooms working and still refuses team rooms", () => {
-    assert.equal(decideLegacySubmission({ policy: "accept_two_person_rooms", mode: "one_to_one" }), "accept_unverified");
-    assert.equal(decideLegacySubmission({ policy: "accept_two_person_rooms", mode: "team" }), "refuse");
+  it("a missing claim ends in proximity_evidence_required on both stamp paths", () => {
+    assert.match(
+      read("safetyStamp.ts"),
+      /if \(proximityClaim == null\) \{[\s\S]{0,400}?throw safetyStampProximityError\("proximity_evidence_required"\);\s*\} else \{/,
+    );
+    assert.match(
+      read(join("blindMeeting", "stampProximity.ts")),
+      /if \(claim == null\) \{[\s\S]{0,300}?throw blindStampProximityError\("proximity_evidence_required"\);\s*\}/,
+    );
+  });
+
+  it("§17.2: no log line of the stamp path carries a direct room id (it is made of both uids)", () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { roomIdForLog } = require("./safetyStampProximity") as typeof import("./safetyStampProximity");
+    assert.equal(roomIdForLog("season_abcDEF123"), "season_abcDEF123");
+    for (const direct of ["dm_uidAAAAAAAAAAAAAAAAAAAAAAAA_uidBBBBBBBBBBBBBBBBBBBBBBBB", "uidA_uidB", "blind_meeting1", ""]) {
+      assert.equal(roomIdForLog(direct), "(direct room)", direct);
+    }
+    for (const file of ["safetyStamp.ts", "safetyStampProximity.ts"]) {
+      const source = read(file);
+      const calls = source.match(/logger\.(?:info|warn|error|debug)\([\s\S]*?\);/g) ?? [];
+      assert.ok(calls.length > 0, file);
+      for (const call of calls) {
+        assert.doesNotMatch(call, /[{,]\s*roomId\s*[,}:]|roomId\s*:\s*roomId|\buid\b|userId|email/i, `${file}: ${call.slice(0, 60)}`);
+      }
+    }
+  });
+
+  it("no client-supplied verification blob is read or stored (FND-BLINDX-12)", () => {
+    assert.doesNotMatch(read("safetyStamp.ts"), /data\.verification|\.\.\.\(verification/);
+    assert.doesNotMatch(read(join("blindMeeting", "callables.ts")), /data\.verification/);
+    assert.doesNotMatch(read(join("blindMeeting", "orchestrator.ts")), /params\.verification/);
   });
 });

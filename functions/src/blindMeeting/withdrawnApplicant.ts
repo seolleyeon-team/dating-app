@@ -25,6 +25,13 @@
  *    the deletion contract gives the withdrawn account none, and
  *    store.applyHeartRefund writes nothing for an account without a users
  *    document anyway. No ledger entry is created or changed here.
+ *  - G13: what the application refers to goes with it — the applicant's
+ *    private questionnaire (`blindMeetingDna/{uid}`, `blindMeetingDnaDrafts/
+ *    {uid}`), which the account deletion deletes outright
+ *    (accountDeletionMeetingCleanup) and which nothing else would ever remove
+ *    for an account that is already gone. Only these two documents of the
+ *    very uid whose application is closed, and only while the users document
+ *    is still missing in the transaction that deletes them.
  *
  * "Withdrawn" is deliberately narrow: the users document does not exist. An
  * account that is only locked for deletion still has its cleanup running,
@@ -96,7 +103,10 @@ export async function closeOpenApplicationOfWithdrawnApplicant(
     });
     if (dissolution.outcome === "dissolved") {
       const after = await applicationRef.get();
-      if (after.data()?.open !== true) return "party_dissolved";
+      if (after.data()?.open !== true) {
+        await deleteQuestionnaireOfMissingAccount(firestore, userId);
+        return "party_dissolved";
+      }
     }
     // not_found / already_cancelled / matched / holds, or the member's own
     // application was not part of what the dissolution closed: the solo
@@ -128,7 +138,36 @@ export async function closeOpenApplicationOfWithdrawnApplicant(
       },
       { merge: true }
     );
+    // G13: the questionnaire of the account that is gone (same transaction:
+    // the users document was just read as missing).
+    for (const ref of questionnaireRefs(firestore, userId)) tx.delete(ref);
     return "closed";
+  });
+}
+
+function questionnaireRefs(firestore: Firestore, userId: string) {
+  return [
+    firestore.collection(BLIND_MEETING_COLLECTIONS.dna).doc(userId),
+    firestore.collection(BLIND_MEETING_COLLECTIONS.dnaDrafts).doc(userId),
+  ];
+}
+
+/**
+ * Deletes `blindMeetingDna/{uid}` and `blindMeetingDnaDrafts/{uid}` when — and
+ * only when — `users/{uid}` does not exist (re-read in the transaction).
+ * Returns whether the account was missing. Idempotent. Also used by
+ * scripts/blindx_residue_correction.mjs (task `orphan-questionnaires`).
+ */
+export async function deleteQuestionnaireOfMissingAccount(
+  firestore: Firestore,
+  userId: string
+): Promise<boolean> {
+  if (!SAFE_ID.test(userId)) return false;
+  const userRef = firestore.collection("users").doc(userId);
+  return firestore.runTransaction(async (tx) => {
+    if ((await tx.get(userRef)).exists) return false;
+    for (const ref of questionnaireRefs(firestore, userId)) tx.delete(ref);
+    return true;
   });
 }
 
@@ -163,6 +202,8 @@ export async function closeWithdrawnApplicantApplications(params: {
     concurrency: WITHDRAWN_APPLICANT_STEP_LIMITS.concurrency,
     budget: params.budget,
     checkpoints: params.checkpoints,
+    // An application id is the applicant's uid — here of an account that is gone.
+    personalDocIds: true,
     handle: async (doc) => {
       // The usual case (the applicant is there) costs this one read.
       if ((await firestore.collection("users").doc(doc.id).get()).exists) return;

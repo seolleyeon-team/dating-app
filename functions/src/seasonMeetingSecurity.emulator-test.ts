@@ -24,6 +24,8 @@
  *     "node --test functions/.p113-lib/seasonMeetingSecurity.emulator-test.js"
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { initializeApp } from "firebase-admin/app";
@@ -558,6 +560,43 @@ test("D4 same key in another meeting is a different intent; a second open intent
   await call(depositFn, s1.left[1], { meetingId: s1.matchId, idempotencyKey: key, amount: 5000 });
   await expectCode(call(depositFn, s1.left[1], { meetingId: s1.matchId, idempotencyKey: fresh("other-"), amount: 5000 }), "failed-precondition", "D4 second open");
   assert.equal((await intentsOf(s1.matchId)).length, 1);
+}));
+
+test("D4b one open intent per participant also under concurrency (different keys); the check reads by id, an intent stored before the index existed still counts", async () => withProvider(async () => {
+  const s = await seedMeeting({ phase: "deposit_pending" });
+  // Five different keys at once, already in deposit_pending (the match document is not written).
+  const results = await Promise.allSettled(
+    Array.from({ length: 5 }, () => call(depositFn, s.left[1], { meetingId: s.matchId, idempotencyKey: fresh("k-"), amount: 5000 }))
+  );
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1, "exactly one creation wins");
+  // The losers are refused (or, under contention, aborted for the caller to retry): never a second intent.
+  for (const r of results) {
+    if (r.status === "rejected") assert.ok(["failed-precondition", "aborted"].includes(String((r.reason as { code?: string }).code)));
+  }
+  assert.equal((await intentsOf(s.matchId)).length, 1, "one intent document; the index document is not an intent of the meeting");
+  // Another participant of the same meeting is not blocked by it.
+  await call(depositFn, s.right[0], { meetingId: s.matchId, idempotencyKey: fresh("k-"), amount: 5000 });
+  assert.equal((await intentsOf(s.matchId)).length, 2);
+
+  // An open intent written without an index entry (earlier build / provider callback) is still found.
+  const legacy = await seedMeeting({ phase: "deposit_pending" });
+  await db.collection("seasonDepositIntents").doc(fresh("sdi_")).set({
+    meetingId: legacy.matchId, participantUid: legacy.left[2], amount: 5000, currency: "KRW", status: "authorized",
+  });
+  await expectCode(call(depositFn, legacy.left[2], { meetingId: legacy.matchId, idempotencyKey: fresh("k-"), amount: 5000 }), "failed-precondition", "D4b legacy open intent");
+
+  // The index document names nobody.
+  const index = (await db.collection("seasonDepositIntents").get()).docs.filter((doc) => doc.id.startsWith("sdx_"));
+  assert.ok(index.length >= 2);
+  for (const doc of index) {
+    assert.deepEqual(Object.keys(doc.data()).sort(), ["intentIds", "updatedAt"]);
+    for (const uid of [...s.left, ...s.right]) assert.equal(`${doc.id} ${JSON.stringify(doc.data())}`.includes(uid), false);
+  }
+  // No query runs inside a transaction any more.
+  for (const file of ["seasonMeetingAuthority.ts", "seasonMeetingOperations.ts"]) {
+    const source = readFileSync(join(__dirname, "..", "src", file), "utf8");
+    assert.doesNotMatch(source, /tx\.get\(\s*firestore\.collection\([^)]*\)\s*\.where/);
+  }
 }));
 
 test("D5 the amount and currency are the server's; a conflicting retry fails", async () => withProvider(async () => {

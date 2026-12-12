@@ -18,7 +18,7 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
 }
 if (getApps().length === 0) initializeApp();
 
-import { createCommunityModerationCallables } from "./communityModeration";
+import { createCommunityModerationCallables, reportSanctionId } from "./communityModeration";
 
 // Sanction decisions go through the safety store, which keys a mailbox with this secret.
 // Test-only value, set here so the CI step needs no environment variable.
@@ -88,6 +88,22 @@ async function seedReport(extra: Record<string, unknown> = {}) {
   return id;
 }
 const reportDoc = async (id: string) => (await db.collection("reports").doc(id).get()).data() ?? {};
+// 2026-12-12 (report closure): a decision destroys its report unless a purpose
+// holds it. What a pin used to read from the closed report is read from what
+// survives it (the sanction's audit record, same id as the sanction); pins
+// about the closed document itself are kept on a report under a legal hold.
+const reportGone = async (id: string) => !(await db.collection("reports").doc(id).get()).exists;
+/** The sanction id of ONE report instance (salted with its creation time). Call while the report exists. */
+const sanctionIdOf = async (id: string) => reportSanctionId(id, ((await reportDoc(id)).createdAt as Timestamp).toMillis());
+const auditDoc = async (id: string) => (await db.collection("moderation_audit_logs").doc(id).get()).data() ?? null;
+/** What `setCommunityLegalHold` writes on a report: the document stays whole after its decision. */
+const legalHeld = () => ({
+  legalHold: true,
+  caseLegalHold: {
+    basisCode: "serious_incident_evidence", ownerRole: "safety_lead",
+    reviewAt: Timestamp.fromMillis(Date.now() + 90 * 24 * HOUR), setAt: Timestamp.now(), setBy: "op_seed",
+  },
+});
 const userDoc = async (id: string) => (await db.collection("users").doc(id).get()).data() ?? {};
 const auditOf = async (field: string, value: string) =>
   (await db.collection("moderation_audit_logs").where(field, "==", value).get()).docs.map((d) => d.data());
@@ -221,16 +237,36 @@ test("M5 state transitions: reviewing, dismissal, and no way back from a decisio
   assert.ok(doc.reviewingAt instanceof Timestamp);
   assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "" }))).code, "invalid-argument");
   assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "delete_everything", reason: "x" }))).code, "invalid-argument");
-  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "not a violation" }), { ok: true, decision: "dismiss", finding: "unspecified" });
-  doc = await reportDoc(id);
+  // A dismissal destroys the report (nothing was substantiated): no way back, because nothing is left.
+  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "not a violation" }), { ok: true, decision: "dismiss", finding: "unspecified", materialDestroyed: true });
+  assert.equal(await reportGone(id), true);
+  assert.deepEqual(await auditOf("reportId", id), [], "no record of the dismissal, none of the reviewing transition");
+  // One at a time: a call that is started before its refusal is awaited would reject unobserved.
+  for (const again of [
+    () => call("setCommunityReportReviewing", asOperator(op), { reportId: id }),
+    () => call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "again" }),
+    () => call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: "again" }),
+  ]) {
+    const refused = await failure(again());
+    assert.equal(refused.code, "not-found");
+    assert.equal(refused.detail, "report_not_found_or_destroyed");
+  }
+  assert.equal(await reportGone(id), true, "a refused call never re-creates the report");
+  // The closed document itself — and "no way back from a decision" — on a
+  // report that outlives its dismissal (legal hold: kept whole).
+  const held = await seedReport(legalHeld());
+  await call("setCommunityReportReviewing", asOperator(op), { reportId: held });
+  const heldDismissal = await call("decideCommunityReport", asOperator(op), { reportId: held, decision: "dismiss", reason: "not a violation" });
+  assert.deepEqual(heldDismissal, { ok: true, decision: "dismiss", finding: "unspecified", materialDestroyed: false, heldFor: ["legal_hold"] });
+  doc = await reportDoc(held);
   assert.equal(doc.status, "dismissed");
   assert.equal(doc.dismissedBy, op);
   assert.equal(doc.dismissalReason, "not a violation");
-  assert.equal((await failure(call("setCommunityReportReviewing", asOperator(op), { reportId: id }))).code, "failed-precondition");
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "again" }))).code, "failed-precondition");
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: id, decision: "suspend", reason: "again" }))).code, "failed-precondition");
-  assert.equal((await reportDoc(id)).status, "dismissed");
-  assert.equal((await reportDoc(id)).dismissalReason, "not a violation");
+  assert.equal((await failure(call("setCommunityReportReviewing", asOperator(op), { reportId: held }))).code, "failed-precondition");
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: held, decision: "dismiss", reason: "again" }))).code, "failed-precondition");
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: held, decision: "suspend", reason: "again" }))).code, "failed-precondition");
+  assert.equal((await reportDoc(held)).status, "dismissed");
+  assert.equal((await reportDoc(held)).dismissalReason, "not a violation");
   // RES-03: account reports belong to the console now (communityModerationAccountReports
   // suite). A report that is neither a Bamboo nor an account report, and unknown ids, do not.
   const foreign = fresh("foreign");
@@ -254,26 +290,48 @@ test("M6 a decision racing the reviewing transition is never overwritten", async
       call("setCommunityReportReviewing", asOperator(other), { reportId: id }),
       call("decideCommunityReport", asOperator(other), { reportId: id, decision: "dismiss", reason: "second" }),
     ]);
-    assert.equal((await reportDoc(id)).status, "dismissed", `round ${round}`);
+    // The dismissal destroyed the report; a reviewing transition that lost the
+    // race neither overwrote the decision nor brought the document back.
+    assert.equal(await reportGone(id), true, `round ${round}`);
+    assert.deepEqual(await auditOf("reportId", id), [], `round ${round}`);
     const decided = [results[0], results[3]].filter((r) => r.status === "fulfilled").length;
     assert.equal(decided, 1, `round ${round}: exactly one decision is recorded`);
+  }
+  // The same race on reports that outlive their decision (legal hold): the stored decision is never overwritten.
+  for (let round = 0; round < 6; round++) {
+    const id = await seedReport(legalHeld());
+    const results = await Promise.allSettled([
+      call("decideCommunityReport", asOperator(op), { reportId: id, decision: "dismiss", reason: "r" }),
+      call("setCommunityReportReviewing", asOperator(other), { reportId: id }),
+      call("setCommunityReportReviewing", asOperator(other), { reportId: id }),
+      call("decideCommunityReport", asOperator(other), { reportId: id, decision: "dismiss", reason: "second" }),
+    ]);
+    assert.equal((await reportDoc(id)).status, "dismissed", `held round ${round}`);
+    const decided = [results[0], results[3]].filter((r) => r.status === "fulfilled").length;
+    assert.equal(decided, 1, `held round ${round}: exactly one decision is recorded`);
+    assert.equal((await auditOf("reportId", id)).filter((entry) => entry.type === "report_dismissed").length, 1, `held round ${round}`);
   }
 });
 
 test("M7 sanction + restore: account state, sign-in block, audit records; hidden content keeps no author (P0-3)", async () => {
   const op = await seedOperator();
   const { author, postId, posts, reportId } = await seedReportedPost();
+  const sanctionId = await sanctionIdOf(reportId);
   authCalls.length = 0;
   const decided = await call("decideCommunityReport", asOperator(op), { reportId, decision: "suspend", reason: "abuse" });
   assert.equal(decided.ok, true);
+  // FND-MOD-3: the Bamboo queue's default content action hides the reported post, and only it
+  assert.equal(decided.contentAction, "hide_reported");
   assert.equal(decided.hiddenPosts, 1);
+  assert.equal(decided.sanctionId, sanctionId);
   let account = await userDoc(author);
   assert.equal(account.status, "suspended");
   assert.equal(account.loginDisabled, true);
   assert.equal(account.moderationActionType, "indefinite_suspension");
-  const report = await reportDoc(reportId);
-  assert.equal(report.status, "actioned");
-  assert.ok(report.authEnforcedAt instanceof Timestamp);
+  // every follow-up step finished inside the call: the report is destroyed,
+  // the sanction's own audit record stays (without a pointer to the report)
+  assert.equal(decided.materialDestroyed, true);
+  assert.equal(await reportGone(reportId), true);
   assert.deepEqual(authCalls, [{ op: "updateUser", uid: author, disabled: true }, { op: "revoke", uid: author }]);
   const post = (await db.collection(posts).doc(postId).get()).data() ?? {};
   assert.equal(post.moderationHidden, true);
@@ -281,7 +339,12 @@ test("M7 sanction + restore: account state, sign-in block, audit records; hidden
     assert.ok(!/author|owner|reported/i.test(key), `public post field ${key}`);
     assert.notEqual(post[key], author, `public post field ${key} carries the author`);
   }
-  assert.equal((await auditOf("reportId", reportId)).length, 1);
+  assert.deepEqual(await auditOf("reportId", reportId), []);
+  const sanctionRecord = (await auditDoc(sanctionId)) as Result;
+  assert.equal(sanctionRecord.type, "indefinite_suspension");
+  assert.equal(sanctionRecord.actorId, op);
+  assert.equal("reportId" in sanctionRecord, false);
+  assert.equal((await auditOf("reportedId", author)).length, 1, "one sanction record");
 
   // restore
   assert.equal((await failure(call("restoreCommunityAccount", asOperator(op), { userId: author, reason: " " }))).code, "invalid-argument");
@@ -308,8 +371,25 @@ test("M7 sanction + restore: account state, sign-in block, audit records; hidden
   assert.equal(lifted[0].actorId, op);
   assert.equal(lifted[0].reason, "appeal accepted");
   assert.equal(lifted[0].dataPartition, "production");
-  // a restored account's old report cannot be used to disable it again
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId, decision: "suspend", reason: "again" }))).code, "failed-precondition");
+  // a restored account's old report cannot be used to disable it again: it no longer exists…
+  authCalls.length = 0;
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId, decision: "suspend", reason: "again" }))).code, "not-found");
+  assert.equal((await userDoc(author)).status, "active");
+  assert.deepEqual(authCalls, []);
+  // …and where it still exists (legal hold), the repeated decision is refused as before
+  const kept = await seedReportedPost();
+  await db.collection("reports").doc(kept.reportId).update(legalHeld());
+  const keptDecision = await call("decideCommunityReport", asOperator(op), { reportId: kept.reportId, decision: "suspend", reason: "abuse" });
+  assert.deepEqual(keptDecision.heldFor, ["legal_hold"]);
+  const report = await reportDoc(kept.reportId);
+  assert.equal(report.status, "actioned");
+  assert.ok(report.authEnforcedAt instanceof Timestamp);
+  assert.equal((await auditOf("reportId", kept.reportId)).length, 1);
+  await call("restoreCommunityAccount", asOperator(op), { userId: kept.author, reason: "appeal accepted" });
+  authCalls.length = 0;
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: kept.reportId, decision: "suspend", reason: "again" }))).code, "failed-precondition");
+  assert.equal((await userDoc(kept.author)).status, "active");
+  assert.deepEqual(authCalls, []);
 });
 
 test("M8 restore refuses a permanent ban and a withdrawn account, writing nothing", async () => {
@@ -333,12 +413,20 @@ test("M8 restore refuses a permanent ban and a withdrawn account, writing nothin
 test("M9 a failed sign-in block can be repeated; nothing else about a closed report can", async () => {
   const op = await seedOperator();
   const { author, reportId } = await seedReportedPost();
+  const sanctionId = await sanctionIdOf(reportId);
   authCalls.length = 0;
   failNextDisable = 1;
   const failed = await failure(call("decideCommunityReport", asOperator(op), { reportId, decision: "ban", reason: "severe" }));
   assert.equal(failed.code, "unavailable");
   assert.equal((await reportDoc(reportId)).status, "actioned", "the sanction is stored");
   assert.equal((await reportDoc(reportId)).authEnforcedAt, undefined);
+  // The report is kept ONLY for this unfinished step, reduced to what the retry reads:
+  // no reporter, no reporter's words, no content snapshot, no operator.
+  const stub = await reportDoc(reportId);
+  assert.deepEqual((stub.closureHold as Result).purposes, ["follow_up_pending"]);
+  assert.equal(stub.reportedId, author);
+  for (const gone of ["reporterId", "reason", "details", "actionReason", "actionedBy"]) assert.equal(gone in stub, false, gone);
+  assert.equal(stub.contentSnapshot, null);
   assert.equal((await userDoc(author)).status, "banned");
   assert.deepEqual(authCalls, [], "Auth is still enabled: this is the gap");
   // a different decision is not a retry
@@ -348,10 +436,27 @@ test("M9 a failed sign-in block can be repeated; nothing else about a closed rep
   const retried = await call("decideCommunityReport", asOperator(op), { reportId, decision: "ban", reason: "severe" });
   assert.deepEqual(retried, { ok: true, decision: "ban", signInBlockRetried: true });
   assert.deepEqual(authCalls, [{ op: "updateUser", uid: author, disabled: true }, { op: "revoke", uid: author }]);
-  assert.ok((await reportDoc(reportId)).authEnforcedAt instanceof Timestamp);
-  assert.equal((await auditOf("reportId", reportId)).length, 1, "the sanction was recorded once");
+  // The step is done: nothing holds the report any more — it is destroyed.
+  assert.equal(await reportGone(reportId), true);
+  assert.equal((await auditOf("reportedId", author)).length, 1, "the sanction was recorded once");
+  assert.equal(((await auditDoc(sanctionId)) as Result).type, "permanent_ban");
+  assert.deepEqual(await auditOf("reportId", reportId), []);
   authCalls.length = 0;
-  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId, decision: "ban", reason: "severe" }))).code, "failed-precondition");
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId, decision: "ban", reason: "severe" }))).code, "not-found");
+  assert.deepEqual(authCalls, []);
+
+  // The same on a report that outlives the retry (legal hold): the step is marked, and a second repeat is refused.
+  const kept = await seedReportedPost();
+  await db.collection("reports").doc(kept.reportId).update(legalHeld());
+  authCalls.length = 0;
+  failNextDisable = 1;
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: kept.reportId, decision: "ban", reason: "severe" }))).code, "unavailable");
+  assert.equal((await reportDoc(kept.reportId)).authEnforcedAt, undefined);
+  assert.deepEqual(await call("decideCommunityReport", asOperator(op), { reportId: kept.reportId, decision: "ban", reason: "severe" }), { ok: true, decision: "ban", signInBlockRetried: true });
+  assert.ok((await reportDoc(kept.reportId)).authEnforcedAt instanceof Timestamp);
+  assert.equal((await auditOf("reportId", kept.reportId)).length, 1, "the sanction was recorded once");
+  authCalls.length = 0;
+  assert.equal((await failure(call("decideCommunityReport", asOperator(op), { reportId: kept.reportId, decision: "ban", reason: "severe" }))).code, "failed-precondition");
   assert.deepEqual(authCalls, []);
 });
 
@@ -366,7 +471,8 @@ test("M10 partitions: a report can only sanction an account of its own partition
   const ok = await call("decideCommunityReport", asOperator(op), { reportId: review.reportId, decision: "suspend", reason: "fixture" });
   assert.equal(ok.hiddenPosts, 1);
   assert.equal((await db.collection(review.posts).doc(review.postId).get()).get("moderationHidden"), true);
-  assert.equal((await auditOf("reportId", review.reportId))[0].dataPartition, "play_review");
+  assert.equal(((await auditDoc(String(ok.sanctionId))) as Result).dataPartition, "play_review");
+  assert.equal(((await db.collection("moderation_content_hide_jobs").doc(String(ok.hideJobId)).get()).data() ?? {}).dataPartition, "play_review");
   await call("restoreCommunityAccount", asOperator(op), { userId: review.author, reason: "fixture reset" });
   assert.equal((await auditOf("userId", review.author))[0].dataPartition, "play_review");
 });

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -5,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../services/firebase_runtime.dart';
 import '../models/community/post_model.dart';
+import '../../features/account_sanction/services/account_sanction_monitor.dart';
 import 'community_repository.dart';
 
 /// 대나무숲 Firestore 저장소.
@@ -125,13 +128,15 @@ class FirestoreCommunityRepository implements CommunityRepository {
       throw Exception('카테고리를 선택해주세요.');
     }
 
-    final result = await _functions
-        .httpsCallable('createCommunityPost')
-        .call<Map<Object?, Object?>>({
-          'content': trimmedContent,
-          'category': category.trim(),
-          'tags': normalizedTags,
-        });
+    final result = await reportingAccountDenial(
+      () => _functions
+          .httpsCallable('createCommunityPost')
+          .call<Map<Object?, Object?>>({
+            'content': trimmedContent,
+            'category': category.trim(),
+            'tags': normalizedTags,
+          }),
+    );
     final postId = result.data['postId']?.toString() ?? '';
     if (postId.isEmpty) throw Exception('게시글을 저장하지 못했어요.');
     return postId;
@@ -190,20 +195,134 @@ class FirestoreCommunityRepository implements CommunityRepository {
     );
   }
 
+  /// Post ids the server has answered "not readable" for in this process
+  /// (deleted, taken down, missing). Memory only, ids only.
+  ///
+  /// The SDK may still hold a copy of such a post or of its comments from
+  /// before. While an id is in here every read of it goes to the server only,
+  /// so that copy is never rendered again; a server answer that shows the
+  /// post once more (a restored post) takes the id out.
+  static final Set<String> _unavailablePostIds = <String>{};
+
+  @visibleForTesting
+  static bool isMarkedUnavailable(String postId) =>
+      _unavailablePostIds.contains(postId);
+
+  @visibleForTesting
+  static void resetUnavailablePostsForTest() => _unavailablePostIds.clear();
+
+  /// A post document a reader may be shown: it exists and is neither deleted
+  /// nor taken down. `moderationHidden` is read exactly like `isDeleted`.
+  @visibleForTesting
+  static bool isVisiblePostData(Map<String, dynamic>? data) {
+    return data != null &&
+        data['isDeleted'] != true &&
+        data['moderationHidden'] != true;
+  }
+
+  /// Turns the post document's snapshots (`null` = no such document) into
+  /// the availability signal of [watchPostAvailable].
+  ///
+  /// `false` is final: it is emitted once and the stream ends, which also
+  /// cancels the document listener. A refused read (`permission-denied`)
+  /// is that same `false`. Any other listener error says nothing about the
+  /// post (offline, backend hiccup) and is not an event.
+  @visibleForTesting
+  static Stream<bool> postAvailability(
+    Stream<Map<String, dynamic>?> snapshots, {
+    void Function()? onUnavailable,
+  }) {
+    late final StreamController<bool> controller;
+    StreamSubscription<Map<String, dynamic>?>? subscription;
+    var done = false;
+
+    void finishUnavailable() {
+      if (done) return;
+      done = true;
+      onUnavailable?.call();
+      controller.add(false);
+      unawaited(subscription?.cancel());
+      unawaited(controller.close());
+    }
+
+    controller = StreamController<bool>(
+      onListen: () {
+        subscription = snapshots.listen(
+          (data) {
+            if (done) return;
+            if (isVisiblePostData(data)) {
+              controller.add(true);
+            } else {
+              finishUnavailable();
+            }
+          },
+          onError: (Object error) {
+            if (error is FirebaseException &&
+                error.code == 'permission-denied') {
+              finishUnavailable();
+            }
+          },
+          onDone: () {
+            if (!done) {
+              done = true;
+              unawaited(controller.close());
+            }
+          },
+        );
+      },
+      onCancel: () async {
+        done = true;
+        await subscription?.cancel();
+      },
+    );
+    return controller.stream;
+  }
+
+  @override
+  Stream<bool> watchPostAvailable(String postId) {
+    return postAvailability(
+      _posts
+          .doc(postId)
+          .snapshots()
+          .map((doc) => doc.exists ? doc.data() : null),
+      onUnavailable: () => _unavailablePostIds.add(postId),
+    );
+  }
+
   /// 글 한 건을 읽는다. 삭제됐거나 운영 조치로 내려간 글은 규칙이 읽기를
   /// 거부한다(FND-MOD2-2: 두 경우를 구분할 수 없게 같은 응답). 그 거부는
   /// "글이 없다" 로 다룬다.
+  ///
+  /// A post the server already refused is read from the server only (never
+  /// from the local copy), so re-entering the screen cannot bring it back.
   Future<DocumentSnapshot<Map<String, dynamic>>?> _getVisiblePost(
     String postId,
   ) async {
+    final doc = await _readVisiblePost(postId);
+    if (doc == null) {
+      _unavailablePostIds.add(postId);
+      return null;
+    }
+    // A server answer that shows the post again (a restored post).
+    if (!doc.metadata.isFromCache) _unavailablePostIds.remove(postId);
+    return doc;
+  }
+
+  Future<DocumentSnapshot<Map<String, dynamic>>?> _readVisiblePost(
+    String postId,
+  ) async {
     try {
-      final doc = await _posts.doc(postId).get();
-      return doc.exists ? doc : null;
+      final doc = _unavailablePostIds.contains(postId)
+          ? await _posts.doc(postId).get(_serverOnly)
+          : await _posts.doc(postId).get();
+      return doc.exists && isVisiblePostData(doc.data()) ? doc : null;
     } on FirebaseException catch (error) {
       if (error.code == 'permission-denied') return null;
       rethrow;
     }
   }
+
+  static const GetOptions _serverOnly = GetOptions(source: Source.server);
 
   /// "내가 쓴 글": 내 비공개 매핑을 최신순으로 한 페이지 읽고, 그 글들을 문서
   /// 단위로 가져온다. 페이지당 읽기 = 매핑 limit + 글 limit. 문서 id `whereIn`
@@ -296,9 +415,11 @@ class FirestoreCommunityRepository implements CommunityRepository {
 
   @override
   Future<void> softDeletePost({required String postId}) async {
-    await _functions.httpsCallable('deleteCommunityPost').call<Object?>({
-      'postId': postId,
-    });
+    await reportingAccountDenial(
+      () => _functions.httpsCallable('deleteCommunityPost').call<Object?>({
+        'postId': postId,
+      }),
+    );
   }
 
   @override
@@ -374,13 +495,15 @@ class FirestoreCommunityRepository implements CommunityRepository {
       throw Exception('댓글 내용이 비어 있습니다.');
     }
 
-    final result = await _functions
-        .httpsCallable('createCommunityComment')
-        .call<Map<Object?, Object?>>({
-          'postId': postId,
-          'content': trimmedContent,
-          if (parentCommentId != null) 'parentCommentId': parentCommentId,
-        });
+    final result = await reportingAccountDenial(
+      () => _functions
+          .httpsCallable('createCommunityComment')
+          .call<Map<Object?, Object?>>({
+            'postId': postId,
+            'content': trimmedContent,
+            if (parentCommentId != null) 'parentCommentId': parentCommentId,
+          }),
+    );
     final commentId = result.data['commentId']?.toString() ?? '';
     if (commentId.isEmpty) throw Exception('댓글을 저장하지 못했어요.');
     return commentId;
@@ -388,12 +511,28 @@ class FirestoreCommunityRepository implements CommunityRepository {
 
   @override
   Future<List<CommunityCommentModel>> fetchComments(String postId) async {
-    final snapshot = await _posts
-        .doc(postId)
-        .collection('comments')
-        .where('isDeleted', isEqualTo: false)
-        .orderBy('createdAt', descending: false)
-        .get();
+    final QuerySnapshot<Map<String, dynamic>> snapshot;
+    try {
+      final query = _posts
+          .doc(postId)
+          .collection('comments')
+          .where('isDeleted', isEqualTo: false)
+          .orderBy('createdAt', descending: false);
+      // Comments of a post the server refused are never served from the
+      // local copy (see [_unavailablePostIds]).
+      snapshot = _unavailablePostIds.contains(postId)
+          ? await query.get(_serverOnly)
+          : await query.get();
+    } on FirebaseException catch (error) {
+      // The rules refuse every comment read under a deleted / taken-down /
+      // missing post. The query itself is always the allowed shape, so a
+      // refusal here is about the post.
+      if (error.code == 'permission-denied') {
+        _unavailablePostIds.add(postId);
+        throw const CommunityPostUnavailableException();
+      }
+      rethrow;
+    }
 
     final hidden = await _hiddenKeys();
     return snapshot.docs
@@ -421,10 +560,12 @@ class FirestoreCommunityRepository implements CommunityRepository {
     required String postId,
     required String commentId,
   }) async {
-    await _functions.httpsCallable('deleteCommunityComment').call<Object?>({
-      'postId': postId,
-      'commentId': commentId,
-    });
+    await reportingAccountDenial(
+      () => _functions.httpsCallable('deleteCommunityComment').call<Object?>({
+        'postId': postId,
+        'commentId': commentId,
+      }),
+    );
   }
 
   @override
@@ -434,12 +575,14 @@ class FirestoreCommunityRepository implements CommunityRepository {
     String? commentId,
     required String reason,
   }) async {
-    await _functions.httpsCallable('reportBambooContent').call<Object?>({
-      'contentType': contentType,
-      'postId': postId,
-      if (commentId != null) 'commentId': commentId,
-      'reason': reason,
-    });
+    await reportingAccountDenial(
+      () => _functions.httpsCallable('reportBambooContent').call<Object?>({
+        'contentType': contentType,
+        'postId': postId,
+        if (commentId != null) 'commentId': commentId,
+        'reason': reason,
+      }),
+    );
     // 서버가 숨김 목록에 넣었다. 다음 조회에서 다시 읽는다.
     _hidden = null;
   }

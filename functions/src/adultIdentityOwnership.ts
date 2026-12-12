@@ -20,8 +20,17 @@
  *     identity replaced) is stale and is taken over, so a missing cleanup can
  *     never turn into a silent re-join block;
  *   - records written before this change have no ownership documents yet, so
- *     the transaction also runs the old lookup on the records (now inside the
- *     transaction) until the backfill has been applied.
+ *     the claim also looks the keys up on the records until the backfill has
+ *     been applied. That lookup is a QUERY and therefore runs OUTSIDE the
+ *     transaction (FND-AUTHX-10: a query inside it takes a range lock on the
+ *     whole collection and makes unrelated verifications fail one another);
+ *     the records it finds are re-read by id inside the transaction and only
+ *     those fresh snapshots decide. Nothing is lost by that: a record can
+ *     START carrying a key in exactly one way, the verification callable,
+ *     which writes the ownership documents of the same keys in the same
+ *     commit - so the set of records that hold a key WITHOUT an ownership
+ *     document cannot grow between the query and the transaction, and two
+ *     new claims of one key still contend on its ownership document.
  *
  * Only hashes are stored and nothing here is ever logged. The collection is
  * server-only (firestore.rules default deny).
@@ -154,6 +163,37 @@ export async function requireAdultVerificationAccount(
   );
 }
 
+const LEGACY_HOLDER_LOOKUP_LIMIT = 5;
+
+/**
+ * Accounts other than `uid` whose verification record carries one of `keys`
+ * (see the header: records older than the ownership documents). A plain
+ * query: call it OUTSIDE any transaction read set and trust the ids only for
+ * what a re-read by id says.
+ */
+async function findLegacyAdultIdentityHolderIds(
+  db: Firestore,
+  keys: readonly AdultIdentityKey[],
+  uid: string
+): Promise<string[]> {
+  const pages = await Promise.all(
+    keys.map((key) =>
+      db
+        .collection(PRIVATE_VERIFICATIONS_COLLECTION)
+        .where(key.recordField, "==", key.recordValue)
+        .limit(LEGACY_HOLDER_LOOKUP_LIMIT)
+        .get()
+    )
+  );
+  const ids = new Set<string>();
+  for (const page of pages) {
+    for (const doc of page.docs) {
+      if (doc.id !== uid) ids.add(doc.id);
+    }
+  }
+  return [...ids];
+}
+
 export type AdultIdentityClaim = {
   /** Queue the ownership writes; call after every read of the transaction. */
   apply(transaction: Transaction): void;
@@ -183,10 +223,17 @@ export async function planAdultIdentityClaim(
     (key) => !nextIds.has(adultIdentityOwnerDocId(key))
   );
   const allKeys = [...nextKeys, ...releasedKeys];
-  const snapshots =
-    allKeys.length > 0
-      ? await transaction.getAll(...allKeys.map((key) => ownerRef(db, key)))
-      : [];
+  // Not a transactional read (FND-AUTHX-10); re-run on every retry.
+  const legacyHolderIds = await findLegacyAdultIdentityHolderIds(db, nextKeys, uid);
+  const refs = [
+    ...allKeys.map((key) => ownerRef(db, key)),
+    ...legacyHolderIds.map((id) =>
+      db.collection(PRIVATE_VERIFICATIONS_COLLECTION).doc(id)
+    ),
+  ];
+  const read = refs.length > 0 ? await transaction.getAll(...refs) : [];
+  const snapshots = read.slice(0, allKeys.length);
+  const legacyRecords = read.slice(allKeys.length);
   const ownerOf = (index: number): string | null =>
     snapshots[index].exists ? nonEmpty(snapshots[index].get("userId")) : null;
 
@@ -206,16 +253,17 @@ export async function planAdultIdentityClaim(
         );
       if (stillHeld) throw identityConflict(key.kind);
     }
-    // Records written before ownership documents existed.
-    const legacy = await transaction.get(
-      db
-        .collection(PRIVATE_VERIFICATIONS_COLLECTION)
-        .where(key.recordField, "==", key.recordValue)
-        .limit(2)
+    // Records written before ownership documents existed: found by the
+    // query above, decided by what the record says in THIS transaction.
+    const heldByLegacyRecord = legacyRecords.some(
+      (record) =>
+        record.exists &&
+        record.id !== uid &&
+        adultIdentityKeysOf(record.data()).some(
+          (held) => held.kind === key.kind && held.hash === key.hash
+        )
     );
-    if (legacy.docs.some((doc) => doc.id !== uid)) {
-      throw identityConflict(key.kind);
-    }
+    if (heldByLegacyRecord) throw identityConflict(key.kind);
   }
 
   return {

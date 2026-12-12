@@ -2,8 +2,10 @@
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { createHash } from "node:crypto";
 import { HttpsError } from "firebase-functions/v2/https";
+import * as logger from "firebase-functions/logger";
 
-import { loadCampusLifeZoneEnforced } from "../campusLifeZoneActivation";
+import { isRestrictedAccountData } from "../accountStatePolicy";
+import { intersectCampusLifeZones } from "../campusLifeZoneEligibility";
 import { Candidate, checkGroupConstraints, groupCommonDateKeys } from "./matching";
 import { normalizeLegacyMeetingStatus } from "./legacyDepositStatus";
 import { notifyBlindMeeting } from "./notifications";
@@ -18,8 +20,10 @@ import {
 import {
   ApplicationDoc,
   appendSystemMessage,
+  blindMeetingCampusLifeZones,
   buildPublicProfile,
   db,
+  deletePublicProfilesOfCancelledMeeting,
   loadCandidate,
   loadOpenApplicationsForDates,
   loadMeeting,
@@ -31,6 +35,7 @@ import {
   PARTICIPANT_STATUS_TO_APP,
   asStrArray,
   formatDateKey,
+  isVacatedSeatServerStatus,
   kstDayOf,
 } from "./types";
 
@@ -77,8 +82,7 @@ function assignParty(
   unit: PartyUnit,
   vacancies: Vacancy[],
   roster: Map<string, Candidate>,
-  alcoholFree: boolean,
-  campusLifeZoneEnforced: boolean
+  alcoholFree: boolean
 ): { assignments: Map<string, Candidate>; commonDates: string[] } | null {
   if (unit.members.length > vacancies.length) return null;
   const available = [...vacancies];
@@ -99,10 +103,41 @@ function assignParty(
   // applies once all six seats are known. Each replacement takes a seat of
   // its own gender, so the balance cannot drift in between.
   const expectedSize = members.length === 6 ? 6 : undefined;
-  if (checkGroupConstraints(members, commonDates[0], alcoholFree, expectedSize, campusLifeZoneEnforced).length > 0) {
+  // The campus-life-zone constraint is part of checkGroupConstraints and has
+  // no switch (owner decision 2026-12-12).
+  if (checkGroupConstraints(members, commonDates[0], alcoholFree, expectedSize).length > 0) {
     return null;
   }
   return { assignments, commonDates };
+}
+
+/**
+ * Commit-time campus-life-zone check of a replacement fill, on `users`
+ * documents read in the same transaction. True only when
+ *  - every newcomer has a `users` document that is not restricted, and
+ *  - everybody who will hold a seat (the members who stay — a seat that is
+ *    still vacated is nobody — plus the newcomers) has at least one valid
+ *    zone, and all of them share one.
+ * A missing document, a missing / non-canonical zone or an empty intersection
+ * refuses the fill. No flag, no config document.
+ */
+export function finalRosterSharesCampusLifeZone(params: {
+  users: readonly { id: string; exists: boolean; data(): Record<string, unknown> | undefined }[];
+  newcomerIds: ReadonlySet<string>;
+  vacatedSeatIds: ReadonlySet<string>;
+}): boolean {
+  const zoneLists: string[][] = [];
+  for (const snap of params.users) {
+    const newcomer = params.newcomerIds.has(snap.id);
+    if (!newcomer && params.vacatedSeatIds.has(snap.id)) continue;
+    if (!snap.exists) return false;
+    const user = snap.data() ?? {};
+    if (newcomer && isRestrictedAccountData(user)) return false;
+    const zones = blindMeetingCampusLifeZones(user);
+    if (zones.length === 0) return false;
+    zoneLists.push(zones);
+  }
+  return zoneLists.length > 0 && intersectCampusLifeZones(zoneLists).length > 0;
 }
 
 /** A participant leaves the group room immediately; no heart refund is issued. */
@@ -210,13 +245,12 @@ export async function fillBlindMeetingVacancies(meetingId: string): Promise<numb
   if (applications.length === 0) return 0;
   const candidateRows = await Promise.all(applications.map(async (app) => [app.userId, await loadCandidate(app.userId, policy, Date.now(), app.appliedAtMs, app.partyId, app.partyMemberIds)] as const));
   const candidateMap = new Map(candidateRows.filter((row): row is readonly [string, Candidate] => row[1] != null));
-  const enforced = await loadCampusLifeZoneEnforced(db(), { unknownAs: "enforced" });
   let remaining = [...vacancies];
   let nextRoster = new Map(roster);
   const selections = new Map<string, Candidate>();
   let commonDates = futureCommonDates([...nextRoster.values()]);
   for (const unit of partyUnits(applications, candidateMap)) {
-    const assignment = assignParty(unit, remaining, nextRoster, meeting.isAlcoholFree, enforced);
+    const assignment = assignParty(unit, remaining, nextRoster, meeting.isAlcoholFree);
     if (assignment == null) continue;
     assignment.assignments.forEach((candidate, departedUid) => selections.set(departedUid, candidate));
     nextRoster = new Map(nextRoster);
@@ -227,27 +261,66 @@ export async function fillBlindMeetingVacancies(meetingId: string): Promise<numb
   }
   if (selections.size === 0) return 0;
   const profiles = await Promise.all([...selections.values()].map((candidate) => buildPublicProfile(candidate.userId)));
+  // FND-BLINDX-2: no query inside the transaction (a query takes a range
+  // lock on the seat collection; concurrent fills / leaves then exhaust their
+  // retries). The seats are known before it: every seat document read above
+  // plus the roster. They are re-read BY ID in the one tx.getAll below. A
+  // seat that could have appeared in between belongs to a member a concurrent
+  // fill added, and that changes `participantIds`, which aborts this plan.
+  const seatIds = [...new Set([...participantSnap.docs.map((doc) => doc.id), ...meeting.participantIds])];
+  // Owner decision 2026-12-12: the transaction that seats a newcomer re-reads
+  // the `users` documents of everybody who will sit in the meeting and checks
+  // the common campus life zone again (the plan above used data read earlier).
+  const zoneUserIds = [...new Set([
+    ...meeting.participantIds.filter((uid) => !selections.has(uid)),
+    ...[...selections.values()].map((candidate) => candidate.userId),
+  ])];
   const committed = await db().runTransaction(async (tx) => {
     const meetingRef = db().collection(BLIND_MEETING_COLLECTIONS.meetings).doc(meetingId);
     const roomRef = db().collection("chat_rooms").doc(meeting.groupChatId!);
-    const departedIds = [...selections.keys()];
-    const [freshMeeting, roomSnap, openSeats, ...records] = await Promise.all([
-      tx.get(meetingRef),
-      tx.get(roomRef),
-      // Seats still waiting for a replacement at commit time: another leave may
-      // have opened one, or another fill closed one, after this plan was made.
-      tx.get(meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).where("replacementSearchActive", "==", true)),
-      ...departedIds.map((uid) => tx.get(meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).doc(uid))),
-      ...[...selections.values()].map((candidate) => tx.get(db().collection(BLIND_MEETING_COLLECTIONS.applications).doc(candidate.userId))),
-    ]);
-    const departed = records.slice(0, departedIds.length);
-    const apps = records.slice(departedIds.length);
+    const seatsRef = meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants);
+    const selected = [...selections.values()];
+    const [freshMeeting, roomSnap, ...records] = await tx.getAll(
+      meetingRef,
+      roomRef,
+      ...seatIds.map((uid) => seatsRef.doc(uid)),
+      ...selected.map((candidate) => db().collection(BLIND_MEETING_COLLECTIONS.applications).doc(candidate.userId)),
+      ...zoneUserIds.map((uid) => db().collection("users").doc(uid)),
+    );
+    const seats = records.slice(0, seatIds.length);
+    const apps = records.slice(seatIds.length, seatIds.length + selected.length);
+    const users = records.slice(seatIds.length + selected.length);
+    const departed = seats.filter((snap) => selections.has(snap.id));
+    // Seats still waiting for a replacement at commit time: another leave may
+    // have opened one, or another fill closed one, after this plan was made.
+    const openSeats = { docs: seats.filter((snap) => snap.data()?.replacementSearchActive === true) };
     if (
       !freshMeeting.exists ||
       !roomSnap.exists ||
+      departed.length !== selections.size ||
       departed.some((snap) => snap.data()?.serverStatus !== "cancelled" || snap.data()?.replacementSearchActive !== true) ||
+      // A newcomer must not already hold a seat here (no double assignment),
+      // and its application must still be open.
+      selected.some((candidate) => seats.some((snap) => snap.id === candidate.userId && snap.exists)) ||
       apps.some((snap) => snap.data()?.open !== true)
     ) {
+      return false;
+    }
+    if (
+      !finalRosterSharesCampusLifeZone({
+        users,
+        newcomerIds: new Set(selected.map((candidate) => candidate.userId)),
+        vacatedSeatIds: new Set(
+          seats
+            .filter((snap) => snap.exists && isVacatedSeatServerStatus(snap.data()?.serverStatus ?? snap.data()?.status))
+            .map((snap) => snap.id)
+        ),
+      })
+    ) {
+      logger.info("blindMeeting replacement fill refused at commit: no common campus life zone", {
+        code: "blindMeetingZoneRecheckFailed",
+        meetingId,
+      });
       return false;
     }
     const data = freshMeeting.data() ?? {};
@@ -382,7 +455,10 @@ export async function cancelReplacementFailedMeeting(meetingId: string): Promise
   // Everything is decided inside the transaction: the search may have been
   // completed by a concurrent fill (the other tick, or leaveBlindMeeting)
   // after the processor's query, and the confirmed roster may have changed.
+  const knownSeatIds = (await meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).get()).docs.map((doc) => doc.id);
+  let cancelled = false;
   const remaining = await firestore.runTransaction(async (tx) => {
+    cancelled = false;
     const meetingSnap = await tx.get(meetingRef);
     if (!meetingSnap.exists) return [] as string[];
     const meetingData = meetingSnap.data() ?? {};
@@ -394,14 +470,25 @@ export async function cancelReplacementFailedMeeting(meetingId: string): Promise
     // The deadline cancels a meeting only for a seat that is actually still
     // open. If concurrent fills closed every seat but left the flag on, the
     // meeting goes ahead and only the flag is cleared.
-    const openSeats = await tx.get(meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).where("replacementSearchActive", "==", true));
+    //
+    // FND-BLINDX-2: the seats are re-read BY ID (one tx.getAll), never
+    // queried inside the transaction: the ids listed before it plus the
+    // roster of the meeting document just read. Every seat that can be
+    // `confirmed` or waiting for a replacement is in the roster.
+    const seatsRef = meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants);
+    const seatIds = [...new Set([...knownSeatIds, ...asStrArray(meetingData.participantIds)])];
+    const seats = seatIds.length > 0 ? await tx.getAll(...seatIds.map((uid) => seatsRef.doc(uid))) : [];
+    const openSeats = { docs: seats.filter((doc) => doc.data()?.replacementSearchActive === true) };
     if (!openSeats.docs.some((doc) => doc.data()?.serverStatus === "cancelled")) {
       tx.set(meetingRef, { replacementSearchActive: false, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       return [] as string[];
     }
-    const confirmed = await tx.get(meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).where("serverStatus", "==", "confirmed"));
-    const remaining = confirmed.docs.map((doc) => doc.id);
-    const reads = await Promise.all(remaining.flatMap((uid) => [tx.get(firestore.collection("users").doc(uid)), tx.get(firestore.collection("heartTransactions").doc(createHash("sha256").update(`blind_meeting_replacement_cancel:${meetingId}:${uid}`).digest("hex")))]));
+    const remaining = seats.filter((doc) => doc.data()?.serverStatus === "confirmed").map((doc) => doc.id);
+    // users + refund-ledger documents, pairwise, in one read.
+    const reads = remaining.length > 0
+      ? await tx.getAll(...remaining.flatMap((uid) => [firestore.collection("users").doc(uid), firestore.collection("heartTransactions").doc(createHash("sha256").update(`blind_meeting_replacement_cancel:${meetingId}:${uid}`).digest("hex"))]))
+      : [];
+    cancelled = true;
     tx.set(meetingRef, { status: "cancelled", serverStatus: "cancelled", replacementSearchActive: false, cancelledAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     tx.set(firestore.collection("chat_rooms").doc(String(meetingSnap.data()?.groupChatId ?? "")), { participantIds: [], writable: false, status: "archived", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     remaining.forEach((uid, index) => {
@@ -416,5 +503,13 @@ export async function cancelReplacementFailedMeeting(meetingId: string): Promise
     });
     return remaining;
   });
+  if (cancelled) {
+    // FND-BLINDX-7: the meeting is cancelled; its profile snapshots go too.
+    try {
+      await deletePublicProfilesOfCancelledMeeting(meetingId);
+    } catch (error) {
+      logger.error("blindMeeting cancelled-meeting profile purge failed", { meetingId, error });
+    }
+  }
   if (remaining.length > 0) await notifyBlindMeeting({ userIds: remaining, meetingId, kind: "cancelled", bodyOverride: "대타를 찾지 못해 미팅이 취소되었어요. 하트 30개를 돌려드렸어요.", dedupeSuffix: "replacement_timeout" });
 }

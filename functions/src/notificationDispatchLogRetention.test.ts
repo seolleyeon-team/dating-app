@@ -193,3 +193,47 @@ test("FND-SCHED2-3: the deletion module finds records by uid (two array-contains
   );
   assert.deepEqual(callers, ["avatarCleanup.ts"]);
 });
+
+test("FND-BLINDX-8: a blind-meeting dispatch key carries a digest instead of uids, is exact, and names the old key only as a lookup", () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { blindMeetingPushDispatch } = require("./blindMeeting/notifications") as typeof import("./blindMeeting/notifications");
+  const base = { scope: "blind_meeting_push" as const, kind: "cancelled", id: "meeting0000000000001" };
+  const one = blindMeetingPushDispatch({ ...base, userIds: ["uidB", "uidA"], dedupeSuffix: "uidGone" });
+  assert.match(one.key, /^blind_meeting_push_cancelled_meeting0000000000001_r[0-9a-f]{32}$/);
+  assert.ok(!/uidA|uidB|uidGone/.test(one.key));
+  // A function of exactly the old key's inputs.
+  assert.equal(one.key, blindMeetingPushDispatch({ ...base, userIds: ["uidA", "uidB"], dedupeSuffix: "uidGone" }).key);
+  const others = [
+    blindMeetingPushDispatch({ ...base, userIds: ["uidA"], dedupeSuffix: "uidGone" }),
+    blindMeetingPushDispatch({ ...base, userIds: ["uidA", "uidB"] }),
+    blindMeetingPushDispatch({ ...base, userIds: ["uidA", "uidB"], dedupeSuffix: "uidOther" }),
+    // "a-b" + no suffix vs "a" + suffix "b": the old joined key could not tell some of these apart.
+    blindMeetingPushDispatch({ ...base, userIds: ["uidA"], dedupeSuffix: "uidB" }),
+    blindMeetingPushDispatch({ ...base, kind: "checkin", userIds: ["uidA", "uidB"], dedupeSuffix: "uidGone" }),
+    blindMeetingPushDispatch({ ...base, id: "meeting0000000000002", userIds: ["uidA", "uidB"], dedupeSuffix: "uidGone" }),
+    blindMeetingPushDispatch({ ...base, scope: "blind_meeting_party_push", userIds: ["uidA", "uidB"], dedupeSuffix: "uidGone" }),
+  ].map((d) => d.key);
+  assert.equal(new Set([one.key, ...others]).size, others.length + 1);
+
+  const oldKey = "blind_meeting_push_cancelled_meeting0000000000001_uidA-uidB_uidGone";
+  assert.deepEqual(one.options, {
+    anonymousRecipients: true,
+    legacyKeys: [oldKey, redactedDispatchLogId(oldKey)],
+    checkRedactedAlias: false,
+  });
+  // The stored record: a count, no uid.
+  const record = buildDispatchLogRecord({
+    key: one.key, type: "blind_meeting_cancelled", userIds: ["uidA", "uidB"], nowMs: 1_800_000_000_000,
+    options: { ...one.options, meetingId: base.id, relatedUserIds: ["uidGone"] },
+  });
+  assert.deepEqual(Object.keys(record).sort(), ["createdAt", "expireAt", "key", "meetingId", "recipientCount", "type", "userIds"]);
+  assert.deepEqual([record.userIds, record.recipientCount], [[], 2]);
+  assert.ok(!/uidA|uidB|uidGone/.test(JSON.stringify({ ...record, createdAt: null, expireAt: null })));
+
+  // No blind-meeting push is recorded any other way.
+  const source = read("blindMeeting/notifications.ts");
+  assert.equal([...source.matchAll(/await sendPushOnce\(/g)].length, 2);
+  assert.equal([...source.matchAll(/blindMeetingPushDispatch\(\{/g)].length, 2);
+  assert.doesNotMatch(source, /userIds\.slice\(\)\.sort\(\)\.join\("-"\),\s*params\.dedupeSuffix,\s*\]\),\s*\{ checkRedactedAlias/);
+});
+

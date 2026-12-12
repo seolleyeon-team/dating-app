@@ -2,9 +2,10 @@
  * FND-sanction-4/5, FND-ZONE-9 — the ownership transactions under concurrent
  * callers (2, 10 and 25), on the real handlers and the real Firestore engine:
  *
- *   - completeStudentEmailLink        (claimStudentEmailBinding, "confirmed")
- *   - claimStudentEmailBinding        ("pending" reservation)
- *   - completePrimaryStudentEmailAuth (primary e-mail sign-in completion)
+ *   - completePrimaryStudentEmailAuth (the ONLY e-mail completion since the
+ *     legacy issuance / completion were removed, FND-SAFE-4): new mailbox,
+ *     returning owner, and a mailbox that still carries a leftover legacy
+ *     reservation
  *   - respondTeamMeetingRequest       (team-request accept)
  *
  * Two different things are asserted and reported separately:
@@ -37,16 +38,14 @@ if (getApps().length === 0) {
   initializeApp({ projectId: process.env.GCLOUD_PROJECT ?? "demo-authx-contention" });
 }
 
-import { createCompleteStudentEmailLinkFunction } from "./emailLinkCompletion";
 import {
   CURRENT_TERMS_VERSION,
+  REQUIRED_TERMS_DOCUMENT_IDS,
   createCompletePrimaryStudentEmailAuthFunction,
+  createSendPrimaryStudentEmailLinkFunction,
 } from "./primaryEmailAuth";
-import {
-  claimStudentEmailBinding,
-  findLegacyStudentEmailHolderIds,
-  studentEmailBindingId,
-} from "./studentEmailBinding";
+import { STUDENT_VERIFICATION_MAX_PER_MINUTE } from "./studentVerificationEmail";
+import { studentEmailBindingId } from "./studentEmailBinding";
 import {
   createRespondTeamMeetingRequestFunction,
   createTeamMeetingRequestFunction,
@@ -71,6 +70,13 @@ type Tally = {
   ms: number;
 };
 const TYPED_REFUSALS = new Set(["already-exists", "failed-precondition", "permission-denied"]);
+/**
+ * FND-AUTHX-12: the one contention outcome a same-mailbox completion may
+ * have - the handler's typed, retryable `aborted` (detail
+ * `completion_contended`). A raw engine error (code 10) is tallied as "10"
+ * and is never accepted.
+ */
+const SERIALISED = "aborted:completion_contended";
 
 async function runConcurrently(label: string, n: number, calls: Array<() => Promise<unknown>>): Promise<Tally> {
   const started = Date.now();
@@ -82,7 +88,11 @@ async function runConcurrently(label: string, n: number, calls: Array<() => Prom
       continue;
     }
     const error = result.reason as { code?: unknown; message?: unknown };
-    const code = String(error?.code ?? "no-code");
+    const detail = (error as { details?: { detail?: unknown } })?.details?.detail;
+    const code =
+      error instanceof HttpsError && error.code === "aborted" && typeof detail === "string"
+        ? `aborted:${detail}`
+        : String(error?.code ?? "no-code");
     const typed = error instanceof HttpsError && TYPED_REFUSALS.has(code);
     const bucket = typed ? tally.refused : tally.contention;
     bucket[code] = (bucket[code] ?? 0) + 1;
@@ -104,7 +114,6 @@ const fakeAuth = {
     return `custom-token-for-${uid}`;
   },
 } as unknown as Auth;
-const completeLegacy = createCompleteStudentEmailLinkFunction(db, fakeAuth) as unknown as Runnable;
 const completePrimary = createCompletePrimaryStudentEmailAuthFunction(db, fakeAuth) as unknown as Runnable;
 
 const holdersOf = async (email: string) =>
@@ -113,33 +122,6 @@ const bindingOwner = async (email: string) =>
   (await db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).get()).get("appUserId") as
     | string
     | undefined;
-
-/** A legacy completion: account `kakaoUserId` proves `email` with its own token. */
-async function prepareLegacyCompletion(email: string): Promise<{ uid: string; call: () => Promise<unknown> }> {
-  const uid = fresh("kakao");
-  const authUid = fresh("mailuid");
-  const token = fresh("ltok");
-  emailByAuthUid[authUid] = email;
-  const now = Date.now();
-  await Promise.all([
-    db.collection("users").doc(uid).set({ kakaoUserId: uid, nickname: uid, status: "active", isActive: true }),
-    db.collection("emailLinkTokens").doc(token).set({
-      email,
-      kakaoUserId: uid,
-      createdAt: Timestamp.fromMillis(now),
-      expiresAt: Timestamp.fromMillis(now + 30 * 60 * 1000),
-    }),
-  ]);
-  return {
-    uid,
-    call: () =>
-      completeLegacy.run({
-        data: { token },
-        auth: { uid: authUid, token: { email, email_verified: true } },
-        rawRequest: {},
-      } as never),
-  };
-}
 
 /** A primary completion: a Firebase-verified session for `email` with its own token. */
 async function preparePrimaryCompletion(email: string): Promise<{ authUid: string; call: () => Promise<unknown> }> {
@@ -168,60 +150,6 @@ async function preparePrimaryCompletion(email: string): Promise<{ authUid: strin
 }
 
 for (const n of LEVELS) {
-  test(`T1 legacy completion, ONE mailbox, ${n} accounts: exactly one owner, the rest refused by type`, async () => {
-    const email = freshMailbox();
-    const prepared = await Promise.all(Array.from({ length: n }, () => prepareLegacyCompletion(email)));
-    const tally = await runConcurrently("legacy-completion same-mailbox", n, prepared.map((p) => p.call));
-    // Invariant (P0-1).
-    const holders = await holdersOf(email);
-    assert.equal(holders.length, 1, "one account holds the mailbox");
-    assert.equal(await bindingOwner(email), holders[0]);
-    assert.equal(tally.ok.length, 1);
-    // Contention.
-    assert.deepEqual(tally.contention, {});
-    assert.deepEqual(tally.refused, n > 1 ? { "already-exists": n - 1 } : {});
-  });
-
-  test(`T2 legacy completion, ${n} DIFFERENT mailboxes: all succeed`, async () => {
-    const emails = Array.from({ length: n }, () => freshMailbox());
-    const prepared = await Promise.all(emails.map((email) => prepareLegacyCompletion(email)));
-    const tally = await runConcurrently("legacy-completion distinct-mailboxes", n, prepared.map((p) => p.call));
-    assert.deepEqual(tally.contention, {});
-    assert.equal(tally.ok.length, n);
-    for (let i = 0; i < n; i += 1) assert.deepEqual(await holdersOf(emails[i]), [prepared[i].uid]);
-  });
-
-  test(`T3 pending reservation, ONE mailbox, ${n} accounts: exactly one holder`, async () => {
-    const email = freshMailbox();
-    const uids = Array.from({ length: n }, () => fresh("reserver"));
-    await Promise.all(
-      uids.map((uid) => db.collection("users").doc(uid).set({ kakaoUserId: uid, status: "active", isActive: true }))
-    );
-    const expiresAt = Timestamp.fromMillis(Date.now() + 30 * 60 * 1000);
-    const tally = await runConcurrently(
-      "pending-reservation same-mailbox",
-      n,
-      uids.map((uid) => async () => {
-        const legacyCandidateIds = await findLegacyStudentEmailHolderIds(db, email);
-        const decision = await db.runTransaction((transaction) =>
-          claimStudentEmailBinding(db, transaction, {
-            appUserId: uid,
-            email,
-            mode: "pending",
-            legacyCandidateIds,
-            expiresAt,
-          })
-        );
-        if (!decision.ok) throw new HttpsError("already-exists", decision.reason);
-        return uid;
-      })
-    );
-    assert.equal(tally.ok.length, 1);
-    assert.equal(await bindingOwner(email), tally.ok[0]);
-    assert.deepEqual(tally.contention, {});
-    assert.deepEqual(tally.refused, n > 1 ? { "already-exists": n - 1 } : {});
-  });
-
   test(`T4 primary completion, ONE mailbox, ${n} verified sessions: one account, every session signs into it`, async () => {
     const email = freshMailbox();
     const prepared = await Promise.all(Array.from({ length: n }, () => preparePrimaryCompletion(email)));
@@ -237,10 +165,11 @@ for (const n of LEVELS) {
     // Contention. Every one of these transactions writes the SAME binding
     // document, so they are serialised by the engine whatever the code reads;
     // no query is involved any more. Up to 10 at once none may fail. At 25 the
-    // emulator's lock wait can run out for some (ABORTED, nothing written):
-    // that is the only failure allowed, and the same link must then work.
+    // emulator's lock wait can run out for some (nothing written): the
+    // handler's typed retryable refusal is the only failure allowed - never a
+    // raw engine error - and the same link must then work.
     if (n <= 10) assert.deepEqual(tally.contention, {});
-    assert.deepEqual(Object.keys(tally.contention).filter((code) => code !== "10"), []);
+    assert.deepEqual(Object.keys(tally.contention).filter((code) => code !== SERIALISED), []);
     assert.equal(tally.ok.length + tally.contended.length, n);
     for (const index of tally.contended) {
       const retried = (await prepared[index].call()) as { appUserId: string; isNewUser: boolean };
@@ -251,6 +180,74 @@ for (const n of LEVELS) {
     assert.equal(await bindingOwner(email), holders[0]);
   });
 
+  test(`T4b primary completion, ONE mailbox with a RETURNING owner, ${n} verified sessions: nobody gets a second account`, async () => {
+    const email = freshMailbox();
+    const owner = fresh("owner");
+    await Promise.all([
+      db.collection("users").doc(owner).set({
+        appUserId: owner,
+        studentEmail: email,
+        isStudentVerified: true,
+        status: "active",
+        isActive: true,
+      }),
+      db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).set({
+        appUserId: owner,
+        emailHash: studentEmailBindingId(email),
+        status: "confirmed",
+      }),
+    ]);
+    const prepared = await Promise.all(Array.from({ length: n }, () => preparePrimaryCompletion(email)));
+    const tally = await runConcurrently("primary-completion returning-owner", n, prepared.map((p) => p.call));
+    assert.deepEqual(tally.refused, {});
+    assert.deepEqual(Object.keys(tally.contention).filter((code) => code !== SERIALISED), []);
+    assert.equal(tally.ok.length + tally.contended.length, n);
+    for (const value of tally.ok) {
+      assert.equal((value as { appUserId: string }).appUserId, owner);
+      assert.equal((value as { isNewUser: boolean }).isNewUser, false);
+    }
+    for (const index of tally.contended) {
+      assert.equal(((await prepared[index].call()) as { appUserId: string }).appUserId, owner);
+    }
+    assert.deepEqual(await holdersOf(email), [owner]);
+    assert.equal(await bindingOwner(email), owner);
+    for (const p of prepared) {
+      assert.equal((await db.collection("users").doc(p.authUid).get()).exists, false, "no shell for a session uid");
+    }
+  });
+
+  test(`T4c primary completion, ONE mailbox under a LEFTOVER legacy reservation, ${n} verified sessions: one account, the reserver gets nothing`, async () => {
+    const email = freshMailbox();
+    const reserver = fresh("reserver");
+    await Promise.all([
+      db.collection("users").doc(reserver).set({ kakaoUserId: reserver, status: "active", isActive: true }),
+      db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).set({
+        appUserId: reserver,
+        emailHash: studentEmailBindingId(email),
+        status: "pending",
+        expiresAt: Timestamp.fromMillis(Date.now() + 30 * 60 * 1000),
+      }),
+    ]);
+    const prepared = await Promise.all(Array.from({ length: n }, () => preparePrimaryCompletion(email)));
+    const tally = await runConcurrently("primary-completion leftover-reservation", n, prepared.map((p) => p.call));
+    const holders = await holdersOf(email);
+    assert.equal(holders.length, 1, "one account holds the mailbox");
+    assert.notEqual(holders[0], reserver);
+    assert.equal(await bindingOwner(email), holders[0]);
+    assert.deepEqual(tally.refused, {});
+    assert.deepEqual(Object.keys(tally.contention).filter((code) => code !== SERIALISED), []);
+    for (const value of tally.ok) assert.equal((value as { appUserId: string }).appUserId, holders[0]);
+    for (const index of tally.contended) {
+      assert.equal(((await prepared[index].call()) as { appUserId: string }).appUserId, holders[0]);
+    }
+    const reserverDoc = (await db.collection("users").doc(reserver).get()).data() ?? {};
+    assert.notEqual(reserverDoc.isStudentVerified, true);
+    assert.equal(reserverDoc.studentEmail, undefined);
+    const binding = (await db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).get()).data() ?? {};
+    assert.equal(binding.status, "confirmed");
+    assert.equal("expiresAt" in binding, false);
+  });
+
   test(`T5 primary completion, ${n} DIFFERENT mailboxes: ${n} accounts`, async () => {
     const emails = Array.from({ length: n }, () => freshMailbox());
     const prepared = await Promise.all(emails.map((email) => preparePrimaryCompletion(email)));
@@ -258,6 +255,105 @@ for (const n of LEVELS) {
     assert.deepEqual(tally.contention, {});
     assert.equal(tally.ok.length, n);
     for (let i = 0; i < n; i += 1) assert.deepEqual(await holdersOf(emails[i]), [prepared[i].authUid]);
+  });
+}
+
+// ---- sign-in mail request (same-mailbox reservation) -------------------------
+//
+// FND-AUTHX-12: what serialises requests for ONE mailbox is the rate document
+// of that mailbox and the reservation document of the request id, both read
+// and written by id in one transaction. The legacy issuance (which reserved
+// the BINDING for an account) is gone, so a mail request can no longer take a
+// mailbox away from anybody: it writes no binding and no account.
+
+// Like the mail provider, the stub treats its idempotency key as one
+// delivery however often it is presented.
+const deliveryKeys = new Set<string>();
+const sendPrimary = createSendPrimaryStudentEmailLinkFunction({
+  db,
+  secrets: [],
+  requireSender: () => ({ from: "noreply@example.test" }),
+  readApiKey: () => "test-resend-key",
+  generateActionLink: async () => "https://example.test/action-link",
+  deliverEmail: async ({ requestId }) => {
+    deliveryKeys.add(requestId);
+    return "stub-message";
+  },
+}) as unknown as Runnable;
+const sendCall = (email: string, requestId: string) => () =>
+  sendPrimary.run({
+    data: {
+      email,
+      requestId,
+      termsAcceptance: { version: CURRENT_TERMS_VERSION, acceptedDocumentIds: [...REQUIRED_TERMS_DOCUMENT_IDS] },
+    },
+    rawRequest: {},
+  } as never);
+const tokensOf = async (email: string) =>
+  (await db.collection("emailLinkTokens").where("email", "==", email).get()).size;
+/** Outcomes of a mail request that are the handler's own decision. */
+const SEND_TYPED = new Set(["resource-exhausted", "aborted"]);
+async function runSends(label: string, n: number, calls: Array<() => Promise<unknown>>) {
+  const started = Date.now();
+  const settled = await Promise.allSettled(calls.map((call) => call()));
+  const accepted = settled.filter((r) => r.status === "fulfilled").map((r) => (r as PromiseFulfilledResult<unknown>).value);
+  const refused: Record<string, number> = {};
+  const raw: Record<string, number> = {};
+  for (const result of settled) {
+    if (result.status === "fulfilled") continue;
+    const error = result.reason as { code?: unknown };
+    const code = String(error?.code ?? "no-code");
+    const bucket = error instanceof HttpsError && SEND_TYPED.has(code) ? refused : raw;
+    bucket[code] = (bucket[code] ?? 0) + 1;
+  }
+  console.log(
+    `CONTENTION ${label} n=${n} ok=${accepted.length} refused=${JSON.stringify(refused)} ` +
+      `contention=${JSON.stringify(raw)} ms=${Date.now() - started}`
+  );
+  return { accepted: accepted as Array<{ accepted: boolean; duplicate: boolean }>, refused, raw };
+}
+
+for (const n of LEVELS) {
+  test(`T8 mail request, ONE mailbox, ${n} different request ids at once: the per-mailbox limit holds exactly, no binding, no account`, async () => {
+    const email = freshMailbox();
+    const before = deliveryKeys.size;
+    const outcome = await runSends(
+      "mail-request same-mailbox",
+      n,
+      Array.from({ length: n }, () => sendCall(email, fresh("preq").padEnd(16, "0")))
+    );
+    assert.deepEqual(outcome.raw, {}, "no raw engine error reaches a caller");
+    const fresh_ = outcome.accepted.filter((value) => value.accepted && !value.duplicate).length;
+    assert.equal(fresh_, Math.min(n, STUDENT_VERIFICATION_MAX_PER_MINUTE));
+    assert.equal(outcome.accepted.length, fresh_);
+    assert.deepEqual(Object.keys(outcome.refused), n > STUDENT_VERIFICATION_MAX_PER_MINUTE ? ["resource-exhausted"] : []);
+    // One token and one delivery per accepted request; nothing for a refused one.
+    assert.equal(await tokensOf(email), fresh_);
+    assert.equal(deliveryKeys.size - before, fresh_);
+    // A mail request reserves nothing: the mailbox is still nobody's.
+    assert.equal(await bindingOwner(email), undefined);
+    assert.deepEqual(await holdersOf(email), []);
+  });
+
+  test(`T9 mail request, ONE mailbox, ONE request id sent ${n} times at once: one token, one delivery`, async () => {
+    const email = freshMailbox();
+    const requestId = fresh("preq").padEnd(16, "0");
+    const before = deliveryKeys.size;
+    const outcome = await runSends(
+      "mail-request same-request",
+      n,
+      Array.from({ length: n }, () => sendCall(email, requestId))
+    );
+    assert.deepEqual(outcome.raw, {}, "no raw engine error reaches a caller");
+    assert.equal(outcome.accepted.filter((value) => !value.duplicate).length, 1, "exactly one call sends");
+    // The others either see the finished send (duplicate) or are told to
+    // retry while it is being prepared; neither sends a second mail.
+    assert.deepEqual(Object.keys(outcome.refused).filter((code) => code !== "aborted"), []);
+    assert.equal(await tokensOf(email), 1);
+    assert.equal(deliveryKeys.size - before, 1);
+    // The same request again, afterwards: the finished send, no new mail.
+    assert.deepEqual(await sendCall(email, requestId)(), { accepted: true, duplicate: true });
+    assert.equal(deliveryKeys.size - before, 1);
   });
 }
 

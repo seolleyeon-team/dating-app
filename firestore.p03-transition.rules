@@ -15,24 +15,21 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isYonseiEmail(email) {
-      return email != null && email.matches('^.+@yonsei\\.ac\\.kr$');
-    }
-
     // -----------------------------------------------------------------------
-    // Email-link token exchange (app stores Firestore token, web reads token)
+    // Email-link request tokens (server writes, the app reads its own by id)
     // -----------------------------------------------------------------------
-    // A token document is NOT proof of identity. It only carries the
-    // (kakaoUserId, email) pair from the server to the verification web page.
-    // Cloud Functions writes this document with the Admin SDK immediately
-    // before sending the Firebase action link. Client writes are deliberately
-    // denied so this endpoint cannot be abused as a mail relay or token forge.
+    // A token document is NOT proof of identity and grants nothing in these
+    // rules. sendPrimaryStudentEmailLink writes it with the Admin SDK right
+    // before sending the Firebase action link; completePrimaryStudentEmailAuth
+    // (server) is the only thing that consumes it. Client writes are denied so
+    // this endpoint cannot be abused as a mail relay or token forge.
     match /emailLinkTokens/{token} {
       allow create: if false;
 
-      // The verification page is unauthenticated when the email link opens it,
-      // so it has to read the document it was handed. The document id is a
-      // UUIDv4 that only ever travels inside the email link.
+      // The app is not signed in yet when the e-mail link opens it and needs
+      // the address the link was sent to in order to call
+      // signInWithEmailLink. The document id is a UUIDv4 that only ever
+      // travels inside that e-mail.
       allow get: if true;
       allow list: if false;
 
@@ -490,85 +487,16 @@ service cloud.firestore {
       return isSelf(kakaoUserId);
     }
 
-    // True when the caller holds a *verified* Yonsei mailbox. Used as the trust
-    // anchor for student verification: the only thing that may set
-    // isStudentVerified is a session Firebase itself proved owns the mailbox.
-    function hasVerifiedYonseiEmail() {
-      return request.auth != null &&
-          request.auth.token.email is string &&
-          request.auth.token.email_verified == true &&
-          isYonseiEmail(request.auth.token.email);
-    }
-
-    function writesOwnStudentEmail(data) {
-      return data.studentEmail is string &&
-          data.studentEmail.lower() == request.auth.token.email.lower();
-    }
-
-    // A mailbox may be bound to a user document once. Rebinding is the profile
-    // takeover primitive: isUserDocOwner() derives ownership from studentEmail,
-    // so whoever can rewrite that field inherits the account.
-    function studentEmailIsUnboundOrMine(existing) {
-      return !existing.keys().hasAny(['studentEmail']) ||
-          existing.studentEmail == null ||
-          existing.studentEmail == "" ||
-          existing.studentEmail.lower() == request.auth.token.email.lower();
-    }
-
-    // P0-1: a verified mailbox proves WHO the caller is, not WHICH account they
-    // may verify. The target is bound by the emailLinkTokens document that
-    // sendStudentVerificationEmail writes with the Admin SDK for the Kakao
-    // session that asked for the mail: {email, kakaoUserId: <that session's
-    // uid>, expiresAt}. Clients can never create or edit that document, so a
-    // mailbox can only verify the account that requested its link. Primary-auth
-    // tokens carry no kakaoUserId and therefore never satisfy this.
-    function emailLinkTokenBindsCallerTo(kakaoUserId, tokenId) {
-      return tokenId is string &&
-          tokenId.matches('^[A-Za-z0-9_-]{1,128}$') &&
-          exists(/databases/$(database)/documents/emailLinkTokens/$(tokenId)) &&
-          emailLinkTokenDataBindsCallerTo(
-            get(/databases/$(database)/documents/emailLinkTokens/$(tokenId)).data,
-            kakaoUserId
-          );
-    }
-
-    function emailLinkTokenDataBindsCallerTo(tokenData, kakaoUserId) {
-      return tokenData.get('kakaoUserId', null) is string &&
-          tokenData.kakaoUserId == kakaoUserId &&
-          tokenData.get('email', null) is string &&
-          tokenData.email.lower() == request.auth.token.email.lower() &&
-          tokenData.get('expiresAt', null) is timestamp &&
-          tokenData.expiresAt > request.time;
-    }
-
-    // P0-1 uniqueness: one mailbox ↔ one account. Rules cannot decide that
-    // across documents, so the server decides it atomically when
-    // sendStudentVerificationEmail reserves studentEmailBindings/{sha256(email)}
-    // for the requesting account (same transaction as the token). The hosted
-    // page's direct write is honoured only when that reservation names the
-    // target document; a mailbox already bound elsewhere never passes.
-    function studentEmailBindingPath() {
-      return /databases/$(database)/documents/studentEmailBindings/$(hashing.sha256(request.auth.token.email.lower()).toHexString().lower());
-    }
-
-    function studentEmailBindingNamesTarget(kakaoUserId) {
-      return exists(studentEmailBindingPath()) &&
-          get(studentEmailBindingPath()).data.get('appUserId', null) == kakaoUserId;
-    }
-
+    // FND-SAFE-4 / FND-AUTHX-11 (2026-12-12): no rule derives anything from a
+    // verified e-mail claim any more. The hosted verification page used to
+    // stamp studentEmail / isStudentVerified onto users/{id} through these
+    // rules, and an e-mail-link session whose address matched a document's
+    // studentEmail was treated as that document's owner. Both skipped the
+    // server completion (completePrimaryStudentEmailAuth), which is where the
+    // sanction / report / block carry-over of a mailbox is applied. The owner
+    // of users/{id} is the session whose uid is that id — nothing else.
     function isUserDocOwner(kakaoUserId) {
-      return request.auth != null &&
-          (
-            request.auth.uid == kakaoUserId ||
-            (
-              request.auth.token.email is string &&
-              request.auth.token.email_verified == true &&
-              isYonseiEmail(request.auth.token.email) &&
-              resource.data.studentEmail is string &&
-              isYonseiEmail(resource.data.studentEmail) &&
-              request.auth.token.email == resource.data.studentEmail
-            )
-          );
+      return request.auth != null && request.auth.uid == kakaoUserId;
     }
 
     function isStorageSourcePath(value) {
@@ -1007,10 +935,11 @@ service cloud.firestore {
           request.resource.data.senderId == request.auth.uid;
     }
 
-    // P0-2 (2026-10 audit): room-level unread state. The per-message
-    // `readBy` receipt model is RETIRED (pre-launch closure, 2026-10-25):
-    // clients neither create nor update that field, and a text message is
-    // never rewritten after creation. The server increments
+    // P0-2 (2026-10 audit): room-level unread state is the ONLY read contract.
+    // The per-message `readBy` receipt model is retired and, since NEW-18
+    // (2026-12-12), refused: no rule lets a client create a message carrying
+    // `readBy` or touch that field on an existing message, and a text message
+    // is never rewritten after creation. The server increments
     // chat_rooms.unreadCounts.{uid} once per message a participant did not
     // send; a participant may only (a) reset its OWN counter to 0 and (b)
     // stamp its OWN lastReadAt with the server time, in one update that
@@ -1056,15 +985,10 @@ service cloud.firestore {
             'placeLng',
             'placeThumbnailUrl',
             'status',
-            'readBy',
             'updatedAt',
             'isEdited',
             'editedAt'
           ]) &&
-          // TRANSITIONAL (NEW-18): an old build rewrites readBy to its own uid
-          // when it edits a promise card; nothing else is tolerated.
-          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['readBy']) ||
-            request.resource.data.readBy == [request.auth.uid]) &&
           request.resource.data.senderId == resource.data.senderId &&
           request.resource.data.type is string &&
           request.resource.data.type.matches('promise_.*');
@@ -1121,29 +1045,12 @@ service cloud.firestore {
             blindRoomData(roomId).writable == true);
     }
 
-    // TRANSITIONAL — retire with backlog NEW-18 once the readBy-free client is
-    // the published build. An installed OLD build (tester / Play reviewer)
-    // still sends `readBy: [own uid]` on the messages it creates and appends
-    // its own uid as a receipt when it opens a room. The unread model ignores
-    // the field entirely; these two helpers tolerate exactly those two legacy
-    // shapes and nothing else (no other field, no other uid, no replacement),
-    // so the old build keeps working without reopening message mutation.
-    function legacyReadByOnCreateTolerated() {
-      return !request.resource.data.keys().hasAny(['readBy']) ||
-          request.resource.data.readBy == [request.auth.uid];
-    }
-
-    function legacyOwnReceiptAppend() {
-      let before = resource.data;
-      let after = request.resource.data;
-      return after.diff(before).affectedKeys().hasOnly(['readBy', 'updatedAt']) &&
-          after.readBy is list &&
-          after.readBy == before.get('readBy', []).concat([request.auth.uid]);
-    }
-
+    // The only message update a client may perform is the promise-card
+    // lifecycle. (NEW-18: the legacy "append my uid to readBy" receipt update
+    // is gone with the rest of the per-message read model.)
     function canUpdateChatMessage(roomId) {
       return isExistingChatRoomParticipant(roomId) &&
-          (legacyOwnReceiptAppend() || onlyPromiseMessageLifecycleUpdate());
+          onlyPromiseMessageLifecycleUpdate();
     }
 
     // -----------------------------------------------------------------------
@@ -1470,43 +1377,13 @@ service cloud.firestore {
       // app session writes or requires users/{uid} with the Admin SDK first —
       // createFirebaseCustomToken builds the Kakao shell (since 2026-05),
       // completePrimaryStudentEmailAuth writes buildPrimaryAuthNewUserShell in
-      // the transaction that binds the mailbox, completeStudentEmailLink and
-      // playReviewSignIn refuse when the document is missing. Every released
-      // client that still calls upsertKakaoUser reads the document first and
-      // sends an UPDATE when it exists, which it always does. The email-link
-      // session only ever needs the UPDATE branch below.
+      // the transaction that binds the mailbox, and playReviewSignIn refuses
+      // when the document is missing.
       allow create: if false;
 
       allow update: if onboardingAvatarPhotoFieldsUnchanged() &&
         reviewAuthorityFieldsUnchanged() && (
           (
-            // Student verification write, performed by the email-link session
-            // (public/index.html, or the in-app link handler). The mailbox must
-            // be Firebase-verified, must be the one being written, and must not
-            // already belong to someone else.
-            hasVerifiedYonseiEmail() &&
-            writesOwnStudentEmail(request.resource.data) &&
-            studentEmailIsUnboundOrMine(resource.data) &&
-            request.resource.data.isStudentVerified == true &&
-            // P0-1: the server-issued token must name THIS document and THIS
-            // mailbox; the identity field may not be repointed on the way.
-            emailLinkTokenBindsCallerTo(
-              kakaoUserId,
-              request.resource.data.get('studentEmailLinkToken', null)
-            ) &&
-            studentEmailBindingNamesTarget(kakaoUserId) &&
-            usersDocKakaoIdOk(request.resource.data, kakaoUserId) &&
-            // affectedKeys (not changedKeys): newly added fields must also be
-            // constrained — changedKeys ignores keys that did not exist before.
-request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'kakaoUserId',
-              'isStudentVerified',
-              'studentEmail',
-              'studentEmailLinkToken',
-              'studentVerifiedAt',
-              'verifiedAt'
-            ])
-          ) || (
             isUserDocOwner(kakaoUserId) &&
             resource.data.isStudentVerified == true &&
             request.resource.data.isStudentVerified == true &&
@@ -1574,8 +1451,10 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         campusLifeZonesUpdateOk() &&
         // NEW-24: the state is on this very document, so the gate reads
         // nothing else. A suspended / banned / deletion-pending account can
-        // no longer edit its profile (what other users see) or verify a
-        // mailbox; it keeps its personal-data choices.
+        // no longer edit its profile (what other users see); it keeps its
+        // personal-data choices. (Student verification is never a client
+        // write: studentEmail / isStudentVerified / studentVerifiedAt are in
+        // no allowlist above.)
         (isPlayReviewSession() || accountDataIsActive(resource.data) ||
           restrictedAccountOwnDocUpdateOnly());
 
@@ -1966,8 +1845,7 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         'senderId', 'text', 'type', 'promiseId',
         'dateTime', 'place', 'placeCategory',
         'placeId', 'placeAddress', 'placeLat', 'placeLng', 'placeThumbnailUrl',
-        'status', 'isEdited', 'editedAt', 'createdAt', 'updatedAt',
-        'readBy'
+        'status', 'isEdited', 'editedAt', 'createdAt', 'updatedAt'
       ];
     }
 
@@ -1976,8 +1854,7 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         'senderId', 'text', 'type', 'promiseId',
         'dateTime', 'place', 'placeCategory',
         'placeId', 'placeAddress', 'placeLat', 'placeLng', 'placeThumbnailUrl',
-        'status', 'createdAt', 'updatedAt',
-        'readBy'
+        'status', 'createdAt', 'updatedAt'
       ];
     }
 
@@ -2124,11 +2001,10 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           isAdultVerifiedCaller() &&
           request.resource.data.type != 'text' &&
           isClientCreatableChatMessage(roomId) &&
-          // P0-2: the accounting marker is written only by the server. The
-          // retired receipt field is tolerated only as `[own uid]` from an
-          // installed old build (transitional, NEW-18) and is ignored.
-          !request.resource.data.keys().hasAny(['unreadAccountedAt', 'unreadBackfilled']) &&
-          legacyReadByOnCreateTolerated() &&
+          // P0-2: the accounting marker is written only by the server.
+          // NEW-18: a message that carries the retired per-message receipt
+          // field (`readBy`) in any shape is refused.
+          !request.resource.data.keys().hasAny(['unreadAccountedAt', 'unreadBackfilled', 'readBy']) &&
           isValidClientSupportMessage(roomId) &&
           (
             !request.resource.data.keys().hasAny(['type']) ||
@@ -2827,23 +2703,36 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     }
 
     // Blocks are written only by the server (reportAndBlockUser,
-    // syncContactBlocks). A block must exist in both directions, and a client
-    // can only ever write its own side, so client writes are denied here.
-    // Reads stay open to the owner for defensive filtering in the feed.
+    // syncContactBlocks, the block carry-over of a re-registered account). A
+    // block exists in both directions and every server check reads both.
     //
-    // NEW-24: removing one's own block edge re-opens contact, so it is a
-    // contact write. A suspended / banned / deletion-pending account cannot
-    // remove its edges (they are also what the safety lifecycle carries over
-    // when the account withdraws).
+    // G11 / AUD-05: a block edge is a server-internal fact. The owner can read
+    // ONLY the edges the owner chose (`ownerVisible: true`, written by
+    // reportAndBlockUser on the reporter's side and by nothing else). Every
+    // other edge is unreadable, whatever its `source`:
+    //   - a contact match would say that a phone number is registered and
+    //     which account it belongs to;
+    //   - the reverse edge of a report would name the reporter;
+    //   - an edge carried over to a re-registered account would say that the
+    //     blocked person came back, and name the new account.
+    // A get of a hidden edge and a get of a missing edge are refused alike,
+    // and a list must carry `where('ownerVisible', '==', true)`, so no read
+    // tells the three apart from "no edge". The server applies every edge
+    // itself (matching, chat, invitations, the daily batch, and the removal
+    // from the recommendation documents that already exist).
+    //
+    // No client write of any kind: the released client never removed an edge,
+    // and removing only one's own direction left the reverse edge behind,
+    // which neither the account-deletion clean-up nor the block carry-over
+    // looks for (both start from the account's own edges) - a reported person
+    // could drop the block by deleting its own direction before withdrawing.
     match /blocks/{viewerUid} {
-      allow read: if isSelf(viewerUid);
-      allow create, update: if false;
-      allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent();
+      allow read, write: if false;
 
       match /targets/{targetUid} {
-        allow read: if isSelf(viewerUid);
-        allow create, update: if false;
-        allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent();
+        allow get, list: if isSelf(viewerUid) &&
+          resource.data.ownerVisible == true;
+        allow create, update, delete: if false;
       }
     }
 

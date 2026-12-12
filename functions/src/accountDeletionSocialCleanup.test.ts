@@ -223,6 +223,45 @@ test("event team removal transfers leader and marks empty teams purge_pending", 
   assert.ok(patch.purgeAfter instanceof Date);
 });
 
+test("FND-BLINDX-9: the 30-day period of an emptied team starts once; a later pass keeps the stored deadline", () => {
+  const emptied = planEventTeamMemberRemoval({
+    uid: "bob",
+    teamSetupId: "team1",
+    // Already emptied by alice's deletion; bob is still listed as a pending invitee.
+    data: { leaderUserId: "", acceptedUserIds: [], pendingInviteeIds: ["bob"], status: "purge_pending" },
+  });
+  assert.equal(emptied.empty, true);
+  const deadline = new Date("2026-12-20T00:00:00Z");
+  for (const stored of [
+    deadline,
+    { toDate: () => deadline },
+    deadline.toISOString(),
+  ]) {
+    for (const marker of [{ status: "purge_pending" }, { status: "empty" }, { lifecycleStatus: "purge_pending" }]) {
+      const patch = buildEventTeamCleanupPatch(emptied, { ...marker, purgeAfter: stored });
+      assert.equal("purgeAfter" in patch, false, "the deadline is not restarted");
+      assert.equal("emptyReason" in patch, false);
+      assert.equal(patch.lifecycleStatus, "purge_pending");
+      assert.deepEqual(patch.pendingInviteeIds, []);
+    }
+  }
+  // The first emptying, and an emptied team without a readable deadline, get one.
+  const before = Date.now();
+  for (const current of [
+    null,
+    { status: "forming", purgeAfter: deadline },
+    { status: "purge_pending" },
+    { status: "purge_pending", purgeAfter: "not a date" },
+    { status: "purge_pending", purgeAfter: null },
+  ]) {
+    const patch = buildEventTeamCleanupPatch(emptied, current);
+    assert.ok(patch.purgeAfter instanceof Date, JSON.stringify(current));
+    const days = ((patch.purgeAfter as Date).getTime() - before) / 86_400_000;
+    assert.ok(days > 29.99 && days < 30.01);
+    assert.equal(patch.emptyReason, "account_deletion_last_member");
+  }
+});
+
 test("empty event team purge gate", () => {
   const now = new Date("2026-07-30T00:00:00Z");
   assert.equal(
@@ -481,6 +520,38 @@ test("P1-5: a group room is NOT closed for the remaining members; the departing 
   assert.equal(info.bob.nickname, "밥");
   assert.equal(info.carol.nickname, "캐럴");
   assert.deepEqual(room.accountDeletedUserIds, ["alice"]);
+});
+
+test("FND-BLINDX-1: detaching a uid that is no longer a member removes its participantInfo key instead of re-creating a placeholder; a missing room is not created", async () => {
+  const db: Db = new Map();
+  db.set("chat_rooms/group_2", {
+    type: "group",
+    roomType: "blind_meeting_group",
+    status: "active",
+    // The meeting lifecycle already released alice's seat.
+    participantIds: ["bob", "carol", "dave", "erin", "frank"],
+    participantInfo: { bob: { nickname: "밥", avatarUrl: "" } },
+  });
+  const firestore = new FakeFirestore(db) as unknown as import("firebase-admin/firestore").Firestore;
+  for (let run = 0; run < 2; run += 1) {
+    await applySocialCleanupOperation(firestore, "alice", { kind: "detachGroupChatMember", id: "group_2" });
+    const room = db.get("chat_rooms/group_2") ?? {};
+    const info = room.participantInfo as Record<string, Record<string, unknown>>;
+    assert.equal("alice" in info, false, `run ${run}: no placeholder for a non-member`);
+    assert.equal(info.bob.nickname, "밥");
+    assert.deepEqual(room.participantIds, ["bob", "carol", "dave", "erin", "frank"]);
+    assert.deepEqual(room.accountDeletedUserIds, ["alice"]);
+  }
+  // A stale entry an older run left behind is cleared by the next one.
+  db.set("chat_rooms/group_2", {
+    ...(db.get("chat_rooms/group_2") ?? {}),
+    participantInfo: { bob: { nickname: "밥", avatarUrl: "" }, alice: { nickname: DELETED_USER_DISPLAY_NAME, avatarUrl: null, accountDeleted: true } },
+  });
+  await applySocialCleanupOperation(firestore, "alice", { kind: "detachGroupChatMember", id: "group_2" });
+  assert.equal("alice" in ((db.get("chat_rooms/group_2") ?? {}).participantInfo as Record<string, unknown>), false);
+
+  await applySocialCleanupOperation(firestore, "alice", { kind: "detachGroupChatMember", id: "gone_room" });
+  assert.equal(db.has("chat_rooms/gone_room"), false, "a deleted room is never re-created by the cleanup");
 });
 
 test("P1-5: the planner closes two-person rooms and detaches from group rooms; both get message anonymisation", () => {

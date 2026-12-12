@@ -46,6 +46,7 @@ import {
   purgeEmptyEventTeamIfDue,
   purgeEmptyEventTeams,
   shouldPurgeEmptyEventTeam,
+  applyEventTeamMemberRemoval,
 } from "./accountDeletionEventTeamCleanup";
 import type { CleanupOperation } from "./avatarCleanup";
 import { SCHEDULER_CHECKPOINT_COLLECTION } from "./goodbyeAutoCompleteSweep";
@@ -340,6 +341,35 @@ test("A6 nothing is purged before purgeAfter, on legal hold, or after the team c
   assert.equal((await boundary.get()).get("status"), "purged");
   assert.equal((await teams.doc("held").get()).get("status"), "purge_pending");
   assert.equal((await teams.doc("no_purge_after").get()).get("status"), "empty");
+});
+
+test("A6c FND-BLINDX-9: a second removal on an already-emptied team does not restart its 30-day period", async () => {
+  await resetTeams();
+  const team = db.collection("eventTeamSetups").doc("emptied_twice");
+  await team.set({ leaderUserId: "last_member", acceptedUserIds: ["last_member"], pendingInviteeIds: ["invitee_1"], status: "forming" });
+
+  // The last member's deletion empties the team: the period starts.
+  await applyEventTeamMemberRemoval(db, "last_member", team.id);
+  const first = (await team.get()).data() ?? {};
+  assert.deepEqual([first.status, first.lifecycleStatus, first.acceptedUserIds], ["purge_pending", "purge_pending", []]);
+  const startedMs = (first.purgeAfter as Timestamp).toMillis();
+  const days = (startedMs - Date.now()) / 86_400_000;
+  assert.ok(days > 29.9 && days < 30.1);
+
+  // Days later (the stored deadline is moved back to make "later" visible),
+  // the pending invitee's deletion and a retried cleanup pass over the team.
+  const stored = Timestamp.fromMillis(startedMs - 20 * 86_400_000);
+  await team.update({ purgeAfter: stored });
+  await applyEventTeamMemberRemoval(db, "invitee_1", team.id);
+  await applyEventTeamMemberRemoval(db, "last_member", team.id);
+  const after = (await team.get()).data() ?? {};
+  assert.equal((after.purgeAfter as Timestamp).toMillis(), stored.toMillis(), "the deadline is the first one");
+  assert.deepEqual([after.status, after.pendingInviteeIds, after.acceptedUserIds], ["purge_pending", [], []]);
+
+  // It is purged on that first deadline, not 30 days after the last pass.
+  const result = await purgeEmptyEventTeams(db, { now: new Date(stored.toMillis()) });
+  assert.equal(result.purged, 1);
+  assert.equal((await team.get()).get("status"), "purged");
 });
 
 test("A6b FND-SCHED2-4: a team marked purge_pending that has an accepted member is never purged (scan, dry run, fresh read)", async () => {

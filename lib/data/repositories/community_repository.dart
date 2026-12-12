@@ -48,6 +48,18 @@ abstract class CommunityRepository {
   /// 게시글 상세 조회 (신고해서 숨긴 글이면 null)
   Future<PostModel?> fetchPostDetail(String postId);
 
+  /// Whether the post may still be shown, pushed by the server.
+  ///
+  /// Emits `true` while the post document is readable and `false` — once,
+  /// then the stream ends — when it is deleted, taken down, missing or its
+  /// read is refused. The two causes are indistinguishable on purpose; the
+  /// caller shows the ordinary "deleted post" state for both.
+  ///
+  /// The detail screen keeps this open for as long as it shows the post:
+  /// the security rules do not re-evaluate what a screen already loaded, so
+  /// this is what makes the screen drop the post and its comments.
+  Stream<bool> watchPostAvailable(String postId);
+
   /// 본인 게시글 삭제 (서버 callable, 비공개 매핑으로 소유 확인)
   Future<void> softDeletePost({required String postId});
 
@@ -68,6 +80,10 @@ abstract class CommunityRepository {
   });
 
   /// 댓글 목록 조회 (신고해서 숨긴 댓글은 빠진다)
+  ///
+  /// Throws [CommunityPostUnavailableException] when the post the comments
+  /// belong to is deleted, taken down or missing (the rules refuse every
+  /// comment read under such a post).
   Future<List<CommunityCommentModel>> fetchComments(String postId);
 
   /// 본인 댓글 삭제 (서버 callable)
@@ -98,6 +114,15 @@ abstract class CommunityRepository {
     required String commentId,
     required String userId,
   });
+}
+
+/// The post is deleted, taken down or missing. Deliberately carries nothing
+/// else: a deletion by the author and a takedown look the same to a reader.
+class CommunityPostUnavailableException implements Exception {
+  const CommunityPostUnavailableException();
+
+  @override
+  String toString() => 'CommunityPostUnavailableException';
 }
 
 class CommunityCommentModel {

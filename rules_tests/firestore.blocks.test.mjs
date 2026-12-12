@@ -17,15 +17,18 @@ import {
   getDoc,
   getDocs,
   collection,
+  collectionGroup,
+  query,
   setDoc,
+  updateDoc,
+  where,
 } from "firebase/firestore";
 
 const ALICE = "kakao_alice";
 const BOB = "kakao_bob";
 
-// NEW-24: removing a block edge reads the caller's account state, so every principal of this file
-// is an account in good standing. Denials below are then the rule under test,
-// not a missing users document.
+// Every principal of this file is an account in good standing, so a denial
+// below is the rule under test, not a missing users document.
 async function withClearedDb(seed) {
   return clearDb(async (db) => {
     for (const uid of [ALICE, BOB]) await seedActiveUser(db, uid);
@@ -42,21 +45,6 @@ test.after(async () => {
 
 function blockRef(db, ownerUid, targetUid) {
   return doc(db, "blocks", ownerUid, "targets", targetUid);
-}
-
-async function seedMutualBlock(db) {
-  await setDoc(blockRef(db, ALICE, BOB), {
-    fromUserId: ALICE,
-    toUserId: BOB,
-    reason: "user_report",
-    source: "report",
-  });
-  await setDoc(blockRef(db, BOB, ALICE), {
-    fromUserId: BOB,
-    toUserId: ALICE,
-    reason: "user_report",
-    source: "report_mutual",
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -98,41 +86,107 @@ test("an unauthenticated client cannot write blocks", async () => {
   );
 });
 
-test("server-written mutual blocks are readable by each owner only", async () => {
-  await withClearedDb(seedMutualBlock);
+// ---------------------------------------------------------------------------
+// G11 / AUD-05: the owner reads only the edges the owner chose
+// ---------------------------------------------------------------------------
 
+const CAROL = "kakao_carol";
+const DAVE = "kakao_dave";
+const ERIN = "kakao_erin";
+
+/**
+ * ALICE's edges, one of every kind the server writes:
+ *   BOB    reported by ALICE                         -> ownerVisible
+ *   CAROL  a contact match                           -> hidden
+ *   DAVE   reported ALICE (reverse edge of a report) -> hidden
+ *   ERIN   a block carried over to ERIN's new account: the shape
+ *          safety/blockCarryover.ts writes (source copied, no marker) -> hidden
+ */
+async function seedEveryEdgeKind(db) {
+  await setDoc(blockRef(db, ALICE, BOB), {
+    fromUserId: ALICE, toUserId: BOB, reason: "user_report", source: "report", ownerVisible: true,
+  });
+  await setDoc(blockRef(db, BOB, ALICE), {
+    fromUserId: BOB, toUserId: ALICE, reason: "user_report", source: "report_mutual",
+  });
+  await setDoc(blockRef(db, ALICE, CAROL), {
+    fromUserId: ALICE, toUserId: CAROL, reason: "contact_block", source: "contacts",
+  });
+  await setDoc(blockRef(db, ALICE, DAVE), {
+    fromUserId: ALICE, toUserId: DAVE, reason: "user_report", source: "report_mutual",
+  });
+  await setDoc(blockRef(db, ALICE, ERIN), {
+    fromUserId: ALICE, toUserId: ERIN, reason: "user_report", source: "report",
+    dataPartition: "production", reviewFixture: false,
+  });
+}
+
+const visibleEdges = (db, uid) =>
+  query(collection(db, "blocks", uid, "targets"), where("ownerVisible", "==", true));
+
+test("G11: the current client's list returns only the edges the owner chose", async () => {
+  await withClearedDb(seedEveryEdgeKind);
+  const alice = await kakaoSession(ALICE);
+
+  const own = await assertSucceeds(getDocs(visibleEdges(alice, ALICE)));
+  assert.deepEqual(own.docs.map((entry) => entry.id), [BOB]);
+  await assertSucceeds(getDoc(blockRef(alice, ALICE, BOB)));
+
+  // The reported side has no edge it chose: the list is empty, not refused.
+  const bob = await kakaoSession(BOB);
+  const reported = await assertSucceeds(getDocs(visibleEdges(bob, BOB)));
+  assert.equal(reported.size, 0);
+});
+
+test("G11: a contact match, the reverse edge of a report and a carried-over block are unreadable", async () => {
+  await withClearedDb(seedEveryEdgeKind);
+  const alice = await kakaoSession(ALICE);
+
+  // The list every earlier build sent, and every filter that is not the
+  // contract: refused as a whole.
+  await assertFails(getDocs(collection(alice, "blocks", ALICE, "targets")));
+  await assertFails(getDocs(query(
+    collection(alice, "blocks", ALICE, "targets"),
+    where("source", "in", ["report", "report_mutual", "block"]),
+  )));
+  await assertFails(getDocs(query(collection(alice, "blocks", ALICE, "targets"), where("source", "==", "contacts"))));
+  await assertFails(getDocs(query(collection(alice, "blocks", ALICE, "targets"), where("ownerVisible", "==", false))));
+  await assertFails(getDocs(query(collection(alice, "blocks", ALICE, "targets"), where("toUserId", "==", CAROL))));
+  await assertFails(getDocs(query(collectionGroup(alice, "targets"), where("fromUserId", "==", ALICE))));
+
+  // A hidden edge and a missing edge answer alike: no existence oracle.
+  await assertFails(getDoc(blockRef(alice, ALICE, CAROL)));
+  await assertFails(getDoc(blockRef(alice, ALICE, DAVE)));
+  await assertFails(getDoc(blockRef(alice, ALICE, ERIN)));
+  await assertFails(getDoc(blockRef(alice, ALICE, "kakao_nobody")));
+
+  // The parent document and other people's edges.
+  await assertFails(getDoc(doc(alice, "blocks", ALICE)));
+  await assertFails(getDoc(blockRef(alice, BOB, ALICE)));
+  await assertFails(getDocs(visibleEdges(alice, BOB)));
+  const guest = await anon();
+  await assertFails(getDocs(visibleEdges(guest, ALICE)));
+});
+
+test("G11: no client removes or rewrites a block edge, its own included", async () => {
+  await withClearedDb(seedEveryEdgeKind);
   const alice = await kakaoSession(ALICE);
   const bob = await kakaoSession(BOB);
 
-  const aliceSide = await assertSucceeds(
-    getDocs(collection(alice, "blocks", ALICE, "targets"))
-  );
-  assert.deepEqual(
-    aliceSide.docs.map((entry) => entry.id),
-    [BOB]
-  );
-
-  // The reverse edge exists, so Bob's feed filter also excludes Alice.
-  const bobSide = await assertSucceeds(
-    getDocs(collection(bob, "blocks", BOB, "targets"))
-  );
-  assert.deepEqual(
-    bobSide.docs.map((entry) => entry.id),
-    [ALICE]
-  );
-
-  await assertFails(getDoc(blockRef(alice, BOB, ALICE)));
-
-  const guest = await anon();
-  await assertFails(getDocs(collection(guest, "blocks", ALICE, "targets")));
-});
-
-test("an owner can still unblock their own side", async () => {
-  await withClearedDb(seedMutualBlock);
-  const alice = await kakaoSession(ALICE);
-
-  await assertSucceeds(deleteDoc(blockRef(alice, ALICE, BOB)));
+  // Removing one direction left the reverse edge behind, which neither the
+  // account-deletion clean-up nor the carry-over looks for.
+  await assertFails(deleteDoc(blockRef(alice, ALICE, BOB)));
+  await assertFails(deleteDoc(blockRef(bob, BOB, ALICE)));
+  await assertFails(deleteDoc(blockRef(alice, ALICE, CAROL)));
+  await assertFails(deleteDoc(blockRef(alice, ALICE, "kakao_nobody")));
   await assertFails(deleteDoc(blockRef(alice, BOB, ALICE)));
+  await assertFails(deleteDoc(doc(alice, "blocks", ALICE)));
+
+  // A client cannot mark an edge as its own either.
+  await assertFails(updateDoc(blockRef(alice, ALICE, CAROL), { ownerVisible: true }));
+  await assertFails(setDoc(blockRef(alice, ALICE, "kakao_nobody"), {
+    fromUserId: ALICE, toUserId: "kakao_nobody", source: "report", ownerVisible: true,
+  }));
 });
 
 // ---------------------------------------------------------------------------

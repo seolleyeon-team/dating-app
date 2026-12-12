@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 
+import * as indexModule from "./index";
 import {
-  buildKakaoUserShell,
   readSafePhotoUrl,
   verifiedYonseiEmailFromAuthToken,
 } from "./index";
@@ -76,19 +78,16 @@ test("email fallback requires verified Yonsei auth email", () => {
   );
 });
 
-test("Kakao custom token bootstrap creates only a minimal user shell", () => {
-  const shell = buildKakaoUserShell("4705828086");
-
-  assert.equal(shell.kakaoUserId, "4705828086");
-  assert.equal(shell.profileImageUrl, "");
-  assert.equal(shell.profileImageMode, "avatar");
-  assert.ok(Object.prototype.hasOwnProperty.call(shell, "createdAt"));
-  assert.ok(Object.prototype.hasOwnProperty.call(shell, "lastLoginAt"));
-  assert.deepEqual(Object.keys(shell).sort(), [
-    "createdAt",
-    "kakaoUserId",
-    "lastLoginAt",
-    "profileImageMode",
-    "profileImageUrl",
-  ]);
+test("FND-MOD-12: the Kakao custom-token bridge and its user-shell writer are gone", () => {
+  // The bridge minted a session for any Kakao uid and wrote users/{kakaoUserId}
+  // when none existed: the uid of a withdrawn or sanctioned account came back
+  // as an active account past the re-registration guard. No client calls it.
+  const index = indexModule as Record<string, unknown>;
+  assert.equal("createFirebaseCustomToken" in index, false);
+  assert.equal("buildKakaoUserShell" in index, false);
+  const source = readFileSync(resolve(__dirname, "../src/index.ts"), "utf8");
+  assert.doesNotMatch(source, /export const createFirebaseCustomToken\b/);
+  assert.doesNotMatch(source, /function buildKakaoUserShell\b/);
+  // No callable mints a custom token from a Kakao access token any more.
+  assert.doesNotMatch(source, /createCustomToken\([^)]*kakao/i);
 });

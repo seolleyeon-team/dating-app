@@ -17,6 +17,8 @@ import '../services/friend_invite_service.dart';
 import '../services/navigation_service.dart';
 import '../services/storage_service.dart';
 import '../services/push_notification_service.dart';
+import '../features/account_sanction/models/account_sanction.dart';
+import '../features/account_sanction/services/sign_in_refusal_memory.dart';
 import '../features/auth/utils/email_link_continue_url.dart';
 import '../features/event/models/event_team_route_args.dart';
 import '../features/profile/widgets/friend_invite_confirmation_sheet.dart';
@@ -798,11 +800,53 @@ class AuthProvider with ChangeNotifier {
       debugPrint(
         'Email link sign-in failed: ${PrivacyLogUtils.errorSummary(e)}',
       );
+      // A refused sign-in must reach the user even when no verification
+      // screen is on top to show it: the server answers a refusal once per
+      // completion and does not issue the appeal ticket again for it.
+      await _surfaceRefusedSignIn(e);
     } finally {
       _isLoading = false;
       _emailLinkHandling = false;
       notifyListeners();
     }
+  }
+
+  /// Shows a sign-in the server refused for the account state
+  /// (`failed-precondition`, `detail: rejoin_restricted`) on the sanction
+  /// screen. Anything else is not handled here.
+  ///
+  /// The refusal and its single-use appeal ticket travel as an in-memory
+  /// route argument only: never logged, stored or put in a route name. The
+  /// verification screen receives the same error object when it is open;
+  /// [SignInRefusalMemory.claimPresentation] lets exactly one of the two
+  /// show it.
+  Future<void> _surfaceRefusedSignIn(Object error) async {
+    final refusal = SanctionSignInRefusal.fromError(error);
+    if (refusal == null &&
+        !SanctionSignInRefusal.isRefusalWithoutDetails(error)) {
+      return;
+    }
+    // `signInWithEmailLink()` left a temporary session attached; a refused
+    // sign-in keeps no session.
+    try {
+      await _authService.clearTemporaryEmailLinkSession();
+    } catch (_) {
+      // The notice below does not depend on it.
+    }
+    if (_disposed) return;
+    final navigator = NavigationService.navigatorKey.currentState;
+    if (navigator == null) return;
+    if (!SignInRefusalMemory.claimPresentation(error)) return;
+    if (refusal != null) SignInRefusalMemory.remember(refusal);
+    navigator.pushNamedAndRemoveUntil(
+      RouteNames.accountSanction,
+      (route) => false,
+      arguments: refusal != null
+          ? AccountSanctionRouteArgs.refusedSignIn(refusal)
+          : AccountSanctionRouteArgs.refusedWithoutDetails(
+              refusal: SignInRefusalMemory.held(DateTime.now()),
+            ),
+    );
   }
 
   @override
@@ -1263,6 +1307,9 @@ class AuthProvider with ChangeNotifier {
 
     // A login supersedes any launch-time resolution still in flight.
     _supersedeBootstrap();
+    // Signed in: whatever an earlier refused attempt left in memory (its
+    // notice, its appeal ticket) is dropped.
+    SignInRefusalMemory.clear();
     _appUserId = completion.appUserId;
     _firebaseUid = uid;
     _isAuthenticated = true;
@@ -1295,6 +1342,28 @@ class AuthProvider with ChangeNotifier {
         '${PrivacyLogUtils.errorSummary(e)}',
       );
     }
+    notifyListeners();
+  }
+
+  /// The own users document changed under the live session: a sanction was
+  /// applied, changed or lifted while the app is in use (the document
+  /// listener of `AccountSanctionMonitor` reports it).
+  ///
+  /// Only the setup rung is re-resolved, from the document that was just
+  /// delivered. Deliberately NO token refresh: the server revokes the
+  /// refresh tokens of a sanctioned account, and forcing a refresh here
+  /// would end the session the user still needs to withdraw or change
+  /// privacy settings.
+  void applyOwnAccountDocument(Map<String, dynamic>? userDoc) {
+    if (_disposed || !_isAuthenticated || userDoc == null) return;
+    final sanctioned = AccountSanctionNotice.fromUserDocument(userDoc) != null;
+    final wasSanctioned = _setupState == AccountSetupState.accountSanctioned;
+    if (sanctioned == wasSanctioned) return;
+    _setupState = resolveAccountSetupState(
+      hasFirebaseSession: true,
+      userDoc: userDoc,
+      adultVerificationDisabled: AdultVerificationService.isTemporarilyDisabled,
+    );
     notifyListeners();
   }
 

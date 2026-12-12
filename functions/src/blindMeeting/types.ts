@@ -435,6 +435,27 @@ export function hasVacatedSeat(status: ParticipantStatus): boolean {
   return VACATED_SEAT_STATUSES.includes(status);
 }
 
+/** The same test on a seat document's raw `serverStatus`. */
+export function isVacatedSeatServerStatus(value: unknown): boolean {
+  const status = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return (
+    status === "canceled" ||
+    (VACATED_SEAT_STATUSES as readonly string[]).includes(status)
+  );
+}
+
+/**
+ * FND-BLINDX-10: a client-supplied meeting id is used as ONE document id
+ * (`blindMeetings/{id}` and the paths under it). Meeting ids are Firestore
+ * auto ids; anything else — a `/` above all, which would address a nested
+ * path — is not a meeting id.
+ */
+export const BLIND_MEETING_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function isBlindMeetingId(value: unknown): value is string {
+  return typeof value === "string" && BLIND_MEETING_ID_PATTERN.test(value);
+}
+
 // -----------------------------------------------------------------------------
 // 파싱 헬퍼
 // -----------------------------------------------------------------------------

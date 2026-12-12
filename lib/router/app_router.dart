@@ -1,6 +1,7 @@
 import 'package:seolleyeon/shared/utils/privacy_log_utils.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+
 import 'route_names.dart';
 
 // Splash & Auth (/login = 연세 이메일 primary 로그인, /kakao-auth 는 legacy alias)
@@ -9,6 +10,7 @@ import '../features/auth/screens/adult_verification_gate_screen.dart';
 import '../features/auth/screens/kakao_friend_connection_screen.dart';
 import '../features/auth/screens/student_verification_screen.dart';
 import '../features/auth/screens/play_review_access_screen.dart';
+import '../features/account_sanction/models/account_sanction.dart';
 import '../features/account_sanction/screens/account_sanction_screen.dart';
 import '../features/onboarding/screens/terms_screen.dart';
 
@@ -159,6 +161,8 @@ class AppRouter {
           return _lightSurfaceCupertino(
             AccountSanctionScreen(
               refusal: args is AccountSanctionRouteArgs ? args.refusal : null,
+              refusedWithoutDetails:
+                  args is AccountSanctionRouteArgs && args.withoutDetails,
             ),
           );
         }

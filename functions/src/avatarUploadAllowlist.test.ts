@@ -1,56 +1,81 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { evaluateAvatarUploadAllowlist } from "./avatarMedia";
+// The closed-beta uid allowlist is gone (G12, owner decision of 2026-12-12).
+//
+// History: on 2026-09-07 `AVATAR_UPLOAD_ALLOWED_UIDS` still carried ten canary
+// uids on the deployed admission callable, so every normal user was rejected
+// with `avatar_generation_not_allowed`; on 2026-12-06 the deploy dotenv still
+// carried the key and the admission callable had to be held back. Avatar
+// generation is a normal product feature: who may generate is decided by the
+// account-state gate, App Check, the kill switches, the per-job generation
+// cap and the cost ledger - never by a uid list in the environment.
 
-// Production finding (2026-09-07): AVATAR_UPLOAD_ALLOWED_UIDS still carried ten
-// canary uids on the deployed admission callable, so every normal user was
-// rejected with avatar_generation_not_allowed. These tests pin the env source
-// semantics that the production config change relies on.
-
+const SOURCE_ROOT = join(__dirname, "..", "src");
 const ALLOWLIST_ENV_NAMES = [
   "AVATAR_UPLOAD_ALLOWED_UIDS",
   "AVATAR_GENERATION_ALLOWED_UIDS",
   "AVATAR_INTERNAL_SMOKE_ALLOWED_UIDS",
-] as const;
+];
 
-function envWithout(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  return env;
-}
-
-test("allowlist env absent means the gate is disabled and every uid is admitted", () => {
-  const decision = evaluateAvatarUploadAllowlist("normal_user", envWithout());
-  assert.deepEqual(decision, { enabled: false, allowed: true });
-});
-
-test("allowlist env present but empty is equivalent to absent", () => {
-  for (const name of ALLOWLIST_ENV_NAMES) {
-    for (const raw of ["", "   ", ",", " , ; "]) {
-      const env: NodeJS.ProcessEnv = { [name]: raw };
-      assert.deepEqual(
-        evaluateAvatarUploadAllowlist("normal_user", env),
-        { enabled: false, allowed: true },
-        `${name}=${JSON.stringify(raw)}`,
-      );
+function productionSources(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...productionSources(full));
+    } else if (
+      entry.name.endsWith(".ts") &&
+      !entry.name.endsWith(".test.ts") &&
+      !entry.name.endsWith(".emulator-test.ts")
+    ) {
+      files.push(full);
     }
   }
-});
+  return files;
+}
 
-test("any non-empty allowlist enables the gate and rejects unlisted uids", () => {
-  for (const name of ALLOWLIST_ENV_NAMES) {
-    const env: NodeJS.ProcessEnv = { [name]: "canary_a, canary_b" };
-    assert.deepEqual(evaluateAvatarUploadAllowlist("canary_a", env), { enabled: true, allowed: true });
-    assert.deepEqual(evaluateAvatarUploadAllowlist("canary_b", env), { enabled: true, allowed: true });
-    assert.deepEqual(evaluateAvatarUploadAllowlist("normal_user", env), { enabled: true, allowed: false });
+test("no function source reads a uid allowlist from the environment", () => {
+  const offenders: string[] = [];
+  for (const file of productionSources(SOURCE_ROOT)) {
+    const text = readFileSync(file, "utf8");
+    for (const name of ALLOWLIST_ENV_NAMES) {
+      if (text.includes(name)) offenders.push(`${file}: ${name}`);
+    }
+    if (text.includes("avatar_generation_not_allowed")) {
+      offenders.push(`${file}: avatar_generation_not_allowed`);
+    }
   }
+  assert.deepEqual(offenders, []);
 });
 
-test("allowlist sources are unioned; clearing one variable is not enough while another lists uids", () => {
-  const env: NodeJS.ProcessEnv = {
-    AVATAR_UPLOAD_ALLOWED_UIDS: "",
-    AVATAR_GENERATION_ALLOWED_UIDS: "canary_a",
-  };
-  assert.deepEqual(evaluateAvatarUploadAllowlist("normal_user", env), { enabled: true, allowed: false });
-  assert.deepEqual(evaluateAvatarUploadAllowlist("canary_a", env), { enabled: true, allowed: true });
+test("the admission keeps its other guards", () => {
+  const admission = readFileSync(
+    join(SOURCE_ROOT, "avatarSourceSetAdmission.ts"),
+    "utf8",
+  );
+  // Kill switches and the per-account preconditions stay in front of any paid work.
+  assert.match(admission, /throwIfAvatarGenerationDisabled\(\)/);
+  assert.match(admission, /avatar_already_approved/);
+  assert.match(admission, /uid does not match authenticated user/);
+});
+
+test("the deploy manifest no longer declares the allowlist key", () => {
+  const manifest = JSON.parse(
+    readFileSync(
+      join(
+        SOURCE_ROOT,
+        "..",
+        "..",
+        "scripts",
+        "functions_env_key_manifest.seolleyeon-final.json",
+      ),
+      "utf8",
+    ),
+  ) as { plain_env_keys: string[] };
+  for (const name of ALLOWLIST_ENV_NAMES) {
+    assert.equal(manifest.plain_env_keys.includes(name), false, name);
+  }
 });

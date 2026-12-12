@@ -107,46 +107,6 @@ function truthyEnv(name: string): boolean {
   );
 }
 
-const AVATAR_UPLOAD_ALLOWLIST_ENV_VARS = [
-  "AVATAR_UPLOAD_ALLOWED_UIDS",
-  "AVATAR_GENERATION_ALLOWED_UIDS",
-  "AVATAR_INTERNAL_SMOKE_ALLOWED_UIDS",
-];
-
-export type AvatarUploadAllowlistDecision = {
-  enabled: boolean;
-  allowed: boolean;
-};
-
-function parseAvatarUploadAllowlist(env: NodeJS.ProcessEnv): Set<string> {
-  const allowedUids = new Set<string>();
-  for (const envName of AVATAR_UPLOAD_ALLOWLIST_ENV_VARS) {
-    const rawValue = env[envName];
-    if (!rawValue) continue;
-    for (const token of rawValue.split(/[\s,;]+/)) {
-      const uid = token.trim();
-      if (uid) {
-        allowedUids.add(uid);
-      }
-    }
-  }
-  return allowedUids;
-}
-
-export function evaluateAvatarUploadAllowlist(
-  uid: string,
-  env: NodeJS.ProcessEnv = process.env,
-): AvatarUploadAllowlistDecision {
-  const allowedUids = parseAvatarUploadAllowlist(env);
-  if (allowedUids.size === 0) {
-    return { enabled: false, allowed: true };
-  }
-  return {
-    enabled: true,
-    allowed: allowedUids.has(uid),
-  };
-}
-
 function isProductionEnvironment(): boolean {
   const environment = process.env.ENVIRONMENT?.trim().toLowerCase();
   return (

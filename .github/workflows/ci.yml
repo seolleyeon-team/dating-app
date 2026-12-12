@@ -89,16 +89,35 @@ jobs:
       - name: Build functions into a CI-only output directory
         run: npx tsc -p . --outDir .ci-emulator-lib
         working-directory: functions
-      - name: P0-1 binding + reservation atomicity (Firestore emulator)
+      # The reservation and issuance suites went with the legacy e-mail
+      # completion flow (FND-SAFE-4): nothing creates a reservation any more.
+      - name: P0-1 mailbox binding atomicity (Firestore emulator)
         run: >-
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-p01-binding
-          "node --test functions/.ci-emulator-lib/studentEmailBinding.emulator-test.js functions/.ci-emulator-lib/studentEmailReservation.emulator-test.js"
-      - name: P0-1 issuance reservation (Firestore + Auth emulators)
+          "node --test functions/.ci-emulator-lib/studentEmailBinding.emulator-test.js"
+      # FND-AUTHX-4/5: keyed phone-hash index repair (R1-R3). Its own session:
+      # the apply rewrites whole index collections and would delete another
+      # suite's fixtures as stale.
+      - name: FND-AUTHX-4/5 verified phone-hash index repair (Firestore emulator)
         run: >-
-          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth
-          --project demo-p01-binding
-          "node --test functions/.ci-emulator-lib/studentEmailIssuance.emulator-test.js"
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-authz-phonehash
+          "node --test functions/.ci-emulator-lib/verifiedPhoneHashIndex.emulator-test.js"
+      # FND-AUTHX-7/9: leftover reservations, orphan bindings and legacy
+      # holders without a binding. Its own session: it reads whole collections.
+      - name: FND-AUTHX-7/9 student e-mail binding audit (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-authz-binding-audit
+          "node --test functions/.ci-emulator-lib/studentEmailBindingAudit.emulator-test.js"
+      # FND-AUTHX-7: sign-in mail request and rate-limit documents are purged
+      # once their own period ended. Its own session: it reads whole collections.
+      - name: FND-AUTHX-7 sign-in mail request purge (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-authz-request-purge
+          "node --test functions/.ci-emulator-lib/primaryEmailAuthRequestPurge.emulator-test.js"
       # P0-2: room-level unread accounting — sequential/concurrent increments,
       # at-least-once trigger idempotency, mark-read race, backfill
       # idempotency/resume, digest without message reads, and the deployed
@@ -423,6 +442,50 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-moderation-migration
           "node --test scripts/moderation_notice_migration.emulator-test.mjs"
+      # Report closure (owner decision 2026-12-12): a closed report is destroyed
+      # with its alerts, audit records and references; a stub survives only for a
+      # legal hold, an unfinished follow-up, a reporter review or an open appeal.
+      # Each of the suites below has its own session: several assert whole-collection counts.
+      - name: Report closure destruction (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod3-closure
+          "node --test functions/.ci-emulator-lib/communityReportClosure.emulator-test.js"
+      # FND-MOD-3/4: which sanction hides content, and the restore that un-hides it.
+      - name: Moderation content hide and restore (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod3-hide
+          "node --test functions/.ci-emulator-lib/communityContentHide.emulator-test.js"
+      # FND-MOD-2: an ended timed suspension is lifted on the server clock
+      # (15-minute sweep and refreshMyAccountState).
+      - name: Suspension expiry and account-state refresh (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod3-expiry
+          "node --test functions/.ci-emulator-lib/communitySuspensionExpiry.emulator-test.js"
+      # FND-MOD-6/7/12/13/16 pins: ticket cap, response-time floor (F2 takes
+      # about five seconds), appeal citation of a non-store sanction.
+      - name: Moderation findings FND-MOD-6/7/12/13/16 (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod3-misc
+          "node --test functions/.ci-emulator-lib/communityModerationFindings.emulator-test.js"
+      # Account deletion must not leave a linkage signal on Bamboo content.
+      - name: Bamboo deletion linkage (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-mod3-linkage
+          "node --test functions/.ci-emulator-lib/communityBambooDeletionLinkage.emulator-test.js"
+      # Legacy account reports (no kind, unlinkable) are closed and destroyed by
+      # the operator script; it loads the report-closure module of the build.
+      - name: Legacy report clean-up script (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-moderation-migration
+          "node --test scripts/moderation_legacy_report_cleanup.emulator-test.mjs"
+        env:
+          MODERATION_LIB_DIR: functions/.ci-emulator-lib
       # RES-01: promise reminders beyond the Cloud Tasks horizon are chained
       # in hops of at most 29 days (one reminder, on time, at most once, stale
       # chains skip). AUD-25: the dispatch log's stored shape and what a

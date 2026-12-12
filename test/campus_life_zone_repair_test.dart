@@ -22,25 +22,6 @@ class _FakeRepairService implements CampusLifeZoneRepairService {
 
   Map<String, dynamic> get onboarding => Map.unmodifiable(_onboarding);
 
-  /// 서버가 정하는 값. fake 는 테스트가 지정한 상태를 그대로 돌려준다.
-  bool enforced = false;
-  CampusLifeZoneActivation activation = CampusLifeZoneActivation.off;
-
-  @override
-  Future<CampusLifeZoneActivation> loadActivation() async => activation;
-
-  @override
-  Future<bool> isEnforcementEnabled({bool unknownAs = false}) async {
-    switch (activation) {
-      case CampusLifeZoneActivation.enforced:
-        return true;
-      case CampusLifeZoneActivation.off:
-        return enforced;
-      case CampusLifeZoneActivation.unknown:
-        return unknownAs;
-    }
-  }
-
   @override
   Future<CampusLifeZoneStatus?> loadStatus() async {
     if (!signedIn) return null;
@@ -161,19 +142,15 @@ void main() {
       }
     });
 
-    test('서비스는 조회 없이 항상 enforced 를 돌려준다', () async {
-      CampusLifeZoneRepairService.resetEnforcedObservedForTest();
+    test('서비스에는 activation 을 읽거나 끄는 경로가 없다', () {
+      // The server enforces the zone unconditionally, so the client has no
+      // loader a caller (or a fake) could answer "off" / "unknown" through.
       final source = File(
         'lib/services/campus_life_zone_repair_service.dart',
       ).readAsStringSync();
-      final body = source.substring(
-        source.indexOf('Future<CampusLifeZoneActivation> loadActivation()'),
-      );
-      final loader = body.substring(0, body.indexOf('  }\n'));
-      expect(loader, contains('return CampusLifeZoneActivation.enforced;'));
-      expect(loader, isNot(contains('CampusLifeZoneActivation.off')));
-      expect(loader, isNot(contains('CampusLifeZoneActivation.unknown')));
-      expect(loader, isNot(contains('.get()')));
+      expect(source, isNot(contains('loadActivation')));
+      expect(source, isNot(contains('isEnforcementEnabled')));
+      expect(source, isNot(contains('.get()')));
     });
 
     test('config 위치가 서버와 같은 곳을 가리킨다', () {

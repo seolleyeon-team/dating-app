@@ -52,6 +52,35 @@ export const LEGACY_DEPOSIT_FIELDS: readonly string[] = [
   "paymentProvider",
 ];
 
+/**
+ * Fields that prove money was taken or returned under the removed deposit
+ * model. A status, an amount due or a deadline alone does not.
+ */
+const LEGACY_DEPOSIT_EVIDENCE_FIELDS: readonly string[] = [
+  "depositPaidAt",
+  "depositIntentId",
+  "refundStatus",
+  "refundAmount",
+  "refundedAmount",
+  "refundOutcome",
+  "refundIdempotencyKey",
+  "paymentProvider",
+];
+
+/**
+ * Whether a legacy meeting or seat document carries evidence of a payment or
+ * of money returned. Read-only: used by legacyAcceptanceClosure.ts to leave
+ * such a meeting for a ledger decision instead of closing it.
+ */
+export function carriesLegacyPaymentEvidence(raw: unknown): boolean {
+  if (raw == null || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const record = raw as Record<string, unknown>;
+  return LEGACY_DEPOSIT_EVIDENCE_FIELDS.some((field) => {
+    const value = record[field];
+    return value != null && value !== "" && value !== 0;
+  });
+}
+
 export function isLegacyAwaitingDepositsStatus(raw: unknown): boolean {
   return (
     raw === LEGACY_MEETING_STATUS_AWAITING_DEPOSITS ||

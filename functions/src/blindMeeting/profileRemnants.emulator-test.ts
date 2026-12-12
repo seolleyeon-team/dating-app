@@ -35,6 +35,7 @@ import {
   dateKeyInWindow,
   deleteAccount,
   firestore,
+  heartBalanceOf,
   isolate,
   matchMeeting,
   meetingData,
@@ -44,9 +45,14 @@ import {
   tagGenerator,
 } from "./testing/emulatorFixtures";
 import { DELETED_USER_DISPLAY_NAME } from "../accountDeletionConstants";
-import { fillBlindMeetingVacancies, leaveBlindMeeting } from "./automaticReplacement";
-import { settleCancellation } from "./orchestrator";
-import { ensureGroupChat, syncGroupChatMembership } from "./store";
+import {
+  fillBlindMeetingVacancies,
+  leaveBlindMeeting,
+  processBlindMeetingReplacementSearches,
+} from "./automaticReplacement";
+import { cancelMeeting, settleCancellation } from "./orchestrator";
+import { ensureGroupChat, readParticipantDoc, syncGroupChatMembership } from "./store";
+import { holdsChatMembership } from "./types";
 
 const tagOf = tagGenerator("pr");
 
@@ -245,4 +251,160 @@ test("ensureGroupChat on an existing room: an entry of somebody who is not a mem
   await ensureGroupChat({ meetingId, memberIds: members, isAlcoholFree: false });
 
   assert.deepEqual(Object.keys(await infoOf(meetingId)).sort(), [...members].sort());
+});
+
+test("FND-BLINDX-3: ensureGroupChat repair while a seat is vacated does not put the vacated member back (existing room and re-created room)", async () => {
+  const { meetingId, males, females } = await matchMeeting(tagOf(), dateKeyInWindow(12));
+  const roster = [...males, ...females];
+  const leaver = females[1];
+  const staying = roster.filter((uid) => uid !== leaver);
+  await leaveBlindMeeting({ meetingId, userId: leaver });
+  // The meeting's roster still names the open seat (it waits for a replacement).
+  assert.ok(((await meetingData(meetingId)).participantIds as string[]).includes(leaver));
+  const room = firestore().collection("chat_rooms").doc(`blind_${meetingId}`);
+  const before = (await room.get()).data() ?? {};
+  assert.equal((before.participantIds as string[]).includes(leaver), false);
+
+  // The repair step hands the meeting's roster to ensureGroupChat.
+  await ensureGroupChat({ meetingId, memberIds: roster, isAlcoholFree: false });
+  const repaired = (await room.get()).data() ?? {};
+  assert.deepEqual((repaired.participantIds as string[]).slice().sort(), [...staying].sort(), "the vacated seat is not a room member again");
+  assert.deepEqual(Object.keys((repaired.participantInfo ?? {}) as Info).sort(), [...staying].sort(), "and gets no profile entry");
+  assert.equal(leaver in (await profilesOf(meetingId)), false);
+
+  // Same when the room has to be created again.
+  await room.delete();
+  await ensureGroupChat({ meetingId, memberIds: roster, isAlcoholFree: false });
+  const recreated = (await room.get()).data() ?? {};
+  assert.deepEqual((recreated.participantIds as string[]).slice().sort(), [...staying].sort());
+  assert.deepEqual(Object.keys((recreated.participantInfo ?? {}) as Info).sort(), [...staying].sort());
+  assert.equal(JSON.stringify(recreated).includes(leaver), false, "the vacated uid is nowhere in the new room document");
+});
+
+test("FND-BLINDX-7: a cancelled meeting keeps no publicProfiles snapshot (cancelMeeting and the replacement-deadline cancel); another meeting's are untouched", async () => {
+  const first = await matchMeeting(tagOf(), dateKeyInWindow(13));
+  const other = await matchMeeting(tagOf(), dateKeyInWindow(14));
+  assert.equal(Object.keys(await profilesOf(first.meetingId)).length, 6);
+  const otherBefore = await profilesOf(other.meetingId);
+
+  await cancelMeeting(first.meetingId, "ops_cancel");
+  assert.equal((await meetingData(first.meetingId)).serverStatus, "cancelled");
+  assert.deepEqual(await profilesOf(first.meetingId), {}, "no team snapshot under a cancelled meeting");
+  // Idempotent: a second cancel finds nothing to delete and throws nothing.
+  await cancelMeeting(first.meetingId, "ops_cancel");
+  assert.deepEqual(await profilesOf(first.meetingId), {});
+  assert.deepEqual(await profilesOf(other.meetingId), otherBefore, "the other meeting is untouched");
+
+  // The replacement search that found nobody: cancelled by the deadline.
+  await leaveBlindMeeting({ meetingId: other.meetingId, userId: other.males[0] });
+  assert.equal(Object.keys(await profilesOf(other.meetingId)).length, 5);
+  await firestore().collection("blindMeetings").doc(other.meetingId).set(
+    { replacementSearchDeadlineAt: new Date(Date.now() - 1_000) },
+    { merge: true }
+  );
+  await processBlindMeetingReplacementSearches();
+  assert.equal((await meetingData(other.meetingId)).serverStatus, "cancelled");
+  assert.deepEqual(await profilesOf(other.meetingId), {});
+});
+
+// ---------------------------------------------------------------------------
+// E — the invariants of the blind-meeting lifecycle, checked after every step
+// of one meeting's life (leave, repair, fill, account deletion, repair,
+// deadline cancel):
+//   - seat status and room membership agree: the room's members are exactly
+//     the seats that hold chat membership;
+//   - a withdrawn / replaced member's seat, room entry and profile snapshot
+//     never come back;
+//   - the members who stay keep their membership and their own entries;
+//   - one room entry and one profile snapshot per current member, none for
+//     anybody else (minimal retention);
+//   - the settlement refunds each remaining member once.
+// ---------------------------------------------------------------------------
+
+/** Seats that hold chat membership, by the server's own seat parser. */
+async function seatsHoldingMembership(meetingId: string): Promise<string[]> {
+  const seats = await firestore().collection("blindMeetings").doc(meetingId).collection("participants").get();
+  return seats.docs
+    .filter((doc) => {
+      const parsed = readParticipantDoc(doc.id, doc.data());
+      return parsed != null && holdsChatMembership(parsed.status);
+    })
+    .map((doc) => doc.id)
+    .sort();
+}
+
+async function assertRoomAgreesWithSeats(meetingId: string, expected: string[], departed: string[], label: string): Promise<void> {
+  const holding = await seatsHoldingMembership(meetingId);
+  assert.deepEqual(holding, [...expected].sort(), `${label}: the seats that hold membership`);
+  const room = await roomData(meetingId);
+  assert.deepEqual((room.participantIds as string[]).slice().sort(), holding, `${label}: room members = seats holding membership`);
+  assert.deepEqual(Object.keys((room.participantInfo ?? {}) as Info).sort(), holding, `${label}: one room entry per current member, none for anybody else`);
+  assert.deepEqual(Object.keys(await profilesOf(meetingId)).sort(), holding, `${label}: one profile snapshot per current member, none for anybody else`);
+  assert.notEqual(room.writable, false, `${label}: the current members can still write`);
+  for (const uid of departed) {
+    assert.equal((room.participantIds as string[]).includes(uid), false, `${label}: ${uid} is not a member again`);
+  }
+}
+
+test("E: seat status and room membership agree after every step (leave, repair, fill, account deletion, repair); a departed member never comes back; the deadline cancel refunds each remaining member once", async () => {
+  const dateKey = dateKeyInWindow(11);
+  const tag = tagOf();
+  const { meetingId, males, females } = await matchMeeting(tag, dateKey);
+  const roster = [...males, ...females];
+  const repair = async () =>
+    ensureGroupChat({ meetingId, memberIds: (await meetingData(meetingId)).participantIds as string[], isAlcoholFree: false });
+  await assertRoomAgreesWithSeats(meetingId, roster, [], "matched");
+  const entriesAtStart = await infoOf(meetingId);
+
+  // A member leaves: the seat is vacated, the meeting's roster still names it.
+  const leaver = males[0];
+  await leaveBlindMeeting({ meetingId, userId: leaver });
+  let current = roster.filter((uid) => uid !== leaver);
+  await assertRoomAgreesWithSeats(meetingId, current, [leaver], "after the leave");
+  await repair();
+  await assertRoomAgreesWithSeats(meetingId, current, [leaver], "repair with a vacated seat");
+
+  // The seat is filled: the newcomer is a member, the leaver is not on the roster any more.
+  const newcomer = `${tag}_m9`;
+  await seedApplicant(newcomer, "male", [dateKey]);
+  assert.equal(await fillBlindMeetingVacancies(meetingId), 1);
+  current = [...current, newcomer];
+  await assertRoomAgreesWithSeats(meetingId, current, [leaver], "after the fill");
+  assert.equal(((await meetingData(meetingId)).participantIds as string[]).includes(leaver), false);
+  // The leaver cannot be seated again by a later fill or repair: there is no vacancy and no application.
+  assert.equal(await fillBlindMeetingVacancies(meetingId), 0);
+  await repair();
+  await assertRoomAgreesWithSeats(meetingId, current, [leaver], "repair after the fill");
+
+  // A seated member deletes the account: the seat is released, nothing of it stays in the room.
+  const deleted = females[0];
+  await deleteAccount(deleted);
+  current = current.filter((uid) => uid !== deleted);
+  await assertRoomAgreesWithSeats(meetingId, current, [leaver, deleted], "after the account deletion");
+  await repair();
+  await assertRoomAgreesWithSeats(meetingId, current, [leaver, deleted], "repair after the account deletion");
+  // The members who stayed all along kept their own entry, untouched.
+  const entries = await infoOf(meetingId);
+  for (const uid of current.filter((id) => id !== newcomer)) {
+    assert.deepEqual(entries[uid], entriesAtStart[uid], `${uid}: own room entry untouched from the match to here`);
+  }
+
+  // Nobody is found for the open seat: the deadline cancels the meeting and refunds the five once.
+  const balances = await Promise.all(current.map((uid) => heartBalanceOf(uid)));
+  const leaverBalance = await heartBalanceOf(leaver);
+  await firestore().collection("blindMeetings").doc(meetingId).set({ replacementSearchDeadlineAt: new Date(Date.now() - 1_000) }, { merge: true });
+  await processBlindMeetingReplacementSearches();
+  assert.equal((await meetingData(meetingId)).serverStatus, "cancelled");
+  const closedRoom = await roomData(meetingId);
+  assert.deepEqual([closedRoom.participantIds, closedRoom.writable], [[], false], "a cancelled meeting has no room member");
+  assert.deepEqual(await seatsHoldingMembership(meetingId), [], "and no seat holds membership");
+  assert.deepEqual(await profilesOf(meetingId), {}, "and no profile snapshot");
+  const refunded = await Promise.all(current.map((uid) => heartBalanceOf(uid)));
+  refunded.forEach((balance, i) => assert.equal(balance, balances[i] + 30, `${current[i]}: refunded once`));
+  // A second and a concurrent settlement refund nobody again; the leaver and the deleted account got nothing.
+  await Promise.all([processBlindMeetingReplacementSearches(), processBlindMeetingReplacementSearches()]);
+  const again = await Promise.all(current.map((uid) => heartBalanceOf(uid)));
+  assert.deepEqual(again, refunded, "no second refund");
+  assert.equal(await heartBalanceOf(leaver), leaverBalance, "the member who left is not refunded");
+  assert.equal((await firestore().collection("users").doc(deleted).get()).exists, false, "the deleted account has no document to refund");
 });

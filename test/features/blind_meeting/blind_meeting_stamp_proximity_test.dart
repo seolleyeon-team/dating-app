@@ -109,13 +109,11 @@ class _Repository extends BlindMeetingRepository {
   Future<void> markSafetyStamp({
     required String meetingId,
     required String phase,
-    Map<String, dynamic>? verification,
     Map<String, dynamic>? proximity,
   }) async {
     stampCalls.add({
       'meetingId': meetingId,
       'phase': phase,
-      'verification': verification,
       'proximity': proximity,
     });
     final error = stampError;
@@ -263,7 +261,7 @@ void main() {
       });
       // No location and no client verdict: the seat is readable by the
       // other participants, and the server writes its own verdict.
-      expect(call['verification'], isNull);
+      expect(call.keys, {'meetingId', 'phase', 'proximity'});
       expect(scene.repository.prepareCalls.first, {
         'meetingId': _meeting,
         'platform': 'android',

@@ -157,6 +157,43 @@ class AccountSanctionNotice {
       '운영 정책에 따라 이 학교 이메일로는 지금 설레연에 가입할 수 없어요.',
   };
 
+  /// The sanction `refreshMyAccountState` reports for the caller, or null
+  /// when the response says the account is not restricted.
+  ///
+  /// The same classification as [fromUserDocument], on the server's answer:
+  /// `state` decides, `actionType` only names the kind.
+  static AccountSanctionNotice? fromRefreshedState({
+    required AccountServerState state,
+    required String actionType,
+    required String categoryCode,
+    required DateTime? endsAt,
+    DateTime? startedAt,
+  }) {
+    if (state != AccountServerState.suspended &&
+        state != AccountServerState.banned) {
+      return null;
+    }
+    final AccountSanctionKind kind;
+    if (state == AccountServerState.banned) {
+      kind = AccountSanctionKind.permanentBan;
+    } else if (actionType == 'investigation_restriction') {
+      kind = AccountSanctionKind.investigationRestriction;
+    } else if (actionType == 'temporary_suspension' && endsAt != null) {
+      kind = AccountSanctionKind.timedSuspension;
+    } else {
+      kind = AccountSanctionKind.indefiniteSuspension;
+    }
+    final hasEnd =
+        kind == AccountSanctionKind.timedSuspension ||
+        kind == AccountSanctionKind.investigationRestriction;
+    return AccountSanctionNotice(
+      kind: kind,
+      categoryCode: categoryCode,
+      startedAt: startedAt,
+      endsAt: hasEnd ? endsAt : null,
+    );
+  }
+
   /// The sanction on the caller's own `users/{uid}` document, or null when
   /// the document carries none.
   ///
@@ -240,6 +277,19 @@ class SanctionSignInRefusal {
     return fromDetails(error.details);
   }
 
+  /// True for a refused sign-in that carries NO sanction details: plain
+  /// `{ detail: "rejoin_restricted" }` (an account whose deletion is in
+  /// progress, the cap of three unexpired appeal tickets, a transient
+  /// failure). The user gets the generic refusal and "try again later"; a
+  /// ticket already held in memory stays usable until it expires.
+  static bool isRefusalWithoutDetails(Object? error) {
+    if (error is! FirebaseFunctionsException) return false;
+    if (error.code != 'failed-precondition') return false;
+    final details = error.details;
+    if (details is! Map || details['detail'] != refusalDetail) return false;
+    return fromDetails(details) == null;
+  }
+
   /// Null when [details] is not a sanction refusal: another `detail`, no
   /// `sanction` map (an older server, or a refusal that is not a sanction
   /// such as an account whose deletion is in progress) or an unknown kind.
@@ -296,6 +346,184 @@ class SanctionSignInRefusal {
 
   @override
   String toString() => 'SanctionSignInRefusal(${notice.kind.name})';
+}
+
+/// The account state `refreshMyAccountState` reports (`state`).
+enum AccountServerState { active, suspended, banned, withdrawn, inactive }
+
+AccountServerState? _serverStateOf(Object? value) {
+  switch (_normalized(value)) {
+    case 'active':
+      return AccountServerState.active;
+    case 'suspended':
+      return AccountServerState.suspended;
+    case 'banned':
+      return AccountServerState.banned;
+    case 'withdrawn':
+      return AccountServerState.withdrawn;
+    case 'inactive':
+      return AccountServerState.inactive;
+    default:
+      return null;
+  }
+}
+
+/// `appeal.status` of `refreshMyAccountState`.
+enum SafetyAppealOutcome { open, accepted, rejected }
+
+/// The caller's own newest stored appeal: its state and times only. The
+/// appeal text, the sanction it named and who decided it are never part of
+/// the response.
+class SafetyAppealStatus {
+  const SafetyAppealStatus({
+    required this.outcome,
+    required this.submittedToday,
+    this.submittedAt,
+    this.decidedAt,
+  });
+
+  final SafetyAppealOutcome outcome;
+
+  /// Today's (KST) appeal is already stored: another one sent today is
+  /// answered the same but not stored.
+  final bool submittedToday;
+  final DateTime? submittedAt;
+  final DateTime? decidedAt;
+
+  static SafetyAppealStatus? fromCallable(Object? raw) {
+    if (raw is! Map) return null;
+    final SafetyAppealOutcome outcome;
+    switch (_normalized(raw['status'])) {
+      case 'open':
+        outcome = SafetyAppealOutcome.open;
+      case 'accepted':
+        outcome = SafetyAppealOutcome.accepted;
+      case 'rejected':
+        outcome = SafetyAppealOutcome.rejected;
+      default:
+        return null;
+    }
+    return SafetyAppealStatus(
+      outcome: outcome,
+      submittedToday: raw['submittedToday'] == true,
+      submittedAt: _dateTimeFromEpochMs(raw['submittedAtMs']),
+      decidedAt: _dateTimeFromEpochMs(raw['decidedAtMs']),
+    );
+  }
+}
+
+/// The parsed response of `refreshMyAccountState`:
+/// `{ serverNow, state, normalised, storedStatusActive, sanction, appeal }`.
+class AccountStateRefresh {
+  const AccountStateRefresh({
+    required this.serverNow,
+    required this.state,
+    required this.normalised,
+    required this.storedStatusActive,
+    this.sanction,
+    this.appeal,
+  });
+
+  /// The server clock at the time of the answer.
+  final DateTime serverNow;
+  final AccountServerState state;
+
+  /// This very call lifted an ended timed suspension on the stored document.
+  final bool normalised;
+
+  /// What the security rules read for direct writes.
+  final bool storedStatusActive;
+
+  /// Null unless [state] is suspended / banned.
+  final AccountSanctionNotice? sanction;
+  final SafetyAppealStatus? appeal;
+
+  bool get isRestricted =>
+      state == AccountServerState.suspended ||
+      state == AccountServerState.banned;
+
+  /// Null when [raw] is not that response (a missing `serverNow` or an
+  /// unknown `state`): the caller then knows nothing and must not read it
+  /// as "active".
+  static AccountStateRefresh? fromCallable(Object? raw) {
+    if (raw is! Map) return null;
+    final serverNow = _dateTimeFromEpochMs(raw['serverNow']);
+    final state = _serverStateOf(raw['state']);
+    if (serverNow == null || state == null) return null;
+
+    final rawSanction = raw['sanction'];
+    final sanction = rawSanction is Map
+        ? AccountSanctionNotice.fromRefreshedState(
+            state: state,
+            actionType: _normalized(rawSanction['actionType']),
+            categoryCode: _normalized(rawSanction['categoryCode']),
+            endsAt: _dateTimeFromEpochMs(rawSanction['endsAtMs']),
+          )
+        : AccountSanctionNotice.fromRefreshedState(
+            state: state,
+            actionType: '',
+            categoryCode: '',
+            endsAt: null,
+          );
+    return AccountStateRefresh(
+      serverNow: serverNow,
+      state: state,
+      normalised: raw['normalised'] == true,
+      storedStatusActive: raw['storedStatusActive'] == true,
+      sanction: sanction,
+      appeal: SafetyAppealStatus.fromCallable(raw['appeal']),
+    );
+  }
+}
+
+/// True for the error every gated callable returns to a restricted account:
+/// `permission-denied` with `details.detail` starting `account_`
+/// (`account_suspended`, `account_banned`, `account_withdrawn`,
+/// `account_inactive`). It carries no reason and no end time.
+bool isAccountStateDenial(Object? error) {
+  if (error is! FirebaseFunctionsException) return false;
+  if (error.code != 'permission-denied') return false;
+  final details = error.details;
+  if (details is! Map) return false;
+  final detail = details['detail'];
+  return detail is String && detail.startsWith('account_');
+}
+
+/// The time left of a sanction, for display: `3일 4시간`, `5시간 12분`, `12분`,
+/// `1분 미만`. Rounded down; never negative.
+String formatSanctionRemaining(Duration remaining) {
+  if (remaining <= Duration.zero) return '곧 종료돼요';
+  final days = remaining.inDays;
+  final hours = remaining.inHours % 24;
+  final minutes = remaining.inMinutes % 60;
+  if (days > 0) return hours > 0 ? '$days일 $hours시간' : '$days일';
+  if (hours > 0) return minutes > 0 ? '$hours시간 $minutes분' : '$hours시간';
+  if (minutes > 0) return '$minutes분';
+  return '1분 미만';
+}
+
+/// Route arguments of `RouteNames.accountSanction` for a refused sign-in /
+/// registration. They carry the refusal (and its appeal ticket) in memory
+/// only. Without arguments the screen shows the signed-in account's sanction.
+class AccountSanctionRouteArgs {
+  /// The server said why: the sanction notice and, when one could be
+  /// issued, the appeal ticket.
+  const AccountSanctionRouteArgs.refusedSignIn(
+    SanctionSignInRefusal this.refusal,
+  ) : withoutDetails = false;
+
+  /// The server refused without details (see
+  /// [SanctionSignInRefusal.isRefusalWithoutDetails]). [refusal] is an
+  /// earlier refusal whose ticket is still held in memory, if any.
+  const AccountSanctionRouteArgs.refusedWithoutDetails({this.refusal})
+    : withoutDetails = true;
+
+  final SanctionSignInRefusal? refusal;
+  final bool withoutDetails;
+
+  // Never the ticket.
+  @override
+  String toString() => 'AccountSanctionRouteArgs(redacted)';
 }
 
 final RegExp _appealControlCharacters = RegExp(

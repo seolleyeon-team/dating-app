@@ -15,6 +15,8 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
+
 import {
   dateKeyInWindow,
   firestore,
@@ -46,6 +48,10 @@ async function scene(): Promise<Scene> {
   for (const uid of [...males, ...females]) {
     await voteSchedule({ meetingId, userId: uid, preferredSlotIds: [`${dateKey}#evening`], preferredPlaceId: null });
   }
+  // FND-BLINDX-12: the arrival stamp is accepted only around the start, by
+  // the server clock. These tests are about proximity, so the meeting starts
+  // now; the window itself has its own test below.
+  await firestore().collection("blindMeetings").doc(meetingId).set({ scheduledStartAt: Timestamp.now() }, { merge: true });
   const meeting = await meetingData(meetingId);
   assert.equal(meeting.serverStatus, "schedule_confirmed");
   const teamA = meeting.teamAUserIds as string[];
@@ -61,6 +67,8 @@ async function beaconOf(meetingId: string, uid: string): Promise<Beacon> {
   const plan = await proximity.prepareBlindMeetingStampProximity({ meetingId, userId: uid, platform: "android" });
   return { serviceUuid: plan.self.serviceUuid, token: plan.self.token };
 }
+// `verification` is what a client built before FND-BLINDX-12 still sends: it
+// must be ignored (never stored), so the tests keep sending it.
 const stamp = (meetingId: string, userId: string, evidence: unknown, phase: "meetup" | "goodbye" = "meetup", verification: Record<string, unknown> | null = null) =>
   (markSafetyStamp as (params: Record<string, unknown>) => Promise<void>)({ meetingId, userId, phase, verification, proximity: evidence });
 const refusedWith = (reason: string) => (error: unknown) => {
@@ -82,11 +90,11 @@ test("old client: a stamp without proximity evidence is refused (update notice),
   const [caller] = teamA;
   // What the installed client sends: meetingId + phase, no evidence.
   await assert.rejects(
-    markSafetyStamp({ meetingId, userId: caller, phase: "meetup", verification: null }),
+    markSafetyStamp({ meetingId, userId: caller, phase: "meetup" }),
     refusedWith("proximity_evidence_required")
   );
   await assert.rejects(
-    markSafetyStamp({ meetingId, userId: caller, phase: "meetup", verification: { source: "self-attested", proximityEvidence: "beacon_token" } }),
+    stamp(meetingId, caller, undefined, "meetup", { source: "self-attested", proximityEvidence: "beacon_token" }),
     /최신 버전으로 업데이트/
   );
   // A malformed claim is no evidence either.
@@ -127,7 +135,8 @@ test("one opposing member: accepted; attendance is per person; the server's verd
   });
   const seat = await participantData(meetingId, caller);
   assert.deepEqual([seat.checkInStatus, seat.serverStatus], ["completed", "attended"]);
-  assert.deepEqual(seat.checkInVerification, { source: "test", verifierUserId: caller, proximityEvidence: "beacon_token" });
+  // Server-built record only: nothing of the client's blob is on the seat document.
+  assert.deepEqual(seat.checkInVerification, { verifierUserId: caller, proximityEvidence: "beacon_token" });
   assert.equal(await checkinCount(caller), 1);
   // Per person: neither the teammate nor the observed counterpart is stamped by it.
   assert.equal(await checkedIn(meetingId, teammate), false);
@@ -296,9 +305,85 @@ test("the departure stamp follows the same rule; the action handler issues the p
   await stamp(meetingId, caller, await beaconOf(meetingId, counterpart), "goodbye", { source: "bye" });
   const seat = await participantData(meetingId, caller);
   assert.equal(seat.checkOutStatus, "completed");
-  assert.deepEqual(seat.checkOutVerification, { source: "bye", verifierUserId: caller, proximityEvidence: "beacon_token" });
+  assert.deepEqual(seat.checkOutVerification, { verifierUserId: caller, proximityEvidence: "beacon_token" });
   // The secret never leaves the server-only state document.
   const state = await firestore().collection("blindMeetings").doc(meetingId).collection("safetyStampState").doc("proximity").get();
   assert.equal(typeof state.get("secret"), "string");
   assert.doesNotMatch(JSON.stringify(state.data()), new RegExp([...teamA, ...teamB].join("|")), "no uid in the state document");
+});
+
+test("FND-BLINDX-12: the arrival stamp has a server time window; a time in the request is ignored; no client blob reaches the seat document", async () => {
+  assert.ok(proximity, "stampProximity module");
+  const { meetingId, teamA, teamB } = await scene();
+  const [caller] = teamA;
+  const [counterpart] = teamB;
+  const meetingRef = firestore().collection("blindMeetings").doc(meetingId);
+  const startsIn = (ms: number) => meetingRef.set({ scheduledStartAt: Timestamp.fromMillis(Date.now() + ms) }, { merge: true });
+  const HOUR = 60 * 60 * 1000;
+  const real = () => beaconOf(meetingId, counterpart);
+  const handler = resolveBlindMeetingHandler("markBlindMeetingSafetyStamp");
+  assert.ok(handler);
+
+  // Days before the meeting: real evidence is not enough (the old code recorded the stamp).
+  await startsIn(3 * 24 * HOUR);
+  await assert.rejects(stamp(meetingId, caller, await real()), refusedWith("too_early"));
+  // The request's own idea of the time does not move the server clock.
+  const startIso = new Date(Date.now() + 3 * 24 * HOUR).toISOString();
+  await assert.rejects(
+    handler({
+      auth: { uid: caller },
+      data: {
+        action: "markBlindMeetingSafetyStamp", meetingId, phase: "meetup", proximity: await real(),
+        now: startIso, clientTime: startIso, verification: { verifiedAt: startIso, location: { latitude: 37.5, longitude: 127.0 } },
+      },
+    } as never),
+    refusedWith("too_early")
+  );
+  // 21 minutes before: still closed (15 minutes + 5 minutes of clock grace).
+  await startsIn(21 * 60 * 1000);
+  await assert.rejects(stamp(meetingId, caller, await real()), refusedWith("too_early"));
+  // Long after the start, and without a confirmed time.
+  await startsIn(-2 * HOUR);
+  await assert.rejects(stamp(meetingId, caller, await real()), refusedWith("too_late"));
+  await meetingRef.update({ scheduledStartAt: FieldValue.delete() });
+  await assert.rejects(stamp(meetingId, caller, await real()), refusedWith("schedule_missing"));
+  assert.equal(await checkedIn(meetingId, caller), false);
+  assert.equal(await checkinCount(caller), 0);
+  assert.equal((await meetingData(meetingId)).serverStatus, "schedule_confirmed");
+
+  // Inside the window (30 minutes late) the same evidence is accepted, and
+  // what the device reported about its check is not stored anywhere a
+  // participant can read.
+  await startsIn(-30 * 60 * 1000);
+  await handler({
+    auth: { uid: caller },
+    data: {
+      action: "markBlindMeetingSafetyStamp", meetingId, phase: "meetup", proximity: await real(),
+      verification: { rssi: -48, verifiedAt: startIso, location: { latitude: 37.5, longitude: 127.0 }, team: "teamB" },
+    },
+  } as never);
+  const seat = await participantData(meetingId, caller);
+  assert.equal(seat.checkInStatus, "completed");
+  assert.deepEqual(seat.checkInVerification, { verifierUserId: caller, proximityEvidence: "beacon_token" });
+  assert.doesNotMatch(JSON.stringify(seat), /rssi|latitude|longitude|37\.5/);
+  // The departure stamp is not bound to the arrival window (own arrival + meeting status).
+  await startsIn(-5 * HOUR);
+  await stamp(meetingId, caller, await real(), "goodbye");
+  assert.equal((await participantData(meetingId, caller)).checkOutStatus, "completed");
+});
+
+test("FND-BLINDX-10: a meeting id that is a path is refused by every member action before anything is read", async () => {
+  const { meetingId, teamA } = await scene();
+  const [caller] = teamA;
+  for (const action of ["markBlindMeetingSafetyStamp", "prepareBlindMeetingSafetyStampProximity", "leaveBlindMeeting", "voteBlindMeetingSchedule"]) {
+    const handler = resolveBlindMeetingHandler(action);
+    if (!handler) continue;
+    for (const bad of [`${meetingId}/participants/${caller}`, `${meetingId}/publicProfiles/${teamA[1]}`, "a/b", "..", "a b"]) {
+      await assert.rejects(
+        handler({ auth: { uid: caller }, data: { action, meetingId: bad, phase: "meetup" } } as never),
+        (error: unknown) => (error as { code?: string }).code === "invalid-argument",
+        `${action} ${bad}`
+      );
+    }
+  }
 });

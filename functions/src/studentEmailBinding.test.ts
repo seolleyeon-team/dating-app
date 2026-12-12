@@ -1,48 +1,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
-import { FieldValue, Timestamp } from "firebase-admin/firestore";
+import { FieldValue } from "firebase-admin/firestore";
 
+import * as bindingModule from "./studentEmailBinding";
 import {
   buildStudentEmailBindingDoc,
-  decideStudentEmailBindingClaim,
   isConfirmedStudentEmailBinding,
   normalizeStudentEmailForBinding,
-  studentEmailBindingClaimError,
   studentEmailBindingId,
 } from "./studentEmailBinding";
 
-const NOW = Date.parse("2026-10-12T09:00:00.000Z");
 const EMAIL = "student@yonsei.ac.kr";
 const ME = "kakao_me";
-const OTHER = "kakao_other";
-
-function decide(
-  overrides: Partial<Parameters<typeof decideStudentEmailBindingClaim>[0]>
-) {
-  return decideStudentEmailBindingClaim({
-    appUserId: ME,
-    normalizedEmail: EMAIL,
-    nowMs: NOW,
-    bindingData: null,
-    boundUserData: null,
-    legacyCandidates: [],
-    ...overrides,
-  });
-}
-
-function pendingBinding(owner: string, expiresInMs: number) {
-  return {
-    appUserId: owner,
-    status: "pending",
-    expiresAt: Timestamp.fromMillis(NOW + expiresInMs),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Binding id / normalization contract
-// ---------------------------------------------------------------------------
+const SRC = join(__dirname, "..", "src");
 
 test("binding id is sha256 hex of the trimmed, lowercased mailbox — the completePrimaryStudentEmailAuth contract", () => {
   const expected = createHash("sha256").update(EMAIL, "utf8").digest("hex");
@@ -52,7 +26,7 @@ test("binding id is sha256 hex of the trimmed, lowercased mailbox — the comple
   assert.match(expected, /^[0-9a-f]{64}$/);
 });
 
-test("a binding without a status (written before reservations existed) counts as confirmed", () => {
+test("a binding without a status counts as confirmed; a leftover legacy reservation never does", () => {
   assert.equal(isConfirmedStudentEmailBinding(null), false);
   assert.equal(isConfirmedStudentEmailBinding(undefined), false);
   assert.equal(isConfirmedStudentEmailBinding({ appUserId: ME }), true);
@@ -60,159 +34,74 @@ test("a binding without a status (written before reservations existed) counts as
   assert.equal(isConfirmedStudentEmailBinding({ status: "pending" }), false);
 });
 
-// ---------------------------------------------------------------------------
-// Ownership decision
-// ---------------------------------------------------------------------------
-
-test("a free mailbox can be claimed", () => {
-  assert.deepEqual(decide({}), { ok: true, alreadyOwned: false });
-});
-
-test("a confirmed binding for the same account is an idempotent success", () => {
-  assert.deepEqual(
-    decide({ bindingData: { appUserId: ME, status: "confirmed" } }),
-    { ok: true, alreadyOwned: true }
-  );
-  assert.deepEqual(decide({ bindingData: { appUserId: ME } }), {
-    ok: true,
-    alreadyOwned: true,
-  });
-});
-
-test("a confirmed binding for another account is a hard conflict", () => {
-  assert.deepEqual(decide({ bindingData: { appUserId: OTHER } }), {
-    ok: false,
-    reason: "bound_to_other_account",
-  });
-  assert.deepEqual(
-    decide({ bindingData: { appUserId: OTHER, status: "confirmed" } }),
-    { ok: false, reason: "bound_to_other_account" }
-  );
-});
-
-test("an unexpired pending reservation held by another account refuses the claim", () => {
-  assert.deepEqual(decide({ bindingData: pendingBinding(OTHER, 60_000) }), {
-    ok: false,
-    reason: "reserved_by_other_account",
-  });
-});
-
-test("an expired pending reservation that was never completed is free", () => {
-  assert.deepEqual(decide({ bindingData: pendingBinding(OTHER, -1) }), {
-    ok: true,
-    alreadyOwned: false,
-  });
-  // Malformed expiry is treated as expired rather than as a permanent lock.
-  assert.deepEqual(
-    decide({
-      bindingData: { appUserId: OTHER, status: "pending", expiresAt: "junk" },
-    }),
-    { ok: true, alreadyOwned: false }
-  );
-});
-
-test("a pending reservation whose holder already completed on its users doc is owned, expired or not", () => {
-  for (const expiresInMs of [60_000, -1]) {
-    assert.deepEqual(
-      decide({
-        bindingData: pendingBinding(OTHER, expiresInMs),
-        boundUserData: { studentEmail: "Student@Yonsei.ac.kr" },
-      }),
-      { ok: false, reason: "bound_to_other_account" }
-    );
-  }
-  // A different mailbox on the holder's doc does not count.
-  assert.deepEqual(
-    decide({
-      bindingData: pendingBinding(OTHER, -1),
-      boundUserData: { studentEmail: "else@yonsei.ac.kr" },
-    }),
-    { ok: true, alreadyOwned: false }
-  );
-});
-
-test("a pending reservation for the same account can be refreshed", () => {
-  assert.deepEqual(decide({ bindingData: pendingBinding(ME, 60_000) }), {
-    ok: true,
-    alreadyOwned: true,
-  });
-  assert.deepEqual(decide({ bindingData: pendingBinding(ME, -1) }), {
-    ok: true,
-    alreadyOwned: true,
-  });
-});
-
-test("a verified account without a binding (legacy data) blocks everyone but itself", () => {
-  const legacy = { id: OTHER, data: { studentEmail: EMAIL, isStudentVerified: true } };
-  assert.deepEqual(decide({ legacyCandidates: [legacy] }), {
-    ok: false,
-    reason: "legacy_account_conflict",
-  });
-  assert.deepEqual(
-    decide({ legacyCandidates: [{ id: ME, data: { studentEmail: EMAIL } }] }),
-    { ok: true, alreadyOwned: false }
-  );
-  // Legacy data is checked even when a stale reservation is being taken over.
-  assert.deepEqual(
-    decide({ bindingData: pendingBinding(OTHER, -1), legacyCandidates: [legacy] }),
-    { ok: false, reason: "legacy_account_conflict" }
-  );
-});
-
-test("a binding without an owner id is treated as free", () => {
-  assert.deepEqual(decide({ bindingData: { status: "confirmed" } }), {
-    ok: true,
-    alreadyOwned: false,
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Document shape / errors
-// ---------------------------------------------------------------------------
-
-test("binding documents never carry the raw mailbox and clear expiry when confirmed", () => {
-  const expiresAt = Timestamp.fromMillis(NOW + 1);
-  const pending = buildStudentEmailBindingDoc({
+test("the completion writes a confirmed binding without the raw mailbox and drops a reservation's expiry", () => {
+  const created = buildStudentEmailBindingDoc({
     appUserId: ME,
     emailHash: "hash",
-    status: "pending",
-    expiresAt,
     resetCreatedAt: true,
   });
-  assert.equal(pending.appUserId, ME);
-  assert.equal(pending.status, "pending");
-  assert.equal(pending.expiresAt, expiresAt);
-  assert.ok(pending.createdAt instanceof FieldValue);
-  assert.equal(JSON.stringify(pending).includes(EMAIL), false);
+  assert.equal(created.appUserId, ME);
+  assert.equal(created.status, "confirmed");
+  assert.ok((created.expiresAt as FieldValue).isEqual(FieldValue.delete()));
+  assert.ok(created.createdAt instanceof FieldValue);
+  assert.equal(JSON.stringify(created).includes(EMAIL), false);
 
-  const confirmed = buildStudentEmailBindingDoc({
+  const refreshed = buildStudentEmailBindingDoc({
     appUserId: ME,
     emailHash: "hash",
-    status: "confirmed",
     resetCreatedAt: false,
   });
-  assert.equal(confirmed.status, "confirmed");
-  assert.ok((confirmed.expiresAt as FieldValue).isEqual(FieldValue.delete()));
-  assert.equal("createdAt" in confirmed, false);
-
-  assert.throws(() =>
-    buildStudentEmailBindingDoc({
-      appUserId: ME,
-      emailHash: "hash",
-      status: "pending",
-      resetCreatedAt: true,
-    })
-  );
+  assert.equal(refreshed.status, "confirmed");
+  assert.equal("createdAt" in refreshed, false);
 });
 
-test("claim rejections map to a stable already-exists error with a detail code", () => {
-  for (const reason of [
-    "bound_to_other_account",
-    "reserved_by_other_account",
-    "legacy_account_conflict",
-  ] as const) {
-    const error = studentEmailBindingClaimError(reason);
-    assert.equal(error.code, "already-exists");
-    assert.deepEqual(error.details, { detail: reason });
+// FND-SAFE-4 / FND-AUTHX-11: the legacy issuance (reservation), the legacy
+// completion callable and the claim helper they shared are REMOVED. These
+// pins fail if any of them comes back.
+test("no reservation / claim API is exported by the binding module any more", () => {
+  for (const name of [
+    "claimStudentEmailBinding",
+    "decideStudentEmailBindingClaim",
+    "studentEmailBindingClaimError",
+  ]) {
+    assert.equal(name in bindingModule, false, `${name} must stay removed`);
   }
+  const source = readFileSync(join(SRC, "studentEmailBinding.ts"), "utf8");
+  assert.doesNotMatch(source, /status:\s*"pending"/);
+});
+
+test("index.ts exports neither the legacy issuance nor the legacy completion callable", () => {
+  const index = readFileSync(join(SRC, "index.ts"), "utf8");
+  assert.doesNotMatch(index, /export const sendStudentVerificationEmail\b/);
+  assert.doesNotMatch(index, /export const completeStudentEmailLink\b/);
+  assert.doesNotMatch(index, /emailLinkCompletion/);
+  // The only token writer left is the primary flow (no kakaoUserId on a token).
+  assert.doesNotMatch(index, /collection\("emailLinkTokens"\)\.doc\(token\),\s*\{[^}]*kakaoUserId/);
+  assert.match(index, /export const sendPrimaryStudentEmailLink\b/);
+  assert.match(index, /export const completePrimaryStudentEmailAuth\b/);
+});
+
+test("a binding is written by the primary completion and by the operator audit tool only; the tool is not reachable from a client", () => {
+  const primary = readFileSync(join(SRC, "primaryEmailAuth.ts"), "utf8");
+  assert.match(primary, /buildStudentEmailBindingDoc\(/);
+  const writers = readdirSync(SRC, { recursive: true, encoding: "utf8" })
+    .filter((file) => file.endsWith(".ts") && !/\.(test|emulator-test)\.ts$/.test(file))
+    .filter((file) => /buildStudentEmailBindingDoc\(/.test(readFileSync(join(SRC, file), "utf8")))
+    .map((file) => file.replace(/\\/g, "/"))
+    .sort();
+  assert.deepEqual(writers, [
+    "primaryEmailAuth.ts",
+    "studentEmailBinding.ts",
+    // FND-AUTHX-7/9: dry-run-by-default repair, run by an operator.
+    "studentEmailBindingAudit.ts",
+  ]);
+  const index = readFileSync(join(SRC, "index.ts"), "utf8");
+  assert.doesNotMatch(index, /studentEmailBindingAudit/);
+  const audit = readFileSync(join(SRC, "studentEmailBindingAudit.ts"), "utf8");
+  // Counts only, and never a query inside a transaction.
+  assert.doesNotMatch(audit, /logger\.|console\./);
+  assert.doesNotMatch(audit, /transaction\.get\(\s*[a-zA-Z.()"]*\.where\(/);
+  // No log line of the mailbox flow carries a hash of the mailbox (FND-AUTHX-8).
+  assert.doesNotMatch(primary, /emailHashPrefix/);
+  assert.doesNotMatch(primary, /logger\.\w+\([^)]*emailHash/);
 });

@@ -19,10 +19,17 @@ import {
 } from "./helpers.mjs";
 
 import {
+  collection,
   deleteField,
   doc,
+  documentId,
   getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
   serverTimestamp,
+  startAfter as startAfterDocument,
   setDoc,
   updateDoc,
   Timestamp,
@@ -199,29 +206,58 @@ test("P0-2: a participant of a blocked 1:1 room can still clear its own badge", 
   );
 });
 
-test("P0-2 retirement: per-message readBy receipts are refused except an old build's own-uid append (NEW-18); read state lives on the room", async () => {
+test("NEW-18: per-message readBy receipts are refused in every shape; read state lives on the room and still works", async () => {
   await seedRoom();
   const db = await kakaoSession(A);
-  // m1 was seeded without readBy: anything but [A] is refused …
-  await assertFails(
-    updateDoc(doc(db, "chat_rooms", ROOM, "messages", "m1"), {
-      readBy: [B, A],
-      updatedAt: serverTimestamp(),
-    })
-  );
-  await assertFails(
-    updateDoc(doc(db, "chat_rooms", ROOM, "messages", "m1"), {
-      readBy: [B],
-      updatedAt: serverTimestamp(),
-    })
-  );
-  // … and the transitional own-uid append never touches the room counters.
+  for (const readBy of [[B, A], [B], [A], []]) {
+    await assertFails(
+      updateDoc(doc(db, "chat_rooms", ROOM, "messages", "m1"), {
+        readBy,
+        updatedAt: serverTimestamp(),
+      })
+    );
+  }
+  // The current client's read action: reset own counter + stamp own lastReadAt.
   await assertSucceeds(
-    updateDoc(doc(db, "chat_rooms", ROOM, "messages", "m1"), {
-      readBy: [A],
-      updatedAt: serverTimestamp(),
+    updateDoc(doc(db, "chat_rooms", ROOM), {
+      [`unreadCounts.${A}`]: 0,
+      [`lastReadAt.${A}`]: serverTimestamp(),
     })
   );
+  const room = await assertSucceeds(getDoc(doc(db, "chat_rooms", ROOM)));
+  assert.equal(room.data().unreadCounts[A], 0);
+  assert.ok(room.data().lastReadAt[A]);
+});
+
+test("NEW-18 regression: the current client's message pagination (createdAt desc, id desc, limit, startAfter) still works for a participant and for nobody else", async () => {
+  await seedRoom();
+  const env = await getTestEnv();
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const admin = ctx.firestore();
+    for (let i = 2; i <= 7; i += 1) {
+      await setDoc(doc(admin, "chat_rooms", ROOM, "messages", `m${i}`), {
+        senderId: i % 2 === 0 ? B : A,
+        type: "text",
+        text: `message ${i}`,
+        createdAt: Timestamp.fromMillis(Date.now() - (10 - i) * 1000),
+      });
+    }
+  });
+  const db = await kakaoSession(A);
+  const messages = collection(db, "chat_rooms", ROOM, "messages");
+  const pageQuery = (...extra) =>
+    query(messages, orderBy("createdAt", "desc"), orderBy(documentId(), "desc"), ...extra, limit(3));
+  const first = await assertSucceeds(getDocs(pageQuery()));
+  assert.equal(first.size, 3);
+  const second = await assertSucceeds(
+    getDocs(pageQuery(startAfterDocument(first.docs[first.docs.length - 1])))
+  );
+  assert.equal(second.size, 3);
+  const seen = new Set([...first.docs, ...second.docs].map((d) => d.id));
+  assert.equal(seen.size, 6, "two disjoint pages");
+
+  await assertFails(getDocs(query(collection(await kakaoSession(OUTSIDER), "chat_rooms", ROOM, "messages"), orderBy("createdAt", "desc"), limit(3))));
+  await assertFails(getDocs(query(collection(await anon(), "chat_rooms", ROOM, "messages"), orderBy("createdAt", "desc"), limit(3))));
 });
 
 test("P0-2: clients cannot stamp the server-only accounting marker on a message", async () => {

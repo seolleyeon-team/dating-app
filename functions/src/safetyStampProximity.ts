@@ -18,7 +18,9 @@
  *                cancelled / no-show, and its account is not withdrawn,
  *                suspended or banned.
  *   evidence     the caller reports the advertisement it observed. The server
- *                maps it to an eligible counterpart or refuses.
+ *                maps it to an eligible counterpart or refuses. A request
+ *                without evidence is refused: there is one contract, and no
+ *                self-attested path for any room kind or client build.
  *
  * Evidence model. Every participant advertises a beacon the SERVER issued for
  * this promise (prepareSafetyStampProximity):
@@ -80,25 +82,22 @@ export const SAFETY_STAMP_NAMELESS_CLOCK_GRACE_MS = 5 * 60 * 1000;
 /** One switch for the nameless (iOS background) path. */
 export const SAFETY_STAMP_ACCEPT_NAMELESS_SIGHTING = true;
 
-/**
- * A request without evidence comes from a client built before this contract.
- *
- *   refuse                   fail safe: no stamp without server-checked
- *                            evidence (the default).
- *   accept_two_person_rooms  transition only: a two-person room keeps the old
- *                            self-attested behaviour; the stamp is recorded as
- *                            `legacy_client_unverified`. A team room is refused
- *                            either way (an old client cannot tell the sides
- *                            apart).
- */
-export type SafetyStampLegacyClientPolicy = "refuse" | "accept_two_person_rooms";
-export const SAFETY_STAMP_LEGACY_CLIENT_POLICY: SafetyStampLegacyClientPolicy = "refuse";
-
 export const SAFETY_STAMP_STATE_COLLECTION = "safetyStampState";
 export const SAFETY_STAMP_PROXIMITY_DOC = "proximity";
 const STATE_EXPIRE_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
 
 const SEASON_ROOM_PREFIX = "season_";
+
+/**
+ * §17.2 — a room id as it may appear in a log line. A direct room id is made
+ * of both participants' uids (`dm_<uid>_<uid>`, and older shapes), so it is
+ * never logged; only an id that is positively a season room (`season_<match
+ * id>`) is passed through. The promise id next to it still identifies the
+ * event for an operator.
+ */
+export function roomIdForLog(roomId: string): string {
+  return roomId.startsWith(SEASON_ROOM_PREFIX) ? roomId : "(direct room)";
+}
 const SEASON_MATCHES = "eventThreeVsThreeMatches";
 const SEASON_MEETING_EVENT_TYPE = "season_meeting";
 const BLIND_MEETING_GROUP_ROOM_TYPE = "blind_meeting_group";
@@ -372,16 +371,6 @@ export function evaluateProximityEvidence(params: {
   return { ok: false, reason: "nameless_not_accepted" };
 }
 
-/** What happens to a request that carries no evidence at all. */
-export function decideLegacySubmission(params: {
-  policy: SafetyStampLegacyClientPolicy;
-  mode: "one_to_one" | "team";
-}): "accept_unverified" | "refuse" {
-  return params.policy === "accept_two_person_rooms" && params.mode === "one_to_one"
-    ? "accept_unverified"
-    : "refuse";
-}
-
 // ---------------------------------------------------------------------------
 // Firestore
 // ---------------------------------------------------------------------------
@@ -502,7 +491,7 @@ export const prepareSafetyStampProximity = onCall(
         blindSeatStatuses,
       });
       if (!sides.ok) {
-        logger.info("safety stamp proximity refused: sides", { roomId, promiseId, reason: sides.reason });
+        logger.info("safety stamp proximity refused: sides", { room: roomIdForLog(roomId), promiseId, reason: sides.reason });
         throw new HttpsError(
           "failed-precondition",
           "지금은 안전도장을 찍을 수 없어요.",

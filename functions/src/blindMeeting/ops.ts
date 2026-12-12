@@ -13,6 +13,7 @@ import { FieldPath, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
+import { isSingleDocumentId } from "../shared/docId";
 import { NOTIFICATION_DISPATCH_LOG_COLLECTION } from "../shared/notify";
 import { BLIND_MEETING_NOTIFICATION_TEMPLATES } from "./notifications";
 import { BLIND_MEETING_CALLABLE_OPTIONS } from "./runtime";
@@ -28,6 +29,7 @@ import {
   asNum,
   asStr,
   asTrimmedOrNull,
+  isBlindMeetingId,
   isRecord,
 } from "./types";
 
@@ -98,7 +100,7 @@ async function getBlindMeetingOpsDetailHandler(request: AdminRequest) {
   requireAdmin(request);
   const data = getData(request);
   const meetingId = asTrimmedOrNull(data.meetingId);
-  if (!meetingId) {
+  if (!meetingId || !isBlindMeetingId(meetingId)) {
     throw new HttpsError("invalid-argument", "meetingId가 필요해요.");
   }
 
@@ -165,7 +167,7 @@ async function forceBlindMeetingRematchHandler(request: AdminRequest) {
   const adminUid = requireAdmin(request);
   const data = getData(request);
   const meetingId = asTrimmedOrNull(data.meetingId);
-  if (!meetingId) {
+  if (!meetingId || !isBlindMeetingId(meetingId)) {
     throw new HttpsError("invalid-argument", "meetingId가 필요해요.");
   }
   const meeting = await loadMeeting(meetingId);
@@ -202,7 +204,7 @@ async function triggerBlindMeetingReplacementHandler(request: AdminRequest) {
   const data = getData(request);
   const meetingId = asTrimmedOrNull(data.meetingId);
   const userId = asTrimmedOrNull(data.userId);
-  if (!meetingId || !userId) {
+  if (!meetingId || !userId || !isBlindMeetingId(meetingId) || !isSingleDocumentId(userId)) {
     throw new HttpsError("invalid-argument", "meetingId와 userId가 필요해요.");
   }
   const offered = await handleVacancy({
@@ -332,7 +334,7 @@ async function listBlindMeetingNotificationDispatchesHandler(request: AdminReque
     requireAdmin(request);
     const data = getData(request);
     const meetingId = asTrimmedOrNull(data.meetingId);
-    if (!meetingId || !/^[A-Za-z0-9_-]{1,128}$/.test(meetingId)) {
+    if (!meetingId || !isBlindMeetingId(meetingId)) {
       throw new HttpsError("invalid-argument", "meetingId가 필요해요.");
     }
     return loadBlindMeetingDispatches(meetingId);

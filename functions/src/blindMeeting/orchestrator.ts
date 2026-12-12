@@ -14,10 +14,7 @@ import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
-import {
-  loadCampusLifeZoneActivation,
-  loadCampusLifeZoneEnforced,
-} from "../campusLifeZoneActivation";
+import { intersectCampusLifeZones } from "../campusLifeZoneEligibility";
 import {
   BLIND_MEETING_GROUP_SIZE,
   BLIND_MEETING_TEAM_SIZE,
@@ -38,6 +35,7 @@ import {
   standardPool,
 } from "./matching";
 import { CURRENT_MATCHING_CONFIG } from "./matchingConfig";
+import { finalRosterSharesCampusLifeZone } from "./automaticReplacement";
 import { confirmLegacyAwaitingAcceptanceMeeting } from "./legacyAcceptance";
 import { openGroupChatForConfirmedMeeting } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
@@ -71,6 +69,7 @@ import {
   addSafetyFlag,
   appendSystemMessage,
   applyRestriction,
+  blindMeetingCampusLifeZones,
   buildPublicProfile,
   createOpsReview,
   db,
@@ -89,6 +88,7 @@ import {
   reloadWaitingApplications,
   loadParticipants,
   loadPolicy,
+  deletePublicProfilesOfCancelledMeeting,
   loadRecentNoShowCount,
   loadSafetyFlags,
   pairKey,
@@ -122,6 +122,7 @@ import {
   isDateKeyWithinWindow,
   isPastDateKey,
   isValidDateKey,
+  isVacatedSeatServerStatus,
   isValidSlotId,
   normalizeDateKeys,
   readDateKeys,
@@ -215,22 +216,10 @@ async function runMatchingForDatePage(
   if (isPastDateKey(dateKey, Date.now())) return nothing;
 
   const policy = options.policy ?? (await loadPolicy());
-  // 생활권 hard filter 의 rollout activation. OFF 면 생활권 조건만 비활성이고
-  // DNA/가용일/차단/안전 등 나머지 조건은 전부 그대로 적용된다.
-  const activation = await loadCampusLifeZoneActivation(db());
-  if (activation.state === "unknown") {
-    // 정책 상태를 모른 채 6인을 확정하지 않는다. OFF 로 가정하면 활성화된
-    // 정책을 무시하고 cross-zone 미팅을 만들 수 있고, ON 으로 가정하면 준비
-    // 단계에서 정상 신청자를 전부 떨어뜨린다. 이번 실행만 건너뛰고 다음
-    // 스케줄에서 다시 시도한다 (신청은 그대로 열려 있다).
-    logger.error("blindMeeting matching skipped: activation unknown", {
-      code: "campusLifeZoneActivationReadFailure",
-      campusLifeZoneActivationState: "unknown",
-      dateKey,
-    });
-    return nothing;
-  }
-  const campusLifeZoneEnforced = activation.state === "enforced";
+  // The campus-life-zone constraint has no rollout state any more (owner
+  // decision 2026-12-12): the matcher applies it unconditionally and the
+  // creating transaction re-checks it on the members' own documents. No
+  // config document is read for it.
   const page = await loadOpenApplicationsPage(dateKey, {
     limit: options.maxApplications,
     startAfterUserId: options.startAfterUserId,
@@ -276,8 +265,7 @@ async function runMatchingForDatePage(
         remaining,
         dateKey,
         alcoholFree,
-        CURRENT_MATCHING_CONFIG,
-        campusLifeZoneEnforced
+        CURRENT_MATCHING_CONFIG
       );
       if (proposal == null) break;
 
@@ -542,14 +530,12 @@ export async function createMeetingFromProposal(
 
   // 최종 안전망: 여섯 명이 실제로 함께 만날 수 있는 공통 생활권이 있어야 한다.
   // 후보 생성 단계에서 이미 걸러지지만, 확정 직전에 다시 확인한다.
-  // rollout activation 이 OFF 면 이 조건만 건너뛴다.
+  // Unconditional: no activation state, no config document.
   const proposalZones = sharedCampusLifeZones([
     ...proposal.teamA,
     ...proposal.teamB,
   ]);
-  // 최종 그물: 상태를 모르면 만들지 않는다 (확정은 되돌리기 어렵다).
-  const creationActivation = await loadCampusLifeZoneActivation(db());
-  if (creationActivation.state !== "off" && proposalZones.length === 0) {
+  if (proposalZones.length === 0) {
     logger.warn("blindMeeting proposal rejected: no shared campus life zone", {
       dateKey: proposal.dateKey,
     });
@@ -673,6 +659,21 @@ export async function createMeetingFromProposal(
         });
         return false;
       }
+    }
+
+    // Owner decision 2026-12-12: the same campus life zone is re-checked in
+    // the transaction that creates the meeting, on the `users` documents read
+    // by it — not on the proposal's snapshot. A member without a valid zone,
+    // or six members without a common one, are not matched. No flag.
+    const liveZones = intersectCampusLifeZones(
+      userSnaps.map((userSnap) => blindMeetingCampusLifeZones(userSnap.data()))
+    );
+    if (liveZones.length === 0) {
+      logger.info("blindMeeting claim rejected: no common campus life zone at claim", {
+        code: "blindMeetingZoneRecheckFailed",
+        dateKey: proposal.dateKey,
+      });
+      return false;
     }
 
     // 확정 시점 성별 스냅샷 (불변 근거). 이후 사용자가 프로필을 바꾸거나 필드가
@@ -1229,10 +1230,6 @@ export async function handleVacancy(params: {
     alcoholFree: meeting.isAlcoholFree,
     urgent: params.urgent,
     limit: policy.replacementOfferWaveSize,
-    // 대체 참가자 제안도 상태를 모르면 생활권을 강제한다 (제안은 보류 가능).
-    campusLifeZoneEnforced: await loadCampusLifeZoneEnforced(db(), {
-      unknownAs: "enforced",
-    }),
   });
 
   // 이탈자 상태 표시는 FSM이 허용하는 경우에만 한다. 초대 거절자는 이미
@@ -1291,7 +1288,6 @@ export async function handleVacancy(params: {
       kind: "replacement_offer",
       deeplinkId: offerRef.id,
       dedupeSuffix: params.vacantUserId,
-      relatedUserIds: [params.vacantUserId],
       data: { offerId: offerRef.id },
     });
   }
@@ -1441,6 +1437,45 @@ export async function respondReplacementOffer(params: {
         meetingId,
         hasJoinerGender: joinerGender != null,
         hasVacantGender: vacantGender != null,
+      });
+      return { ok: false as const, code: "not_available" as const };
+    }
+
+    // Owner decision 2026-12-12 (same campus life zone, re-checked by the
+    // final server transaction): the joiner and everybody who keeps a seat
+    // must share a valid zone on the `users` documents read HERE. The offer
+    // was made from a candidate snapshot (handleVacancy) that may be days
+    // old; a zone changed, removed or corrupted since then refuses the join.
+    // A seat that is still vacated is nobody. One read for all documents.
+    const stayingIds = participantIds.filter((id) => id !== vacantUserId);
+    const stayingSnaps =
+      stayingIds.length > 0
+        ? await tx.getAll(
+            ...stayingIds.map((id) => db().collection("users").doc(id)),
+            ...stayingIds.map((id) =>
+              meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).doc(id)
+            )
+          )
+        : [];
+    if (
+      !finalRosterSharesCampusLifeZone({
+        users: [joinerUserSnap, ...stayingSnaps.slice(0, stayingIds.length)],
+        newcomerIds: new Set([params.userId]),
+        vacatedSeatIds: new Set(
+          stayingSnaps
+            .slice(stayingIds.length)
+            .filter(
+              (seat) =>
+                seat.exists &&
+                isVacatedSeatServerStatus(seat.data()?.serverStatus ?? seat.data()?.status)
+            )
+            .map((seat) => seat.id)
+        ),
+      })
+    ) {
+      logger.info("blindMeeting replacement rejected: no common campus life zone at commit", {
+        code: "blindMeetingZoneRecheckFailed",
+        meetingId,
       });
       return { ok: false as const, code: "not_available" as const };
     }
@@ -1673,7 +1708,6 @@ async function finalizeCancellationWithoutReplacement(params: {
     bodyOverride:
       "참가자 한 분이 참석하지 못했어요. 다섯 명으로 진행할지 선택해주세요.",
     dedupeSuffix: params.userId,
-    relatedUserIds: [params.userId],
   });
 }
 
@@ -2009,6 +2043,19 @@ export async function cancelMeeting(
     await setGroupChatWritable(meeting.groupChatId, false, "read_only");
   }
 
+  // FND-BLINDX-7: nobody is shown a team of a meeting that will not happen.
+  // A failure here must not keep the cancellation from being announced; the
+  // residue script (blindx_residue_correction.mjs --task cancelled-profiles)
+  // clears what a failed attempt leaves.
+  try {
+    await deletePublicProfilesOfCancelledMeeting(meetingId);
+  } catch (error) {
+    logger.error("blindMeeting cancelled-meeting profile purge failed", {
+      meetingId,
+      error,
+    });
+  }
+
   await notifyBlindMeeting({
     userIds: meeting.participantIds,
     meetingId,
@@ -2025,14 +2072,16 @@ export async function markSafetyStamp(params: {
   meetingId: string;
   userId: string;
   phase: "meetup" | "goodbye";
-  verification: Record<string, unknown> | null;
   /**
    * FND-STAMP-1: the advertisement the caller's device observed
    * ({serviceUuid, token}). The server maps it to an eligible member of the
-   * OPPOSING team or refuses (stampProximity.ts). Absent on a client built
-   * before the contract.
+   * OPPOSING team or refuses (stampProximity.ts). A request without it is
+   * refused. Nothing else of the device's check is accepted: the seat
+   * document is readable by all six participants (FND-BLINDX-12).
    */
   proximity?: unknown;
+  /** Server clock override for tests (the arrival window, the token slot). */
+  nowMs?: number;
 }): Promise<void> {
   const meeting = await loadMeeting(params.meetingId);
   if (!meeting.participantIds.includes(params.userId)) {
@@ -2084,16 +2133,16 @@ export async function markSafetyStamp(params: {
         userId: params.userId,
         phase: "meetup",
         proximity: params.proximity,
+        nowMs: params.nowMs,
       });
       await updateParticipant(params.meetingId, params.userId, {
         status: "attended",
         extra: {
           checkInStatus: "completed",
           checkInAt: FieldValue.serverTimestamp(),
-          // verifierUserId and proximityEvidence are the SERVER's: a value
-          // the client put there is overwritten.
+          // Server-built only (the caller, the server's verdict): no
+          // client-supplied field is stored on the seat document.
           checkInVerification: {
-            ...(params.verification ?? {}),
             verifierUserId: params.userId,
             proximityEvidence,
           },
@@ -2153,13 +2202,13 @@ export async function markSafetyStamp(params: {
       userId: params.userId,
       phase: "goodbye",
       proximity: params.proximity,
+      nowMs: params.nowMs,
     });
     await updateParticipant(params.meetingId, params.userId, {
       extra: {
         checkOutStatus: "completed",
         checkOutAt: FieldValue.serverTimestamp(),
         checkOutVerification: {
-          ...(params.verification ?? {}),
           verifierUserId: params.userId,
           proximityEvidence,
         },
@@ -2450,10 +2499,28 @@ export async function resolveMutualMatches(
     // 알림도 영영 생기지 않는다. 아래 단계는 모두 멱등이라 이어서 끝낸다
     // (ensureDirectChat 은 있는 방을 그대로 두고, 알림은 dedupe key 를 쓴다).
     const complete = await db().runTransaction(async (tx) => {
-      const snap = await tx.get(matchRef);
+      const [snap, chooserUser, partnerUser] = await tx.getAll(
+        matchRef,
+        db().collection("users").doc(chooserUid),
+        db().collection("users").doc(partnerUid)
+      );
       if (snap.exists) {
         const chatRoomId = snap.data()?.chatRoomId;
         return typeof chatRoomId === "string" && chatRoomId.length > 0;
+      }
+      // Owner decision 2026-12-12 (same campus life zone for every match,
+      // re-checked by the final server transaction): the mutual choice
+      // becomes a match only while both accounts exist and share a valid
+      // zone on the `users` documents read HERE. The meeting itself was
+      // matched days earlier; a zone changed, removed or corrupted since —
+      // or an account that is gone — records no match and opens no room.
+      if (
+        intersectCampusLifeZones([
+          blindMeetingCampusLifeZones(chooserUser.data()),
+          blindMeetingCampusLifeZones(partnerUser.data()),
+        ]).length === 0
+      ) {
+        return "zone_refused" as const;
       }
       tx.set(matchRef, {
         meetingId,
@@ -2462,6 +2529,13 @@ export async function resolveMutualMatches(
       });
       return false;
     });
+    if (complete === "zone_refused") {
+      logger.info("blindMeeting mutual choice not matched: no common campus life zone", {
+        code: "blindMeetingZoneRecheckFailed",
+        meetingId,
+      });
+      continue;
+    }
     if (complete) continue;
 
     const roomId = await ensureDirectChat(chooserUid, partnerUid);

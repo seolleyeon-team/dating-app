@@ -747,20 +747,17 @@ class BlindMeetingRepository {
   }
 
   /// [proximity] is the advertisement this device observed ({serviceUuid,
-  /// token}); the server refuses a first stamp without it.
-  ///
-  /// [verification] is stored on the caller's seat, which the other five
-  /// participants can read: never put a location in it.
+  /// token}); the server refuses a first stamp without it. Nothing else is
+  /// sent: the seat the stamp is recorded on is readable by the other five
+  /// participants, and the server writes that record itself.
   Future<void> markSafetyStamp({
     required String meetingId,
     required String phase,
-    Map<String, dynamic>? verification,
     Map<String, dynamic>? proximity,
   }) async {
     await _call('markBlindMeetingSafetyStamp', {
       'meetingId': meetingId,
       'phase': phase,
-      if (verification != null) 'verification': verification,
       if (proximity != null) 'proximity': proximity,
     });
   }

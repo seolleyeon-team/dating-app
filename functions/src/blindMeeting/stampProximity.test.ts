@@ -7,13 +7,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { SAFETY_STAMP_LEGACY_CLIENT_POLICY } from "../safetyStampProximity";
 import { BLIND_MEETING_ACTIONS } from "./callables";
 import {
+  BLIND_ARRIVAL_STAMP_CLOSE_AFTER_MS,
+  BLIND_ARRIVAL_STAMP_OPEN_BEFORE_MS,
   BLIND_MEETING_STAMP_BEACON_SCOPE,
   BLIND_STAMP_PROXIMITY_MESSAGES,
   blindStampProximityError,
+  evaluateBlindArrivalStampWindow,
 } from "./stampProximity";
+import { BLIND_MEETING_ID_PATTERN, isBlindMeetingId } from "./types";
 
 const src = (...parts: string[]) =>
   readFileSync(join(__dirname, "..", "..", "src", ...parts), "utf8");
@@ -38,14 +41,52 @@ describe("FND-STAMP-1: blind 3:3 stamp proximity", () => {
     }
   });
 
-  it("an installed old client is handled by the same policy switch as the 1:1 stamp", () => {
-    assert.equal(SAFETY_STAMP_LEGACY_CLIENT_POLICY, "refuse");
+  it("a request without evidence is refused: no policy switch, no self-attested path", () => {
+    assert.doesNotMatch(moduleSource, /LEGACY|decideLegacySubmission|legacy_client_unverified/);
     assert.match(
       moduleSource,
-      /decideLegacySubmission\(\{\s*policy: SAFETY_STAMP_LEGACY_CLIENT_POLICY,/
+      /if \(claim == null\) \{[\s\S]{0,300}?throw blindStampProximityError\("proximity_evidence_required"\);\s*\}/
     );
-    // No policy of its own.
-    assert.doesNotMatch(moduleSource, /policy:\s*"(refuse|accept[a-z_]*)"/);
+  });
+
+  it("FND-BLINDX-12: the arrival stamp is bounded by the server clock around scheduledStartAt", () => {
+    const start = 1_800_000_000_000;
+    const at = (deltaMin: number) =>
+      evaluateBlindArrivalStampWindow({ nowMs: start + deltaMin * 60_000, scheduleStartMs: start });
+    assert.deepEqual(at(-21), { ok: false, reason: "too_early" });
+    assert.deepEqual(at(-20), { ok: true });
+    assert.deepEqual(at(0), { ok: true });
+    assert.deepEqual(at(65), { ok: true });
+    assert.deepEqual(at(66), { ok: false, reason: "too_late" });
+    assert.deepEqual(
+      evaluateBlindArrivalStampWindow({ nowMs: start, scheduleStartMs: null }),
+      { ok: false, reason: "schedule_missing" }
+    );
+    // The window is the lifecycle's own check-in reminder window.
+    assert.equal(BLIND_ARRIVAL_STAMP_OPEN_BEFORE_MS, 15 * 60 * 1000);
+    assert.equal(BLIND_ARRIVAL_STAMP_CLOSE_AFTER_MS, 60 * 60 * 1000);
+    assert.match(src("blindMeeting", "scheduled.ts"), /now - 60 \* MINUTE_MS,\s*now \+ 15 \* MINUTE_MS/);
+    // Checked before any evidence, on the arrival phase only.
+    const verify = moduleSource.slice(moduleSource.indexOf("export async function verifyBlindMeetingStampProximity("));
+    assert.ok(verify.indexOf("evaluateBlindArrivalStampWindow(") < verify.indexOf("readProximityClaim("));
+    assert.match(verify, /if \(phase === "meetup"\) \{\s*const window = evaluateBlindArrivalStampWindow/);
+  });
+
+  it("FND-BLINDX-12: the seat document gets a server-built record only", () => {
+    assert.doesNotMatch(orchestratorSource, /params\.verification/);
+    assert.doesNotMatch(src("blindMeeting", "callables.ts"), /data\.verification/);
+  });
+
+  it("FND-BLINDX-10: a meeting id is one anchored document id", () => {
+    assert.equal(BLIND_MEETING_ID_PATTERN.source, "^[A-Za-z0-9_-]{1,128}$");
+    for (const bad of ["a/b", "m/participants/u", "", " ", "a b", ".", "..", "x".repeat(129)]) {
+      assert.equal(isBlindMeetingId(bad), false, JSON.stringify(bad));
+    }
+    assert.equal(isBlindMeetingId("Zx09_-abcDEF"), true);
+    assert.match(
+      src("blindMeeting", "callables.ts"),
+      /function requireMeetingId\([^)]*\): string \{[^}]*isBlindMeetingId\(meetingId\)/
+    );
   });
 
   it("sides and evidence are decided by STAMP's functions; nothing is re-implemented here", () => {

@@ -5,17 +5,22 @@
 // postId 기반 Firestore 상세 조회 + 댓글/답글/좋아요
 // =============================================================================
 
+import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:cloud_functions/cloud_functions.dart'
+    show FirebaseFunctionsException;
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
 
 import '../../../data/models/community/post_model.dart';
 import '../../../data/repositories/firestore_community_repository.dart';
 import '../../../data/repositories/community_repository.dart';
 import '../../../core/constants/app_colors.dart';
+import '../providers/community_provider.dart';
 import '../widgets/community_post_delete_flow.dart';
 import '../widgets/community_report_block_flow.dart';
 
@@ -38,15 +43,33 @@ class _AppColors {
 class PostDetailScreen extends StatefulWidget {
   final String postId;
 
-  const PostDetailScreen({super.key, required this.postId});
+  /// Tests inject a fake; production reads Firestore.
+  @visibleForTesting
+  final CommunityRepository? repository;
+
+  /// Tests supply the signed-in uid instead of FirebaseAuth.
+  @visibleForTesting
+  final String? Function()? currentUserId;
+
+  const PostDetailScreen({
+    super.key,
+    required this.postId,
+    this.repository,
+    this.currentUserId,
+  });
+
+  /// What a reader sees for a post that is gone. The same words whether the
+  /// author deleted it or it was taken down: the two are indistinguishable
+  /// on purpose.
+  static const String unavailableMessage = '삭제된 게시글이에요';
 
   @override
   State<PostDetailScreen> createState() => _PostDetailScreenState();
 }
 
 class _PostDetailScreenState extends State<PostDetailScreen> {
-  final FirestoreCommunityRepository _repository =
-      FirestoreCommunityRepository();
+  late final CommunityRepository _repository =
+      widget.repository ?? FirestoreCommunityRepository();
   final TextEditingController _commentController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   Map<String, bool> _likedComments = {};
@@ -56,6 +79,19 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
 
   bool _isLoading = true;
   bool _isSubmittingComment = false;
+
+  /// The post was deleted, taken down or is missing. Final for this screen:
+  /// once set nothing of the post or its comments is held or rendered, and
+  /// no later result of a read that was already in flight is applied.
+  bool _postGone = false;
+
+  /// Server push for "this post may still be shown" (FND-MOD-1). The rules
+  /// do not re-evaluate what this screen already loaded, so the screen
+  /// watches the post document for as long as it shows the post.
+  StreamSubscription<bool>? _availabilitySub;
+
+  /// The author is deleting this post right now (see [_deletePost]).
+  bool _deletingOwnPost = false;
 
   /// P0-3: 내 글/댓글 여부는 비공개 소유권 매핑으로만 안다 (public 문서에는
   /// 작성자가 없다). 실패하면 false — 삭제 대신 신고 버튼이 보일 뿐이다.
@@ -71,24 +107,107 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
   @override
   void initState() {
     super.initState();
+    _watchAvailability();
     _initialize();
   }
 
   @override
   void dispose() {
+    unawaited(_availabilitySub?.cancel());
+    _availabilitySub = null;
     _commentController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
+  void _watchAvailability() {
+    final Stream<bool> availability;
+    try {
+      availability = _repository.watchPostAvailable(widget.postId);
+    } catch (_) {
+      // No listener could be attached; the one-shot reads still refuse a
+      // post that is gone.
+      return;
+    }
+    _availabilitySub = availability.listen((available) {
+      if (!available) _handlePostGone();
+    }, onError: (Object _) {});
+  }
+
+  /// Drops everything this screen holds of the post and leaves.
+  ///
+  /// Called when the post listener reports the post gone, and when a read
+  /// finds it gone. Idempotent.
+  void _handlePostGone() {
+    if (_postGone) return;
+    _postGone = true;
+    unawaited(_availabilitySub?.cancel());
+    _availabilitySub = null;
+    _commentController.clear();
+    if (!mounted) return;
+
+    setState(() {
+      _post = null;
+      _comments = [];
+      _likedComments = {};
+      _myCommentIds = const {};
+      _isMyPost = false;
+      _isPostLiked = false;
+      _replyTargetCommentId = null;
+      _replyTargetPreview = null;
+      _isSubmittingComment = false;
+      _isLoading = false;
+    });
+
+    // The feed, "my posts" and the "mine" marks drop it too.
+    try {
+      context.read<CommunityProvider>().removePost(widget.postId);
+    } catch (_) {
+      // No provider above this route (a deep link opened the screen alone).
+    }
+
+    if (_deletingOwnPost) return;
+
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(content: Text(PostDetailScreen.unavailableMessage)),
+      );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive) return;
+      final navigator = Navigator.of(context);
+      if (route.isCurrent) {
+        // `true`: the list this screen was opened from reloads.
+        navigator.pop(true);
+      } else {
+        // Something is open above (a sheet or a dialog): take this screen
+        // out from under it instead of closing that.
+        navigator.removeRoute(route);
+      }
+    });
+  }
+
+  String? _resolveCurrentUserId() {
+    final override = widget.currentUserId;
+    final uid =
+        (override != null ? override() : FirebaseAuth.instance.currentUser?.uid)
+            ?.trim() ??
+        '';
+    return uid.isEmpty ? null : uid;
+  }
+
   Future<void> _initialize() async {
     try {
-      final firebaseUid = FirebaseAuth.instance.currentUser?.uid.trim() ?? '';
-      final userId = firebaseUid.isEmpty ? null : firebaseUid;
+      final userId = _resolveCurrentUserId();
       final post = await _repository.fetchPostDetail(widget.postId);
 
       if (post == null) {
-        throw Exception('게시글을 찾을 수 없습니다.');
+        // Deleted, taken down or missing: the read is refused the same way.
+        _handlePostGone();
+        return;
       }
 
       final comments = await _repository.fetchComments(widget.postId);
@@ -112,7 +231,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         }
       }
 
-      if (!mounted) return;
+      // The post went away while this was loading: nothing is applied.
+      if (!mounted || _postGone) return;
 
       setState(() {
         _currentUserId = userId;
@@ -124,8 +244,10 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         _likedComments = likedComments;
         _isLoading = false;
       });
+    } on CommunityPostUnavailableException {
+      _handlePostGone();
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _postGone) return;
 
       setState(() {
         _isLoading = false;
@@ -154,8 +276,20 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
   }
 
   Future<void> _refreshDetail() async {
-    final post = await _repository.fetchPostDetail(widget.postId);
-    final comments = await _repository.fetchComments(widget.postId);
+    if (_postGone) return;
+    final PostModel? post;
+    final List<CommunityCommentModel> comments;
+    try {
+      post = await _repository.fetchPostDetail(widget.postId);
+      if (post == null) {
+        _handlePostGone();
+        return;
+      }
+      comments = await _repository.fetchComments(widget.postId);
+    } on CommunityPostUnavailableException {
+      _handlePostGone();
+      return;
+    }
     final ownership = await _loadOwnership();
 
     bool isLiked = _isPostLiked;
@@ -179,7 +313,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
       }
     }
 
-    if (!mounted) return;
+    if (!mounted || _postGone) return;
     setState(() {
       _post = post;
       _comments = comments;
@@ -194,6 +328,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
     if (_currentUserId == null || _currentUserId!.isEmpty || _post == null) {
       return;
     }
+    if (_postGone) return;
 
     HapticFeedback.lightImpact();
 
@@ -225,7 +360,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
       );
       _didMutate = true;
     } catch (e) {
-      if (!mounted) return;
+      // Never put a held copy back once the post is gone.
+      if (!mounted || _postGone) return;
 
       setState(() {
         _isPostLiked = previousLiked;
@@ -243,14 +379,18 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
     if (post == null || !_isMyPost) return;
 
     final confirmed = await confirmCommunityPostDeletion(context);
-    if (!confirmed || !mounted) return;
+    if (!confirmed || !mounted || _postGone) return;
 
+    // The post listener will report this very deletion. The delete flow owns
+    // the exit, so the listener only clears the screen.
+    _deletingOwnPost = true;
     try {
       await _repository.softDeletePost(postId: post.postId);
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } catch (_) {
-      if (!mounted) return;
+      _deletingOwnPost = false;
+      if (!mounted || _postGone) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('게시글을 삭제하지 못했어요. 잠시 후 다시 시도해주세요.')),
       );
@@ -270,7 +410,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         reason: reason,
       ),
     );
-    if (reported && mounted) Navigator.of(context).pop(true);
+    // A post that went away meanwhile already took this screen out.
+    if (reported && mounted && !_postGone) Navigator.of(context).pop(true);
   }
 
   Future<void> _reportComment(CommunityCommentModel comment) async {
@@ -295,6 +436,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
   Future<void> _submitComment() async {
     final text = _commentController.text.trim();
     if (text.isEmpty || _isSubmittingComment) return;
+    if (_postGone || _post == null) return;
     if (_currentUserId == null || _currentUserId!.isEmpty) return;
 
     setState(() {
@@ -327,13 +469,25 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
           curve: Curves.easeOut,
         );
       });
+    } on CommunityPostUnavailableException {
+      _handlePostGone();
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _postGone) return;
+      if (e is FirebaseFunctionsException && e.code == 'not-found') {
+        // Nothing can be written under a post that is gone. A fresh read
+        // decides whether that is what happened.
+        try {
+          await _refreshDetail();
+        } catch (_) {
+          // The read failed for another reason; the message below stands.
+        }
+        if (!mounted || _postGone) return;
+      }
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text('댓글 등록에 실패했어요: $e')));
     } finally {
-      if (mounted) {
+      if (mounted && !_postGone) {
         setState(() {
           _isSubmittingComment = false;
         });
@@ -343,6 +497,7 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
 
   Future<void> _toggleCommentLike(String commentId) async {
     if (_currentUserId == null || _currentUserId!.isEmpty) return;
+    if (_postGone) return;
 
     final previousLikedMap = Map<String, bool>.from(_likedComments);
     final previousComments = List<CommunityCommentModel>.from(_comments);
@@ -376,7 +531,8 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
         userId: _currentUserId!,
       );
     } catch (e) {
-      if (!mounted) return;
+      // Never put the held comments back once the post is gone.
+      if (!mounted || _postGone) return;
 
       setState(() {
         _likedComments = previousLikedMap;
@@ -484,10 +640,13 @@ class _PostDetailScreenState extends State<PostDetailScreen> {
                     child: _isLoading
                         ? const Center(child: CupertinoActivityIndicator())
                         : _post == null
-                        ? const Center(
+                        ? Center(
                             child: Text(
-                              '게시글을 찾을 수 없어요',
-                              style: TextStyle(
+                              _postGone
+                                  ? PostDetailScreen.unavailableMessage
+                                  : '게시글을 찾을 수 없어요',
+                              key: const ValueKey('post-detail-empty-state'),
+                              style: const TextStyle(
                                 fontFamily: 'NanumSquareRound',
                                 fontSize: 16,
                                 fontWeight: FontWeight.w700,

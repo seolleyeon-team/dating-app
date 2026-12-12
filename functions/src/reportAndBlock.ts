@@ -57,7 +57,7 @@
  *       the identity (linkOpenCaseToIdentity), so it follows a
  *       re-registration; the deleted profile is never restored.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 
 import {
   FieldValue,
@@ -101,6 +101,13 @@ const MAX_LEGACY_OPEN_REPORT_CANDIDATES = 10;
  * of the same pair (set when a report is filed after the first one was closed).
  */
 export const PAIR_LATEST_REPORT_FIELD = "pairLatestReportId";
+
+/**
+ * FND-MOD-6 — a report against a uid without an account document answers no
+ * sooner than this (plus 0..jitter ms), whatever was found and stored.
+ */
+export const REPORT_AFTER_WITHDRAWAL_RESPONSE_FLOOR_MS = 1200;
+export const REPORT_AFTER_WITHDRAWAL_RESPONSE_JITTER_MS = 400;
 
 /**
  * Deterministic id of the first account report of one reporter → reported
@@ -257,6 +264,10 @@ export function buildReportAndBlockPlan(params: {
           toUserId: reportedUid,
           reason: "user_report",
           source: "report",
+          // G11 / AUD-05: the one edge its owner chose. firestore.rules let an
+          // owner read only edges with this marker; the reverse edge below,
+          // contact-derived edges and carried-over edges never carry it.
+          ownerVisible: true,
         },
       },
       {
@@ -330,8 +341,11 @@ export type InteractionEvidenceKind =
  * with each other. Document gets by deterministic id only (no query, no
  * index): the 1:1 room and the match keep both uids after a deletion
  * (accountDeletionSocialCleanup closes / ends them), blindMeetingHistory is
- * kept on purpose, reports are never deleted. Likes, asks, blocks and
- * friendships are hard-deleted and therefore prove nothing here.
+ * kept on purpose. A report of the pair proves it only while it exists: a
+ * closed report is destroyed with its material (safety/reportClosure.ts), so
+ * the two report lookups find an OPEN report or one that is still held for a
+ * follow-up. Likes, asks, blocks and friendships are hard-deleted and
+ * therefore prove nothing here.
  */
 export async function findRetainedInteraction(
   firestore: Firestore,
@@ -467,6 +481,13 @@ export function createReportAndBlockUserFunction(
       const reportAfterWithdrawal = async (): Promise<Record<string, unknown>> => {
         const response = { reportId: anchorRef.id, blockedBothDirections: false };
         let stored = false;
+        // FND-MOD-6: the answer is the same for "never existed", "withdrew, no
+        // interaction" and "report stored" — and so is the time it takes: the
+        // same lookups run in every case and the call does not return before
+        // a fixed floor plus jitter, which covers the extra transaction of the
+        // stored case.
+        const releaseAtMs = Date.now() + REPORT_AFTER_WITHDRAWAL_RESPONSE_FLOOR_MS +
+          randomInt(REPORT_AFTER_WITHDRAWAL_RESPONSE_JITTER_MS + 1);
         try {
           const history = ["production", "play_review"].includes(reporterPartition)
             ? await listIdentityCaseHistory(firestore, { uid: plan.reportedUid })
@@ -474,9 +495,9 @@ export function createReportAndBlockUserFunction(
           const withdrawnHere = history !== null &&
             history.priorUids.includes(plan.reportedUid) &&
             history.dataPartition === reporterPartition;
-          const evidence = withdrawnHere
-            ? await findRetainedInteraction(firestore, plan.reporterUid, plan.reportedUid)
-            : [];
+          // Read in every case (FND-MOD-6); used only for a withdrawn target.
+          const retained = await findRetainedInteraction(firestore, plan.reporterUid, plan.reportedUid);
+          const evidence = withdrawnHere ? retained : [];
           if (withdrawnHere && evidence.length > 0) {
             const reportId = await firestore.runTransaction(async (tx) => {
               const [reportedSnap, anchorSnap, anchorAlert] = await tx.getAll(reportedRef, anchorRef, anchorAlertRef);
@@ -519,13 +540,18 @@ export function createReportAndBlockUserFunction(
           });
         }
         logger.info("reportAndBlockUser: target without account document", { stored });
+        const waitMs = releaseAtMs - Date.now();
+        if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
         return response;
       };
 
       const outcome = await firestore.runTransaction(async (tx): Promise<Record<string, unknown> | null> => {
         // One read RPC for the three documents: separate reads let a competing
         // commit slip between them and wait on the first lock (AUD-17).
-        const [reportedSnap, anchorSnap, anchorAlert] = await tx.getAll(reportedRef, anchorRef, anchorAlertRef);
+        const reverseEdgeRef = firestore
+          .collection("blocks").doc(plan.reportedUid).collection("targets").doc(plan.reporterUid);
+        const [reportedSnap, anchorSnap, anchorAlert, reverseEdge] =
+          await tx.getAll(reportedRef, anchorRef, anchorAlertRef, reverseEdgeRef);
         if (!reportedSnap.exists) return null;
         const reportedPartition = dataPartitionOf(
           reportedSnap.data() as Record<string, unknown> | undefined,
@@ -589,6 +615,16 @@ export function createReportAndBlockUserFunction(
         }
         // The report and both blocks commit together or not at all.
         for (const write of plan.blockWrites) {
+          // An edge the REPORTED user chose earlier (their own report of the
+          // reporter) is readable by them: rewriting its source and time here
+          // would tell them that — and when — the reporter reported them. The
+          // block is already in force in that direction; it is left as it is.
+          if (
+            write.ownerUid === plan.reportedUid &&
+            reverseEdge.exists && reverseEdge.get("ownerVisible") === true
+          ) {
+            continue;
+          }
           tx.set(
             firestore
               .collection("blocks")

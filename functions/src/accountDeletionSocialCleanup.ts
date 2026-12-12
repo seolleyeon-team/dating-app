@@ -492,23 +492,38 @@ export async function applySocialCleanupOperation(
           { merge: true }
         );
       return;
-    case "detachGroupChatMember":
+    case "detachGroupChatMember": {
       // P1-5: a 3:3 room stays open and writable for the remaining members;
       // only the departing member's displayed identity is scrubbed and the
       // departure recorded. Membership arrays are owned by the meeting
       // lifecycle and are not edited here.
-      await firestore
-        .collection("chat_rooms")
-        .doc(operation.id)
-        .set(
+      //
+      // FND-BLINDX-1: the placeholder entry is for a uid that is STILL in
+      // `participantIds`. Once the meeting lifecycle has released the seat
+      // (the uid and its entry are gone from the room), a re-run of this
+      // step must not put a `participantInfo` key back: the key is removed
+      // instead. A room that no longer exists is never re-created.
+      const roomRef = firestore.collection("chat_rooms").doc(operation.id);
+      await firestore.runTransaction(async (transaction) => {
+        const roomSnap = await transaction.get(roomRef);
+        if (!roomSnap.exists) return;
+        const participantIds = roomSnap.get("participantIds");
+        const stillMember =
+          Array.isArray(participantIds) && participantIds.includes(safeUid);
+        transaction.set(
+          roomRef,
           {
-            participantInfo: { [safeUid]: deletedParticipantInfo() },
+            participantInfo: {
+              [safeUid]: stillMember ? deletedParticipantInfo() : FieldValue.delete(),
+            },
             accountDeletedUserIds: FieldValue.arrayUnion(safeUid),
             updatedAt: now,
           },
           { merge: true }
         );
+      });
       return;
+    }
     case "deleteRecEvent":
       await firestore
         .collection("recEvents")
@@ -527,7 +542,8 @@ export async function applySocialCleanupOperation(
           content: "[삭제된 게시글]",
           // P0-3: a legacy public author field must not outlive the account.
           authorId: FieldValue.delete(),
-          updatedAt: now,
+          // FND-HIDE-1: no `updatedAt` on a public Bamboo document — one shared
+          // deletion time would link every post and comment of the account.
         },
         { merge: true }
       );
@@ -554,7 +570,7 @@ export async function applySocialCleanupOperation(
             isDeleted: true,
             content: "[삭제된 댓글]",
             authorId: FieldValue.delete(),
-            updatedAt: now,
+            // FND-HIDE-1: no shared deletion time (see softDeleteBambooPost).
           },
           { merge: true }
         );
@@ -562,7 +578,7 @@ export async function applySocialCleanupOperation(
           postRef,
           {
             commentCount: FieldValue.increment(-1),
-            updatedAt: now,
+            // FND-HIDE-1: the parent post gets no deletion time either.
           },
           { merge: true }
         );

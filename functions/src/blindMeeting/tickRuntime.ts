@@ -183,6 +183,13 @@ export async function runPagedStep(params: {
   concurrency?: number;
   budget: TickBudget;
   checkpoints: TickCheckpoints;
+  /**
+   * The document ids of this step are account ids (e.g. an application id is
+   * the applicant's uid, possibly of an account that is gone): a failure is
+   * logged with the step and the error code only — no id, and no error text
+   * (a Firestore error message can carry the document path).
+   */
+  personalDocIds?: boolean;
   handle: (doc: QueryDocumentSnapshot) => Promise<void>;
 }): Promise<PagedStepResult> {
   const { step, budget, checkpoints } = params;
@@ -239,11 +246,17 @@ export async function runPagedStep(params: {
         if (outcome.status === "rejected") {
           failed += 1;
           // One document must not stop the ones behind it.
-          logger.error("blindMeeting tick step failed for one document", {
-            step,
-            docId: chunk[at].id,
-            error: outcome.reason,
-          });
+          logger.error(
+            "blindMeeting tick step failed for one document",
+            params.personalDocIds === true
+              ? {
+                  step,
+                  errorCode: String(
+                    (outcome.reason as { code?: unknown } | null)?.code ?? "unknown"
+                  ),
+                }
+              : { step, docId: chunk[at].id, error: outcome.reason }
+          );
         }
       });
       cursor = cursorOf(chunk[chunk.length - 1]);

@@ -141,11 +141,28 @@ test("P1 1:1 — the counterpart nearby stamps; an unrelated user nearby, the ca
   assert.deepEqual(await failure(stamp(s.a, { ...base, proximity: true, nearby: true, partnerNearby: true })), EVIDENCE_REQUIRED, "a bare boolean decides nothing");
   assert.equal((await s.ref.get()).get("safetyStamp"), undefined, "no refusal wrote anything");
 
-  const result = await stamp(s.a, { ...base, proximity: partner.self, verification: { rssi: -60, proximityEvidence: "forged" } });
+  // What a client built before FND-BLINDX-12 sends along: its own verdict,
+  // signal strength, clock and location. None of it is read or stored — the
+  // promise document and the room mirror are readable by every participant.
+  const before = Date.now();
+  const result = await stamp(s.a, {
+    ...base,
+    proximity: partner.self,
+    verification: {
+      rssi: -60, proximityEvidence: "forged", verifierUserId: s.b, verifiedAt: "2020-01-01T00:00:00.000Z",
+      location: { latitude: 37.5, longitude: 127.25, accuracyMeters: 5 },
+    },
+  });
   assert.deepEqual({ ...result }, { ok: true, alreadyStamped: false, phase: "meetup", phaseCompleted: false });
   const record = await stampRecord(s.ref, "meetup", s.a);
   assert.equal(record?.proximityEvidence, "beacon_token", "the server's verdict, not the client's field");
   assert.equal(record?.verifierUserId, s.a);
+  assert.deepEqual(Object.keys(record ?? {}).sort(), ["proximityEvidence", "verifiedAtMs", "verifierUserId"]);
+  assert.ok(Number(record?.verifiedAtMs) >= before && Number(record?.verifiedAtMs) <= Date.now(), "server clock");
+  const roomDoc = (await s.ref.parent.parent!.get()).data() ?? {};
+  for (const stored of [JSON.stringify((await s.ref.get()).data()), JSON.stringify(roomDoc)]) {
+    assert.doesNotMatch(stored, /rssi|latitude|longitude|127\.25|accuracyMeters|2020-01-01|forged/);
+  }
   // attendance is per person: the partner is not stamped by A's evidence
   assert.deepEqual((await s.ref.get()).get("safetyStamp").meetupStampedUserIds, [s.a]);
 

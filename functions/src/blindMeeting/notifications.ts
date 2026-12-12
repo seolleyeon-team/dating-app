@@ -6,12 +6,76 @@
  * 실사용자 대상 테스트 푸시는 발송하지 않는다.
  */
 
+import { createHash } from "node:crypto";
+
 import {
   buildNotificationIdempotencyKey,
   createInAppNotification,
+  redactedDispatchLogId,
   sendPushOnce,
   type InAppNotificationType,
+  type PushDispatchOptions,
 } from "../shared/notify";
+
+/**
+ * FND-BLINDX-8 — the dispatch record of a blind-meeting push names nobody.
+ *
+ * The push key used to list every recipient uid (and a de-dup suffix that
+ * could be a uid as well), and the record stored the recipients again in
+ * `userIds`. Nothing reads who received a push: the only reader of `userIds`
+ * was the account deletion, which needed it to find the records whose ID
+ * carried the deleted uid. Without a uid in the id there is nothing to find,
+ * so both go:
+ *
+ *   key      <scope>_<kind>_<meetingId | partyId>_r<digest>
+ *            digest = SHA-256 over the sorted recipients and the suffix (128
+ *            bits kept). The key is a function of exactly the inputs the old
+ *            key was built from, so de-duplication is as exact as before, and
+ *            it keeps the `<scope>_<kind>_<id>` prefix the ops view ranges on.
+ *   record   `anonymousRecipients`: a recipient COUNT, no uid, no
+ *            `relatedUserIds`.
+ *
+ * The key the previous build wrote for the same dispatch — and the id the
+ * account deletion may have moved that record to — are looked up only (never
+ * written), so a reminder already sent before the deploy is not sent again.
+ * The lookups can be removed once no record of the old shape is inside its
+ * de-duplication horizon.
+ */
+export function blindMeetingPushDispatch(params: {
+  scope: "blind_meeting_push" | "blind_meeting_party_push";
+  kind: string;
+  /** meetingId or partyId. */
+  id: string;
+  userIds: readonly string[];
+  dedupeSuffix?: string;
+}): { key: string; options: PushDispatchOptions } {
+  const recipients = params.userIds.slice().sort().join("-");
+  const legacyKey = buildNotificationIdempotencyKey([
+    params.scope,
+    params.kind,
+    params.id,
+    recipients,
+    params.dedupeSuffix,
+  ]);
+  const digest = createHash("sha256")
+    .update(`${recipients}\u0000${params.dedupeSuffix ?? ""}`, "utf8")
+    .digest("hex")
+    .slice(0, 32);
+  return {
+    key: buildNotificationIdempotencyKey([
+      params.scope,
+      params.kind,
+      params.id,
+      `r${digest}`,
+    ]),
+    options: {
+      anonymousRecipients: true,
+      legacyKeys: [legacyKey, redactedDispatchLogId(legacyKey)],
+      // The key embeds no uid, so the account deletion never moves it.
+      checkRedactedAlias: false,
+    },
+  };
+}
 
 export type BlindMeetingNotificationKind =
   | "party_invite"
@@ -191,12 +255,6 @@ export async function notifyBlindMeeting(params: {
   bodyOverride?: string;
   deeplinkId?: string;
   dedupeSuffix?: string;
-  /**
-   * FND-SCHED2-3: uids inside `dedupeSuffix` that are not recipients (the
-   * member who left, the vacant seat). Recorded on the dispatch record so the
-   * account deletion finds it.
-   */
-  relatedUserIds?: string[];
   data?: Record<string, string>;
 }): Promise<void> {
   const template = BLIND_MEETING_NOTIFICATION_TEMPLATES[params.kind];
@@ -226,13 +284,13 @@ export async function notifyBlindMeeting(params: {
     );
   }
 
-  const pushKey = buildNotificationIdempotencyKey([
-    "blind_meeting_push",
-    params.kind,
-    params.meetingId,
-    params.userIds.slice().sort().join("-"),
-    params.dedupeSuffix,
-  ]);
+  const dispatch = blindMeetingPushDispatch({
+    scope: "blind_meeting_push",
+    kind: params.kind,
+    id: params.meetingId,
+    userIds: params.userIds,
+    dedupeSuffix: params.dedupeSuffix,
+  });
 
   await sendPushOnce(
     params.userIds,
@@ -247,14 +305,11 @@ export async function notifyBlindMeeting(params: {
         ...(params.data ?? {}),
       },
     },
-    pushKey,
+    dispatch.key,
     {
+      ...dispatch.options,
       // FND-SCHED2-1: the ops view queries the dispatches of one meeting.
       meetingId: params.meetingId,
-      relatedUserIds: params.relatedUserIds,
-      // The key lists every recipient: a record the account deletion moved
-      // (one of them left) must still suppress a re-run for the others.
-      checkRedactedAlias: true,
     }
   );
 }
@@ -294,6 +349,13 @@ export async function notifyBlindMeetingParty(params: {
       notificationId
     );
   }
+  const partyDispatch = blindMeetingPushDispatch({
+    scope: "blind_meeting_party_push",
+    kind: params.kind,
+    id: params.partyId,
+    userIds: params.userIds,
+    dedupeSuffix: params.dedupeSuffix,
+  });
   await sendPushOnce(
     params.userIds,
     {
@@ -306,13 +368,7 @@ export async function notifyBlindMeetingParty(params: {
         deeplinkId: params.partyId,
       },
     },
-    buildNotificationIdempotencyKey([
-      "blind_meeting_party_push",
-      params.kind,
-      params.partyId,
-      params.userIds.slice().sort().join("-"),
-      params.dedupeSuffix,
-    ]),
-    { checkRedactedAlias: true }
+    partyDispatch.key,
+    partyDispatch.options
   );
 }

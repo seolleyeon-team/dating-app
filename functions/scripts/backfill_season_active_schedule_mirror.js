@@ -7,7 +7,10 @@
  * `onSeasonMeetingPromiseWritten` writes the mirror in the same transaction as
  * the lock, but only when a promise of the room is written. A match whose
  * promises were not touched since that deploy has a lock and no mirror, and
- * the client falls back to its heuristic for it. This script copies the lock
+ * the client offers NO pending-replacement stamp for it (the client-side
+ * schedule heuristic was removed 2026-12-12: an unknown mirror offers
+ * nothing). Run this before the client without the heuristic ships. This
+ * script copies the lock
  * into the mirror with the SAME function the trigger uses
  * (activeScheduleMirrorOf), inside a transaction that re-reads the lock, so it
  * cannot overwrite a newer state written by the trigger.
@@ -17,12 +20,14 @@
  *
  * Dry-run by default. Nothing is written without --apply.
  *
- *   cd functions && npm run build
- *   node scripts/backfill_season_active_schedule_mirror.js --project <id>
- *   node scripts/backfill_season_active_schedule_mirror.js --project <id> --apply
+ *   cd functions && npx tsc -p . --outDir .audit-lib-residue
+ *   node scripts/backfill_season_active_schedule_mirror.js --project <id> --lib ../.audit-lib-residue
+ *   node scripts/backfill_season_active_schedule_mirror.js --project <id> --lib ../.audit-lib-residue --apply
  *
- * Options: --limit <n> (matches to visit), --lib <dir> (compiled functions,
- * default ../lib). Output is counts only — no match id, uid or schedule.
+ * Options: --limit <n> (matches to visit), --lib <dir> (compiled functions of
+ * the CURRENT source, relative to this directory — REQUIRED: functions/lib is
+ * the developer's own output and may be stale, so there is no default).
+ * Output is counts only — no match id, uid or schedule.
  */
 const path = require("node:path");
 const admin = require("firebase-admin");
@@ -38,11 +43,18 @@ function option(name, fallback) {
 const PROJECT = option("project", process.env.GCLOUD_PROJECT);
 const APPLY = flag("apply");
 const LIMIT = Number.parseInt(option("limit", "0"), 10) || 0;
-const LIB = path.resolve(__dirname, option("lib", "../lib"));
+const LIB_OPTION = option("lib", "");
+const LIB = path.resolve(__dirname, LIB_OPTION);
 const PAGE = 200;
 
 if (!PROJECT) {
   console.error("--project is required");
+  process.exit(2);
+}
+if (!LIB_OPTION) {
+  console.error(
+    "--lib <compiled functions dir> is required: (cd functions && npx tsc -p . --outDir .audit-lib-residue) then --lib ../.audit-lib-residue"
+  );
   process.exit(2);
 }
 

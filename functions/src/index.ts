@@ -47,7 +47,6 @@ import {
   getFirestore,
   FieldValue,
   Timestamp,
-  FieldPath,
   DocumentReference,
   DocumentSnapshot,
   Transaction,
@@ -166,24 +165,27 @@ import {
   blockContactOwnersOfVerifiedPhone,
   runContactBlockSync,
 } from "./contactBlocks";
-import { createCompleteStudentEmailLinkFunction } from "./emailLinkCompletion";
+import { createBlockEdgeRecommendationTrigger } from "./contactBlocksEdgeTrigger";
+import {
+  PHONE_HASH_HMAC_KEY,
+  PhoneHashConfigError,
+  readPhoneHashKeyring,
+  storedPhoneHashId,
+  storedPhoneHashIdCandidates,
+  type PhoneHashKeyring,
+} from "./phoneHashKeyring";
+import { hashPhoneNumber, normalizeKoreanPhone } from "./verifiedPhoneHashIndex";
 import {
   accountMessageUnread,
   chatDigestNotificationId,
   collectDailyUnreadDigest,
 } from "./chatUnread";
 import {
-  claimStudentEmailBinding,
-  findLegacyStudentEmailHolderIds,
-  studentEmailBindingClaimError,
-} from "./studentEmailBinding";
-import { SANCTION_IDENTITY_HMAC_KEY } from "./sanctionIdentityRegistry";
-import { safetyPartitionOf } from "./safety/identity";
-import {
   createSubmitSafetyAppealFunction,
   createSubmitSafetyAppealWithTicketFunction,
 } from "./safety/appeals";
 import { createCommunitySafetyConsoleCallables } from "./communityModerationSafety";
+import { createRefreshMyAccountStateFunction } from "./accountStateRefresh";
 import { createAccountDeletionRetentionPurgeSchedule } from "./accountDeletionRetentionPurge";
 import {
   createCommunityModerationCallables,
@@ -199,11 +201,7 @@ import {
 } from "./bambooOwnership";
 import { createUploadOnboardingPhotoFunction } from "./onboardingPhotoUpload";
 import { createSupportOperationsCallables } from "./supportOperations";
-import {
-  buildStudentVerificationEmail,
-  decideStudentVerificationRateLimit,
-  normalizeYonseiEmail,
-} from "./studentVerificationEmail";
+import { buildStudentVerificationEmail } from "./studentVerificationEmail";
 import {
   buildRecommendationExclusionPairId,
   fetchKakaoFriendServiceUserIds,
@@ -2723,65 +2721,27 @@ export const listCommunityRetentionReviews = communitySafetyConsole.listCommunit
 export const decideCommunityRetentionReview = communitySafetyConsole.decideCommunityRetentionReview;
 export const setCommunityLegalHold = communitySafetyConsole.setCommunityLegalHold;
 export const clearCommunityLegalHold = communitySafetyConsole.clearCommunityLegalHold;
+export const listCommunityHiddenContent = communitySafetyConsole.listCommunityHiddenContent;
+export const decideCommunityHiddenContent = communitySafetyConsole.decideCommunityHiddenContent;
+export const refreshMyAccountState = createRefreshMyAccountStateFunction(db);
 export const checkCommunityModerationDeadlines = createCommunityModerationDeadlineSchedule(db);
 
-// LEGACY_KAKAO_AUTH_BACKEND_STILL_REQUIRED_FOR_OLD_CLIENTS
-export const createFirebaseCustomToken = onCall(withAppCheck(), async (request) => {
-  logger.info("createFirebaseCustomToken invoked", {
-    hasAccessToken: !!asNonEmptyString(request.data?.accessToken),
-  });
-  const accessToken = asNonEmptyString(request.data?.accessToken);
-  if (!accessToken) {
-    throw new HttpsError("invalid-argument", "카카오 액세스 토큰이 필요해요.");
-  }
+// REMOVED (FND-MOD-12, 2026-12-12): createFirebaseCustomToken — the legacy
+// Kakao sign-in bridge (Kakao access token -> Firebase custom token). No
+// current client calls it (sign-in is e-mail-primary) and old-client
+// compatibility is dropped. It minted a session for any Kakao uid and wrote a
+// users/{kakaoUserId} shell when none existed, which brought the uid of a
+// withdrawn or sanctioned account back as an active, mailbox-less account
+// past the re-registration guard. Its helper buildKakaoUserShell is gone too.
 
-  const kakaoUser = await verifyKakaoAccessToken(accessToken);
-  const userRef = db.collection("users").doc(kakaoUser.userId);
-  const userSnap = await userRef.get();
+// REMOVED (FND-SAFE-4 / FND-AUTHX-11, 2026-12-12): completeStudentEmailLink.
+// The legacy Kakao-shaped completion module is deleted; see studentEmailBinding.ts.
 
-  let userData: Record<string, unknown>;
-  let created = false;
-  if (userSnap.exists) {
-    userData = (userSnap.data() ?? {}) as Record<string, unknown>;
-  } else {
-    // First Kakao login: minting a custom token alone is not enough — the
-    // client cannot create users/{kakaoUserId} under locked-down rules, so the
-    // Admin SDK creates a minimal shell here after Kakao token verification.
-    await userRef.set(buildKakaoUserShell(kakaoUser.userId), { merge: true });
-    userData = {};
-    created = true;
-    logger.info("createFirebaseCustomToken created missing user shell");
-  }
-
-  const customToken = await getAuth().createCustomToken(kakaoUser.userId, {
-    kakaoUserId: kakaoUser.userId,
-  });
-
-  return {
-    customToken,
-    userId: kakaoUser.userId,
-    created,
-    isStudentVerified: userData.isStudentVerified === true,
-  };
-});
-
-// Email-link completion is intentionally separate from the Kakao token bridge.
-// It accepts only a Firebase-authenticated, verified Yonsei mailbox session and
-// atomically consumes the binding document before minting the Kakao-backed UID.
-// LEGACY_KAKAO_AUTH_BACKEND_STILL_REQUIRED_FOR_OLD_CLIENTS
-export const completeStudentEmailLink = createCompleteStudentEmailLinkFunction(
-  db,
-  getAuth()
-);
-
-const STUDENT_VERIFICATION_TOKEN_TTL_MS = 30 * 60 * 1000;
-const STUDENT_VERIFICATION_REQUEST_TTL_MS = 31 * 24 * 60 * 60 * 1000;
-const SAFE_EMAIL_REQUEST_ID = /^[A-Za-z0-9_-]{16,128}$/;
-const EMAIL_LINK_PAGE_VERSION = "primary-20260902-1";
+const EMAIL_LINK_PAGE_VERSION = "primary-20261212-1";
 
 function buildStudentVerificationContinueUrl(
   token: string,
-  flow: "legacy" | "primary_auth" = "legacy"
+  flow: "primary_auth" = "primary_auth"
 ): string {
   const projectId = asNonEmptyString(process.env.GCLOUD_PROJECT) ?? "";
   const origin =
@@ -2798,10 +2758,6 @@ function buildStudentVerificationContinueUrl(
   }
   url.searchParams.set("t", token);
   return url.toString();
-}
-
-function timestampMs(value: unknown): number | null {
-  return asDate(value)?.getTime() ?? null;
 }
 
 function requireResendFromEmail(): { from: string; replyTo?: string } {
@@ -2864,254 +2820,11 @@ async function sendStudentVerificationEmailWithResend(params: {
   return asNonEmptyString(payload.id) ?? "accepted";
 }
 
-/**
- * Generates the usual Firebase email-link credential, but delivers it through
- * Resend so the user-facing subject and content are fully owned by Seolleyeon.
- *
- * The client supplies no continue URL, token, or recipient identity other than
- * the Yonsei address. The authenticated Kakao-backed Firebase uid is the sole
- * user identity, and all request/token documents are Admin-SDK-only writes.
- */
-// LEGACY_KAKAO_AUTH_BACKEND_STILL_REQUIRED_FOR_OLD_CLIENTS
-export const sendStudentVerificationEmail = onCall(
-  withAppCheck({
-    timeoutSeconds: 30,
-    memory: "256MiB",
-    maxInstances: 3,
-    concurrency: 10,
-    // RES-02: claimStudentEmailBinding consults the sanction registry.
-    secrets: [RESEND_API_KEY, SANCTION_IDENTITY_HMAC_KEY],
-  }),
-  async (request) => {
-    const uid = asNonEmptyString(request.auth?.uid);
-    if (!uid) {
-      throw new HttpsError("unauthenticated", "로그인이 필요해요.");
-    }
-
-    const data = getCallableData(request);
-    const email = normalizeYonseiEmail(data.email);
-    const clientRequestId = asNonEmptyString(data.requestId);
-    if (!email || !clientRequestId || !SAFE_EMAIL_REQUEST_ID.test(clientRequestId)) {
-      throw new HttpsError("invalid-argument", "연세 이메일 인증 요청이 올바르지 않아요.");
-    }
-
-    // An arbitrary Firebase email-link account must not become a mail-sending
-    // principal. Only the Kakao session created by createFirebaseCustomToken
-    // owns users/{uid} and may request a student-verification email.
-    const userSnap = await db.collection("users").doc(uid).get();
-    const userData = (userSnap.data() ?? {}) as Record<string, unknown>;
-    if (!userSnap.exists || asNonEmptyString(userData.kakaoUserId) !== uid) {
-      throw new HttpsError("permission-denied", "로그인 세션을 다시 확인해주세요.");
-    }
-    // NEW-24: verification recovery stays open to an unverified account, not
-    // to a suspended, banned or withdrawn one.
-    assertActiveAccountState(userData);
-    // An account holds one mailbox. Completion rejects a different one anyway;
-    // refusing here keeps a doomed request from reserving someone else's mailbox.
-    const storedStudentEmail = asNonEmptyString(userData.studentEmail);
-    if (storedStudentEmail && normalizeYonseiEmail(storedStudentEmail) !== email) {
-      throw new HttpsError("permission-denied", "이미 다른 연세 이메일로 인증된 계정이에요.");
-    }
-
-    // Reject an incomplete mail-provider configuration before reserving an
-    // action token or consuming a user's resend quota.
-    const sender = requireResendFromEmail();
-    const apiKey = RESEND_API_KEY.value().trim();
-    if (!apiKey) {
-      throw new HttpsError("failed-precondition", "인증 메일 발송 설정이 완료되지 않았어요.");
-    }
-    const now = new Date();
-    const nowMs = now.getTime();
-    const requestRef = db
-      .collection("studentVerificationEmailRequests")
-      .doc(sha256Hex(`request:${uid}:${clientRequestId}`));
-    const emailRateRef = db
-      .collection("studentVerificationEmailRateLimits")
-      .doc(sha256Hex(`email:${email}`));
-    const emailHash = sha256Hex(email);
-    // FND-sanction-4: query before the transaction, re-read by id inside it.
-    const legacyCandidateIds = await findLegacyStudentEmailHolderIds(db, email);
-
-    const reservation = await db.runTransaction(async (tx) => {
-      const existingRequest = await tx.get(requestRef);
-      if (existingRequest.exists) {
-        const existing = (existingRequest.data() ?? {}) as Record<string, unknown>;
-        if (
-          existing.uid !== uid ||
-          existing.emailHash !== emailHash ||
-          existing.clientRequestId !== clientRequestId
-        ) {
-          throw new HttpsError("permission-denied", "인증 요청을 확인할 수 없어요.");
-        }
-        return {
-          existing: true,
-          status: asNonEmptyString(existing.status) ?? "preparing",
-          actionLink: asNonEmptyString(existing.actionLink),
-          token: asNonEmptyString(existing.token),
-        };
-      }
-
-      const emailRateSnap = await tx.get(emailRateRef);
-      const emailRate = (emailRateSnap.data() ?? {}) as Record<string, unknown>;
-      const emailDecision = decideStudentVerificationRateLimit(
-        {
-          minuteWindowStartedAtMs: timestampMs(emailRate.minuteWindowStartedAt),
-          minuteRequestCount:
-            typeof emailRate.minuteRequestCount === "number"
-              ? emailRate.minuteRequestCount
-              : null,
-          dayWindowStartedAtMs: timestampMs(emailRate.dayWindowStartedAt),
-          dayRequestCount:
-            typeof emailRate.dayRequestCount === "number" ? emailRate.dayRequestCount : null,
-        },
-        nowMs
-      );
-      if (!emailDecision.allowed) {
-        throw new HttpsError(
-          "resource-exhausted",
-          "인증 메일은 잠시 후 다시 보낼 수 있어요."
-        );
-      }
-
-      const token = randomUUID();
-      const expiresAt = Timestamp.fromMillis(nowMs + STUDENT_VERIFICATION_TOKEN_TTL_MS);
-      // P0-1: one mailbox ↔ one account. The hosted verification page writes
-      // users/{uid} directly and cannot create the binding itself, so the
-      // uniqueness decision is made HERE, atomically with the token: reserve
-      // the mailbox for this account until the token expires. firestore.rules
-      // then honours the hosted write only when this reservation names the
-      // target account.
-      const claim = await claimStudentEmailBinding(db, tx, {
-        appUserId: uid,
-        email,
-        mode: "pending",
-        legacyCandidateIds,
-        expiresAt,
-        nowMs,
-        // FND-SAFE-11: probe the identity of the caller's own data partition.
-        partition: safetyPartitionOf(userData),
-      });
-      if (!claim.ok) {
-        throw studentEmailBindingClaimError(claim.reason);
-      }
-      const rateUpdate = (decision: Extract<typeof emailDecision, { allowed: true }>) => ({
-        minuteWindowStartedAt: Timestamp.fromMillis(decision.minuteWindowStartedAtMs),
-        minuteRequestCount: decision.minuteRequestCount,
-        dayWindowStartedAt: Timestamp.fromMillis(decision.dayWindowStartedAtMs),
-        dayRequestCount: decision.dayRequestCount,
-        updatedAt: Timestamp.fromMillis(nowMs),
-      });
-
-      // This keeps recipient rate-limits and the request reservation transactional.
-      // No client can create these docs under Firestore rules.
-      tx.set(emailRateRef, rateUpdate(emailDecision), { merge: true });
-      tx.set(db.collection("emailLinkTokens").doc(token), {
-        email,
-        kakaoUserId: uid,
-        createdAt: Timestamp.fromMillis(nowMs),
-        expiresAt,
-      });
-      tx.set(requestRef, {
-        uid,
-        emailHash,
-        clientRequestId,
-        token,
-        status: "preparing",
-        createdAt: Timestamp.fromMillis(nowMs),
-        expiresAt,
-        purgeAt: Timestamp.fromMillis(nowMs + STUDENT_VERIFICATION_REQUEST_TTL_MS),
-      });
-      return { existing: false, status: "preparing", actionLink: null, token };
-    });
-
-    if (reservation.status === "sent") {
-      return { accepted: true, duplicate: true };
-    }
-    if (!reservation.token) {
-      throw new HttpsError("failed-precondition", "인증 요청이 만료됐어요. 다시 시도해주세요.");
-    }
-
-    let actionLink = reservation.actionLink;
-    if (!actionLink) {
-      if (reservation.existing) {
-        // A simultaneous call with the same id is already generating the
-        // action link. Do not generate a different link under the same Resend
-        // idempotency key; the client can safely retry shortly.
-        throw new HttpsError("aborted", "인증 메일을 준비 중이에요. 잠시 후 다시 시도해주세요.");
-      }
-      try {
-        actionLink = await getAuth().generateSignInWithEmailLink(email, {
-          url: buildStudentVerificationContinueUrl(reservation.token),
-          handleCodeInApp: true,
-          iOS: { bundleId: "com.seolleyeon.app" },
-          android: {
-            packageName: "com.seolleyeon.app",
-            installApp: true,
-            minimumVersion: "21",
-          },
-        });
-        await requestRef.update({
-          actionLink,
-          status: "sending",
-          updatedAt: Timestamp.fromMillis(Date.now()),
-        });
-      } catch (error) {
-        await requestRef.set(
-          { status: "generation_failed", updatedAt: Timestamp.fromMillis(Date.now()) },
-          { merge: true }
-        );
-        logger.error("student verification Firebase action-link generation failed", {
-          error: error instanceof Error ? error.name : "unknown",
-        });
-        throw new HttpsError(
-          "internal",
-          "인증 링크를 만들지 못했어요. 잠시 후 다시 시도해주세요."
-        );
-      }
-    }
-
-    try {
-      const providerMessageId = await sendStudentVerificationEmailWithResend({
-        apiKey,
-        from: sender.from,
-        replyTo: sender.replyTo,
-        to: email,
-        requestId: clientRequestId,
-        actionLink,
-      });
-      // The bearer link is no longer needed on our server after Resend accepts
-      // it. Retain only a provider id/hash for delivery troubleshooting.
-      await requestRef.set(
-        {
-          status: "sent",
-          providerMessageId,
-          sentAt: Timestamp.fromMillis(Date.now()),
-          updatedAt: Timestamp.fromMillis(Date.now()),
-          actionLink: FieldValue.delete(),
-        },
-        { merge: true }
-      );
-      logger.info("student verification email accepted by provider", {
-        requestIdHash: sha256Hex(clientRequestId).slice(0, 12),
-        uidHash: sha256Hex(uid).slice(0, 12),
-      });
-      return { accepted: true, duplicate: false };
-    } catch (error) {
-      await requestRef.set(
-        { status: "sending_unknown", updatedAt: Timestamp.fromMillis(Date.now()) },
-        { merge: true }
-      );
-      if (error instanceof HttpsError) throw error;
-      logger.error("student verification email provider call failed", {
-        error: error instanceof Error ? error.name : "unknown",
-      });
-      throw new HttpsError(
-        "internal",
-        "인증 메일을 보내지 못했어요. 잠시 후 다시 시도해주세요."
-      );
-    }
-  }
-);
+// REMOVED (FND-SAFE-4 / FND-AUTHX-11, 2026-12-12): sendStudentVerificationEmail.
+// The Kakao-session issuance existed only for the legacy completion path
+// (hosted page write / completeStudentEmailLink). The verified mailbox is the
+// primary credential now: sendPrimaryStudentEmailLink below is the only
+// issuance and completePrimaryStudentEmailAuth the only completion.
 
 // =============================================================================
 // Yonsei-email-primary auth (identity contract §4) — the new canonical flow.
@@ -3269,7 +2982,7 @@ async function fetchPortOneIdentityVerification(
 // passed. It is now an ownership claim read and written inside that
 // transaction (adultIdentityOwnership.ts).
 export const verifyAdultIdentityAfterLogin = onCall(
-  withAppCheck({ secrets: [PORTONE_API_SECRET] }),
+  withAppCheck({ secrets: [PORTONE_API_SECRET, PHONE_HASH_HMAC_KEY] }),
   async (request) => {
     const uid = request.auth?.uid;
     if (!uid) {
@@ -3382,7 +3095,22 @@ export const verifyAdultIdentityAfterLogin = onCall(
     }
 
     const phoneLast4 = phoneNumber.slice(-4);
-    const verifiedPhoneHash = hashPhoneNumber(normalizedPhone);
+    // FND-AUTHX-4: only the keyed id of the number is stored and indexed. A
+    // broken keyring must not stop an adult verification: the record is then
+    // written without `phoneHash` and the index repair adds it later.
+    let phoneHashKeyring: PhoneHashKeyring | null = null;
+    try {
+      phoneHashKeyring = readPhoneHashKeyring();
+    } catch (error) {
+      if (!(error instanceof PhoneHashConfigError)) throw error;
+      logger.error("phone hash keyring unavailable; verified-phone index skipped", {
+        problem: error.problem,
+      });
+    }
+    const clientFormPhoneHash = hashPhoneNumber(normalizedPhone);
+    const verifiedPhoneHash = phoneHashKeyring
+      ? storedPhoneHashId(phoneHashKeyring, clientFormPhoneHash)
+      : null;
     const ciHash = ci ? sha256Hex(ci) : null;
     const diHash = di ? sha256Hex(di) : null;
     const uniqueKeyHash = sha256Hex(uniqueKey);
@@ -3430,7 +3158,7 @@ export const verifyAdultIdentityAfterLogin = onCall(
         {
           name,
           phoneNumber,
-          phoneHash: adult ? verifiedPhoneHash : FieldValue.delete(),
+          phoneHash: adult ? verifiedPhoneHash ?? FieldValue.delete() : FieldValue.delete(),
           birthDate,
           ciHash,
           diHash,
@@ -3446,7 +3174,7 @@ export const verifyAdultIdentityAfterLogin = onCall(
         { merge: true }
       );
 
-      if (adult) {
+      if (adult && verifiedPhoneHash) {
         tx.set(
           verifiedPhoneHashIndexOwnerRef(verifiedPhoneHash, uid),
           {
@@ -3484,7 +3212,12 @@ export const verifyAdultIdentityAfterLogin = onCall(
     }
 
     try {
-      await reconcileVerifiedPhoneHashWithExistingContacts(uid, verifiedPhoneHash);
+      if (phoneHashKeyring) {
+        await reconcileVerifiedPhoneHashWithExistingContacts(
+          uid,
+          storedPhoneHashIdCandidates(phoneHashKeyring, clientFormPhoneHash)
+        );
+      }
     } catch (error) {
       logger.error("verified phone contact reconciliation failed", {
         uidHash: createHash("sha256").update(uid).digest("hex").slice(0, 16),
@@ -3516,9 +3249,9 @@ export const verifyAdultIdentityAfterLogin = onCall(
 // payload 의 kakaoUserId/studentEmail 검증은 값이 있을 때만 수행됐고,
 // expiresAt 은 Timestamp 가 아니면 무시됐으며, 토큰은 single-use 도 아니었다.
 //
-// 세션 복구는 createFirebaseCustomToken(카카오 액세스 토큰을 Kakao API 로
-// 서버에서 검증) 또는 completeStudentEmailLink(이미 Firebase가 검증한
-// Yonsei 이메일 세션 + 단일 사용 토큰을 트랜잭션으로 소비) 경로만 사용한다.
+// 세션 복구 경로는 completePrimaryStudentEmailAuth(primaryEmailAuth.ts) 하나다.
+// 당시 대안이던 createFirebaseCustomToken / completeStudentEmailLink 도
+// 2026-12-12 에 제거됐다(위 REMOVED 주석 참조).
 // -----------------------------------------------------------------------------
 
 // -----------------------------------------------------------------------------
@@ -5679,123 +5412,15 @@ export function verifiedYonseiEmailFromAuthToken(
   return email && email.endsWith("@yonsei.ac.kr") ? email : null;
 }
 
-export type EmailLinkTokenRejection =
-  | "missing"
-  | "malformed"
-  | "kakao-mismatch"
-  | "email-mismatch"
-  | "expired"
-  | "mailbox-unproven"
-  | "already-exchanged";
-
-export type EmailLinkTokenDecision =
-  | { ok: true; kakaoUserId: string; email: string }
-  | { ok: false; reason: EmailLinkTokenRejection };
-
-/**
- * Decides whether an emailLinkTokens document may be exchanged for a Firebase
- * custom token.
- *
- * The document itself is written by an unauthenticated-at-the-time client, so
- * its (kakaoUserId, email) pair is a *request*, not a credential. The only
- * trustworthy field is `emailVerifiedUid`/`emailVerifiedAt`, which
- * firestore.rules lets only the owner of the named mailbox write, after
- * Firebase itself verified the email link.
- */
-export function evaluateEmailLinkTokenExchange(params: {
-  tokenData: Record<string, unknown> | null | undefined;
-  requestedKakaoUserId?: string | null;
-  requestedStudentEmail?: string | null;
-  now: Date;
-  isTimestamp: (value: unknown) => boolean;
-  toDate: (value: unknown) => Date | null;
-}): EmailLinkTokenDecision {
-  const { tokenData, now, isTimestamp, toDate } = params;
-  if (!tokenData) return { ok: false, reason: "missing" };
-
-  const kakaoUserId = asNonEmptyString(tokenData.kakaoUserId);
-  const email = asNonEmptyString(tokenData.email)?.toLowerCase() ?? null;
-  if (!kakaoUserId || !email) return { ok: false, reason: "malformed" };
-
-  const requestedKakaoUserId = asNonEmptyString(params.requestedKakaoUserId);
-  if (requestedKakaoUserId && requestedKakaoUserId !== kakaoUserId) {
-    return { ok: false, reason: "kakao-mismatch" };
-  }
-
-  const requestedStudentEmail =
-    asNonEmptyString(params.requestedStudentEmail)?.toLowerCase() ?? null;
-  if (requestedStudentEmail && requestedStudentEmail !== email) {
-    return { ok: false, reason: "email-mismatch" };
-  }
-
-  // A missing or malformed expiry previously skipped the expiry check, which
-  // turned a forged document into a permanent credential.
-  const expiresAt = toDate(tokenData.expiresAt);
-  if (!expiresAt || expiresAt.getTime() < now.getTime()) {
-    return { ok: false, reason: "expired" };
-  }
-
-  if (
-    !asNonEmptyString(tokenData.emailVerifiedUid) ||
-    !isTimestamp(tokenData.emailVerifiedAt)
-  ) {
-    return { ok: false, reason: "mailbox-unproven" };
-  }
-
-  if (tokenData.exchangedAt != null) {
-    return { ok: false, reason: "already-exchanged" };
-  }
-
-  return { ok: true, kakaoUserId, email };
-}
-
-export function buildKakaoUserShell(kakaoUserId: string): Record<string, unknown> {
-  return {
-    kakaoUserId,
-    profileImageUrl: "",
-    profileImageMode: "avatar",
-    createdAt: FieldValue.serverTimestamp(),
-    lastLoginAt: FieldValue.serverTimestamp(),
-  };
-}
-
-export function normalizeKoreanPhone(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const hasPlus = trimmed.startsWith("+");
-  const digits = trimmed.replace(/[^\d]/g, "");
-  if (digits.length < 7) return null;
-
-  if ((hasPlus || !digits.startsWith("0")) && digits.startsWith("82")) {
-    const local = digits.substring(2);
-    if (local.startsWith("10") && local.length >= 9 && local.length <= 11) {
-      return `+82${local}`;
-    }
-    if (local.startsWith("0") && local.length >= 10 && local.length <= 12) {
-      return `+82${local.substring(1)}`;
-    }
-    return null;
-  }
-  if (digits.startsWith("0")) {
-    if (digits.length >= 10 && digits.length <= 11) {
-      return `+82${digits.substring(1)}`;
-    }
-    return null;
-  }
-  if (digits.startsWith("10") && digits.length >= 9 && digits.length <= 11) {
-    return `+82${digits}`;
-  }
-  return null;
-}
-
-export function hashPhoneNumber(normalized: string): string {
-  return createHash("sha256").update(normalized).digest("hex");
-}
+// normalizeKoreanPhone / hashPhoneNumber live in verifiedPhoneHashIndex.ts
+// (FND-AUTHX-4/5); re-exported for the modules and tests that import them here.
+export { hashPhoneNumber, normalizeKoreanPhone };
 
 // KG Inicis/PortOne 본인인증 문서에서만 파생되는 역색인이다. 연락처 원본과
 // 본인인증 원본 전화번호 모두 이 경로에는 저장하지 않는다.
+// FND-AUTHX-4: the document id is the keyed id of phoneHashKeyring.ts, never
+// the plain SHA-256 of the number.
 const VERIFIED_PHONE_HASH_INDEX = VERIFIED_PHONE_HASH_INDEX_COLLECTION;
-const VERIFIED_PHONE_HASH_BACKFILL_PAGE_SIZE = 100;
 
 function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
   return db
@@ -5805,6 +5430,11 @@ function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
     .doc(uid);
 }
 
+// G11 / AUD-05: every new block edge (report, contact match, carry-over) takes
+// the pair out of the daily recommendation documents that already exist; a
+// client can read only the edges its user chose. See contactBlocksEdgeTrigger.ts.
+export const onBlockEdgeCreated = createBlockEdgeRecommendationTrigger(db);
+
 // =============================================================================
 // syncContactBlocks — 연락처 차단 동기화 Callable
 // =============================================================================
@@ -5812,7 +5442,7 @@ function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
 // of whether a number is registered. Matching, quota and the timing floor live
 // in contactBlocks.ts.
 export const syncContactBlocks = onCall(
-  withAppCheck({ timeoutSeconds: 120 }),
+  withAppCheck({ timeoutSeconds: 120, secrets: [PHONE_HASH_HMAC_KEY] }),
   async (request) => {
     const callerUid = request.auth?.uid;
     if (!callerUid) {
@@ -6347,12 +5977,12 @@ export const setKakaoFriendAvoidanceEnabled =
 // =============================================================================
 async function reconcileVerifiedPhoneHashWithExistingContacts(
   verifiedUid: string,
-  phoneHash: string
+  phoneHashIds: readonly string[]
 ): Promise<void> {
   const { ownerCount } = await blockContactOwnersOfVerifiedPhone(
     db,
     verifiedUid,
-    phoneHash
+    phoneHashIds
   );
   if (ownerCount === 0) return;
   logger.info("verified phone contact reconciliation completed", {
@@ -6360,156 +5990,10 @@ async function reconcileVerifiedPhoneHashWithExistingContacts(
   });
 }
 
-// =============================================================================
-// backfillVerifiedPhoneHashIndex — 기존 KG이니시스 본인인증 문서의 파생 색인 생성
-// =============================================================================
-// 운영자만 페이지 단위로 호출한다. 원본 전화번호는 응답·로그에 포함하지 않는다.
-export const backfillVerifiedPhoneHashIndex = onCall(
-  withAppCheck({ timeoutSeconds: 120, memory: "512MiB" }),
-  async (request) => {
-    const callerUid = request.auth?.uid;
-    const claims = request.auth?.token as Record<string, unknown> | undefined;
-    if (!callerUid || claims?.admin !== true) {
-      throw new HttpsError("permission-denied", "운영자 권한이 필요합니다.");
-    }
-
-    const data = getCallableData(request);
-    const startAfterUid = asNonEmptyString(data.startAfterUid);
-    if (startAfterUid && !/^[A-Za-z0-9_-]{1,128}$/.test(startAfterUid)) {
-      throw new HttpsError("invalid-argument", "startAfterUid 형식이 올바르지 않아요.");
-    }
-
-    let query = db
-      .collection("userPrivateVerifications")
-      .orderBy(FieldPath.documentId())
-      .limit(VERIFIED_PHONE_HASH_BACKFILL_PAGE_SIZE);
-    if (startAfterUid) query = query.startAfter(startAfterUid);
-
-    const page = await query.get();
-    let indexedCount = 0;
-    let skippedCount = 0;
-    const reconciliations: Array<{ uid: string; phoneHash: string }> = [];
-    const batch = db.batch();
-
-    for (const verificationDoc of page.docs) {
-      const verification = verificationDoc.data() as Record<string, unknown>;
-      if (verification.verificationStatus !== "adult_verified") {
-        skippedCount++;
-        continue;
-      }
-      const phoneNumber = asNonEmptyString(verification.phoneNumber);
-      const normalizedPhone = phoneNumber ? normalizeKoreanPhone(phoneNumber) : null;
-      if (!normalizedPhone) {
-        skippedCount++;
-        continue;
-      }
-
-      const phoneHash = hashPhoneNumber(normalizedPhone);
-      const existingPhoneHash = asNonEmptyString(verification.phoneHash);
-      batch.set(
-        verificationDoc.ref,
-        { phoneHash, phoneHashUpdatedAt: FieldValue.serverTimestamp() },
-        { merge: true }
-      );
-      batch.set(
-        verifiedPhoneHashIndexOwnerRef(phoneHash, verificationDoc.id),
-        {
-          userId: verificationDoc.id,
-          provider: ADULT_VERIFICATION_PROVIDER,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-      if (existingPhoneHash && existingPhoneHash !== phoneHash) {
-        batch.delete(
-          verifiedPhoneHashIndexOwnerRef(existingPhoneHash, verificationDoc.id)
-        );
-      }
-      indexedCount++;
-      reconciliations.push({ uid: verificationDoc.id, phoneHash });
-    }
-    if (indexedCount > 0) {
-      await batch.commit();
-    }
-
-    for (let i = 0; i < reconciliations.length; i += 10) {
-      await Promise.all(
-        reconciliations
-          .slice(i, i + 10)
-          .map(({ uid, phoneHash }) =>
-            reconcileVerifiedPhoneHashWithExistingContacts(uid, phoneHash)
-          )
-      );
-    }
-
-    const lastDoc =
-      page.docs.length > 0 ? page.docs[page.docs.length - 1] : undefined;
-    return {
-      scannedCount: page.size,
-      indexedCount,
-      skippedCount,
-      nextStartAfterUid:
-        page.size === VERIFIED_PHONE_HASH_BACKFILL_PAGE_SIZE && lastDoc
-          ? lastDoc.id
-          : null,
-    };
-  }
-);
-
-// =============================================================================
-// purgeLegacyKakaoPhoneHashes — 더 이상 사용하지 않는 카카오 유래 해시 제거
-// =============================================================================
-// 운영자만 페이지 단위로 호출한다. 새로운 KG이니시스 기반 색인에는 영향을 주지 않는다.
-export const purgeLegacyKakaoPhoneHashes = onCall(
-  withAppCheck({ timeoutSeconds: 120, memory: "512MiB" }),
-  async (request) => {
-    const callerUid = request.auth?.uid;
-    const claims = request.auth?.token as Record<string, unknown> | undefined;
-    if (!callerUid || claims?.admin !== true) {
-      throw new HttpsError("permission-denied", "운영자 권한이 필요합니다.");
-    }
-
-    const data = getCallableData(request);
-    const startAfterUid = asNonEmptyString(data.startAfterUid);
-    if (startAfterUid && !/^[A-Za-z0-9_-]{1,128}$/.test(startAfterUid)) {
-      throw new HttpsError("invalid-argument", "startAfterUid 형식이 올바르지 않아요.");
-    }
-
-    let query = db
-      .collection("userPrivate")
-      .orderBy(FieldPath.documentId())
-      .limit(VERIFIED_PHONE_HASH_BACKFILL_PAGE_SIZE);
-    if (startAfterUid) query = query.startAfter(startAfterUid);
-
-    const page = await query.get();
-    const batch = db.batch();
-    let purgedIndexCount = 0;
-    for (const privateDoc of page.docs) {
-      const phoneHash = asNonEmptyString(
-        (privateDoc.data() as Record<string, unknown>).phoneHash
-      );
-      if (phoneHash) {
-        batch.delete(db.collection("phoneHashIndex").doc(phoneHash));
-        purgedIndexCount++;
-      }
-      batch.delete(privateDoc.ref);
-    }
-    if (!page.empty) {
-      await batch.commit();
-    }
-
-    const lastDoc =
-      page.docs.length > 0 ? page.docs[page.docs.length - 1] : undefined;
-    return {
-      purgedPrivateDocumentCount: page.size,
-      purgedIndexCount,
-      nextStartAfterUid:
-        page.size === VERIFIED_PHONE_HASH_BACKFILL_PAGE_SIZE && lastDoc
-          ? lastDoc.id
-          : null,
-    };
-  }
-);
+// REMOVED (FND-AUTHX-4/5, 2026-12-12): the operator callables
+// backfillVerifiedPhoneHashIndex and purgeLegacyKakaoPhoneHashes. Neither was
+// ever deployed. The index repair and the removal of every legacy phone hash
+// are one dry-run-by-default script: verifiedPhoneHashIndexRepairCli.ts.
 
 // =============================================================================
 // recEvents 기반 매치 체크 헬퍼

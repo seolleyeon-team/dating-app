@@ -288,8 +288,35 @@ void main() {
         contains('load_recommendation_privacy_policy'),
         reason: path,
       );
-      expect(source, contains('"status": "ineligible"'), reason: path);
+      // A viewer who is not privacy-ready gets an explicit empty
+      // "ineligible" document. RRF writes it itself; the three model
+      // exporters take the status from the one shared planner, which is
+      // pinned below (recsys/tests/test_stale_source_documents.py runs it).
+      expect(
+        source,
+        anyOf(
+          contains('"status": "ineligible"'),
+          contains('plan_stale_source_documents('),
+        ),
+        reason: path,
+      );
       expect(source, contains('"items": []'), reason: path);
+    }
+
+    final privacy = _read(
+      'lib/ai_recommend_model/seolleyeon_recommendation_privacy.py',
+    );
+    expect(privacy, contains('def plan_stale_source_documents('));
+    expect(privacy, contains('SOURCE_STATUS_INELIGIBLE = "ineligible"'));
+    expect(privacy, contains('"status": SOURCE_STATUS_INELIGIBLE'));
+    for (final path in [
+      'lib/ai_recommend_model/seolleyeon_clip_train_export_v3.py',
+      'lib/ai_recommend_model/seolleyeon_svd_train_export_v3.py',
+      'lib/ai_recommend_model/seolleyeon_knn_train_export_v3.py',
+    ]) {
+      final source = _read(path);
+      expect(source, contains('plan_stale_source_documents('), reason: path);
+      expect(source, contains('stale["status"]'), reason: path);
     }
 
     final verify = _read('recsys/jobs/verify_job.py');

@@ -10,7 +10,6 @@ import '../features/matching/services/recommendation_privacy_watch.dart';
 import '../shared/utils/privacy_log_utils.dart';
 import '../shared/utils/recommendation_eligibility.dart';
 import 'block_edge_visibility.dart';
-import 'campus_life_zone_repair_service.dart';
 import 'firebase_runtime.dart';
 import 'play_review_access_service.dart';
 
@@ -89,14 +88,14 @@ class AiRecommendationService {
   final FirebaseFunctions _functions = FirebaseFunctions.instanceFor(
     region: firebaseFunctionsRegion,
   );
-  final CampusLifeZoneRepairService _campusLifeZoneRepairService =
-      CampusLifeZoneRepairService();
 
   /// blocks/{uid}/targets/* 에서 내가 직접 차단한 UID 세트를 가져온다.
   ///
-  /// AUD-05: contact-sourced edges are server-only (Rules refuse an
-  /// unfiltered list). The server excludes those pairs itself: in the daily
-  /// batch and, for documents that already exist, at the moment of the match.
+  /// G11 / AUD-05: only the edges this user chose are readable (Rules refuse
+  /// every other list). A contact match, the reverse edge of a report and a
+  /// block carried over to a re-registered account are server-only; the
+  /// server excludes those pairs itself: in the daily batch and, for
+  /// documents that already exist, at the moment the edge is written.
   Future<Set<String>> _fetchBlockedUids(String uid) async {
     // Safety/privacy filters must never fall back to an empty set. Requiring a
     // server response also prevents an offline stale cache from reopening a
@@ -105,7 +104,7 @@ class AiRecommendationService {
         .collection('blocks')
         .doc(uid)
         .collection('targets')
-        .where('source', whereIn: clientVisibleBlockSources)
+        .where(ownerVisibleBlockField, isEqualTo: true)
         .get(const GetOptions(source: Source.server));
     return snap.docs.map((d) => d.id).toSet();
   }
@@ -298,18 +297,6 @@ class AiRecommendationService {
     return null;
   }
 
-  /// 추천 문서에 서버가 남긴 생활권 정책 상태.
-  ///
-  /// 배치가 문서를 만들 때의 정책이 그대로 기록돼 있다. config 를 못 읽는
-  /// 순간에도 이 값이 "이 문서가 어떤 정책으로 만들어졌는지"의 근거가 된다.
-  /// provenance 가 없는 legacy 문서는 `null`.
-  static String? policyStateOf(Map<String, dynamic>? recDoc) {
-    final policy = recDoc?['policy'];
-    if (policy is! Map) return null;
-    final state = policy['campusLifeZone'];
-    return state is String && state.isNotEmpty ? state : null;
-  }
-
   static String? _departmentOf(Map<String, dynamic>? profile) {
     if (profile == null) return null;
     final onboarding = profile['onboarding'];
@@ -330,35 +317,6 @@ class AiRecommendationService {
         privacySettings['avoidSameDepartment'] == true;
   }
 
-  /// 이 피드에 생활권 hard filter 를 적용해야 하는지 정한다.
-  ///
-  /// 클라이언트가 정책을 직접 정하지 않는다. 서버가 남긴 두 가지 근거
-  /// (추천 문서의 정책 metadata, config 문서의 activation)를 합칠 뿐이다.
-  ///
-  ///  - 문서가 `enforced` 로 만들어졌다  -> 적용 (config 를 못 읽어도)
-  ///  - config 가 `enforced` 다           -> 적용 (문서가 낡아 `off` 여도)
-  ///  - 이 세션에서 활성화를 확인한 적이 있다 -> 적용 (조회 실패 중이어도)
-  ///  - 그 밖에                            -> 미적용 (준비 단계 기본값)
-  ///
-  /// 마지막 항목이 준비 단계의 안전한 기본값이다. 조회 실패를 무조건 적용으로
-  /// 바꾸면 아직 생활권이 없는 기존 사용자가 장애 때 전부 빈 피드를 받는다.
-  static bool shouldEnforceCampusLifeZone({
-    required String? documentPolicyState,
-    required CampusLifeZoneActivation activation,
-    required bool enforcedObserved,
-  }) {
-    if (documentPolicyState == 'enforced') return true;
-    switch (activation) {
-      case CampusLifeZoneActivation.enforced:
-        return true;
-      case CampusLifeZoneActivation.off:
-        return false;
-      case CampusLifeZoneActivation.unknown:
-        // 활성화를 확인한 적이 있으면 그 상태를 유지한다 (last-known-good).
-        return enforcedObserved;
-    }
-  }
-
   /// 후보자 UID 리스트를 순회하며 User 프로필(이미지, 기본 정보)을 Hydrate
   Future<List<AiRecommendedProfile>> _hydrateProfiles({
     required List<dynamic> rawItems,
@@ -367,33 +325,19 @@ class AiRecommendationService {
     required int limit,
     required String viewerUid,
     Set<String> blockedUids = const {},
-    String? documentPolicyState,
     Map<String, dynamic>? prefetchedViewerProfile,
-    CampusLifeZoneActivation? prefetchedActivation,
   }) async {
     final List<AiRecommendedProfile> results = [];
     final uuid = const Uuid();
 
-    // 최종 serving guard: 생활권은 hard eligibility다.
-    // 배치 단계에서 이미 걸러지지만, 어제자 fallback 문서나 낡은 source가
-    // 남아 있어도 다른 생활권 후보가 노출되지 않도록 여기서 다시 확인한다.
+    // Final serving guard: the campus life zone is a hard eligibility and is
+    // applied UNCONDITIONALLY. The server has no rollout switch any more
+    // (same-zone only for every recommendation and match), so nothing a
+    // recommendation document says about the policy it was built with, and
+    // no config read, can turn this off: a stale or fallback document never
+    // shows a candidate from another zone, and a missing value on either
+    // side fails closed.
     //
-    // 단 rollout activation 이 OFF 인 동안에는 강제하지 않는다. 활성화
-    // 여부는 클라이언트가 판단하지 않고 서버가 남긴 근거를 따른다.
-    // (OFF 에서 강제하면 아직 생활권이 없는 기존 사용자가 빈 피드를 받는다)
-    if (documentPolicyState == 'enforced') {
-      // 서버가 이미 활성화된 정책으로 만든 문서다. config 조회 실패가
-      // 이후에 정책을 되돌리지 못하게 기록한다.
-      CampusLifeZoneRepairService.latchEnforcedObserved();
-    }
-    final activation =
-        prefetchedActivation ??
-        await _campusLifeZoneRepairService.loadActivation();
-    final enforceCampusLifeZone = shouldEnforceCampusLifeZone(
-      documentPolicyState: documentPolicyState,
-      activation: activation,
-      enforcedObserved: CampusLifeZoneRepairService.enforcedObserved,
-    );
     // Own users/{uid} is private but readable by the signed-in user. Reading it
     // here gives the viewer-side guard zero trigger latency when the toggle is
     // switched on; the server materialized pair collection protects the other
@@ -405,9 +349,9 @@ class AiRecommendationService {
                 .doc(viewerUid)
                 .get(const GetOptions(source: Source.server)))
             .data();
-    final viewerZones = enforceCampusLifeZone
-        ? RecommendationEligibility.campusLifeZonesOf(viewerProfile)
-        : const <String>{};
+    final viewerZones = RecommendationEligibility.campusLifeZonesOf(
+      viewerProfile,
+    );
     final viewerDepartment = _departmentOf(viewerProfile);
     final viewerAvoidsSameDepartment = _avoidSameDepartmentEnabled(
       viewerProfile,
@@ -466,13 +410,9 @@ class AiRecommendationService {
       }
 
       // 생활권 교집합이 없으면 제외한다 (값이 없으면 fail-closed).
-      // activation OFF 면 이 조건을 적용하지 않는다.
-      if (!RecommendationEligibility.passesCampusLifeZoneGate(
-        enforced: enforceCampusLifeZone,
-        viewerZones: viewerZones,
-        candidateZones: RecommendationEligibility.campusLifeZonesOf(
-          userProfile,
-        ),
+      if (!RecommendationEligibility.hasCompatibleCampusLifeZone(
+        viewerZones,
+        RecommendationEligibility.campusLifeZonesOf(userProfile),
       )) {
         continue;
       }
@@ -614,7 +554,6 @@ class AiRecommendationService {
           dateKey: dateKey,
           limit: limit,
           viewerUid: uid,
-          documentPolicyState: 'off',
         );
         return RecommendationFeedResult(
           status: profiles.isEmpty
@@ -626,7 +565,6 @@ class AiRecommendationService {
         );
       }
 
-      final activation = await _campusLifeZoneRepairService.loadActivation();
       final viewerProfile =
           (await _firestore
                   .collection('users')
@@ -636,12 +574,9 @@ class AiRecommendationService {
       final viewerZones = RecommendationEligibility.campusLifeZonesOf(
         viewerProfile,
       );
-      if (shouldEnforceCampusLifeZone(
-            documentPolicyState: null,
-            activation: activation,
-            enforcedObserved: CampusLifeZoneRepairService.enforcedObserved,
-          ) &&
-          viewerZones.isEmpty) {
+      // A viewer without a valid zone is not matchable (unconditional): the
+      // repair prompt is the only thing shown, whatever a document says.
+      if (viewerZones.isEmpty) {
         return const RecommendationFeedResult(
           status: RecommendationFeedStatus.campusLifeZoneRequired,
         );
@@ -673,19 +608,6 @@ class AiRecommendationService {
         final data = result['data'] as Map<String, dynamic>;
         final dateKey = result['dateKey'] as String;
         final items = data['items'] as List<dynamic>? ?? [];
-        final documentPolicyState = policyStateOf(data);
-        if (shouldEnforceCampusLifeZone(
-              documentPolicyState: documentPolicyState,
-              activation: activation,
-              enforcedObserved: CampusLifeZoneRepairService.enforcedObserved,
-            ) &&
-            viewerZones.isEmpty) {
-          return RecommendationFeedResult(
-            status: RecommendationFeedStatus.campusLifeZoneRequired,
-            privacyFingerprint: privacyFingerprint,
-          );
-        }
-
         final profiles = await _hydrateProfiles(
           rawItems: items,
           algo: algoUsed,
@@ -693,9 +615,7 @@ class AiRecommendationService {
           limit: limit,
           viewerUid: uid,
           blockedUids: blockedUids,
-          documentPolicyState: documentPolicyState,
           prefetchedViewerProfile: viewerProfile,
-          prefetchedActivation: activation,
         );
         return RecommendationFeedResult(
           status: profiles.isEmpty

@@ -7,7 +7,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../shared/utils/privacy_log_utils.dart';
 import '../utils/phone_hash_utils.dart';
-import 'block_edge_visibility.dart';
 
 /// 연락처 차단 결과.
 ///
@@ -204,30 +203,6 @@ class ContactBlockService {
       avoidanceEnabled: data['kakaoFriendAvoidanceEnabled'] == true,
       snapshotStatus: snapshotStatus,
     );
-  }
-
-  /// 현재 사용자가 직접 차단한(신고 차단) 상대 UID 세트를 가져온다.
-  /// 추천 필터링의 client-side defensive filter 용. 연락처 차단은 서버만
-  /// 알고 서버가 적용한다 (AUD-05).
-  Future<Set<String>> getBlockedUserIds() async {
-    final appUserId = FirebaseAuth.instance.currentUser?.uid;
-    if (appUserId == null || appUserId.isEmpty) return {};
-
-    try {
-      final snap = await _firestore
-          .collection('blocks')
-          .doc(appUserId)
-          .collection('targets')
-          .where('source', whereIn: clientVisibleBlockSources)
-          .get();
-
-      return snap.docs.map((d) => d.id).toSet();
-    } catch (e) {
-      debugPrint(
-        '[ContactBlock] getBlockedUserIds ${PrivacyLogUtils.errorSummary(e)}',
-      );
-      return {};
-    }
   }
 
   /// 마지막 연락처 동기화 시각 저장/조회
