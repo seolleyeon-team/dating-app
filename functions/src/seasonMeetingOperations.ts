@@ -25,14 +25,17 @@ import {
   assertSamePartition,
   decideNoShowReport,
   deriveCancelWindow,
+  listSeasonDepositIntentIds,
   readCapturedDeposit,
   readSeasonMeetingContext,
+  readSeasonDepositIntentsInTx,
   readSeasonPhase,
   requireClientKey,
   requireSafeId,
   requireTeamLeader,
   resolveSeasonParticipants,
   scopedDocId,
+  seasonDepositIntentIndexRef,
 } from "./seasonMeetingAuthority";
 import {
   claimSeasonReplacementSeat,
@@ -127,21 +130,27 @@ export function createSeasonMeetingDepositIntentFunction(
         "season_deposit_intent_v1", user.userId, meetingId, idempotencyKey,
       ]);
       const intentRef = firestore.collection(SEASON_DEPOSIT_INTENTS).doc(intentId);
+      const indexRef = seasonDepositIntentIndexRef(firestore, meetingId, user.userId);
+      // Listed before the transaction; re-read by id inside it (no query in a
+      // transaction). An intent created after this list is named by the index.
+      const knownIntentIds = await listSeasonDepositIntentIds(firestore, {
+        meetingId,
+        participantUid: user.userId,
+      });
 
       return firestore.runTransaction(async (tx) => {
         const ctx = await readSeasonMeetingContext(tx, firestore, meetingId);
         if (!ctx.participants.has(user.userId)) {
           throw new HttpsError("permission-denied", "not_meeting_participant");
         }
-        const [existing, open] = await Promise.all([
-          tx.get(intentRef),
-          tx.get(
-            firestore.collection(SEASON_DEPOSIT_INTENTS)
-              .where("meetingId", "==", meetingId)
-              .where("participantUid", "==", user.userId)
-              .limit(20),
-          ),
-        ]);
+        const existing = await tx.get(intentRef);
+        const own = (
+          await readSeasonDepositIntentsInTx(tx, firestore, {
+            meetingId,
+            participantUids: [user.userId],
+            knownIntentIds,
+          })
+        ).filter((doc) => doc.get("participantUid") === user.userId);
         if (existing.exists) {
           const value = (existing.data() ?? {}) as Record<string, unknown>;
           if (
@@ -155,7 +164,7 @@ export function createSeasonMeetingDepositIntentFunction(
           }
           return intentView(intentId, value);
         }
-        const otherOpen = open.docs.some((doc) =>
+        const otherOpen = own.some((doc) =>
           doc.id !== intentId &&
           ["created", "authorized", "captured", "refund_pending"].includes(String(doc.get("status") ?? "")));
         if (otherOpen) {
@@ -179,6 +188,13 @@ export function createSeasonMeetingDepositIntentFunction(
           status: "created",
         };
         tx.create(intentRef, { ...intent, createdAt: FieldValue.serverTimestamp() });
+        // Same transaction: a concurrent creation by this participant reads
+        // this document, so one of the two is retried and sees the other.
+        tx.set(
+          indexRef,
+          { intentIds: FieldValue.arrayUnion(intentId), updatedAt: FieldValue.serverTimestamp() },
+          { merge: true },
+        );
         transitionMatchSeasonPhase(tx, ctx.matchRef, ctx.phase, "deposit_pending");
         return intentView(intentId, intent as unknown as Record<string, unknown>);
       });
@@ -197,6 +213,7 @@ export function createSeasonMeetingCancelFunction(
       const data = requestData(request);
       const meetingId = requireSafeId(data.meetingId, "meetingId");
       const auditRef = firestore.collection(SEASON_CANCEL_AUDIT).doc(meetingId);
+      const knownIntentIds = await listSeasonDepositIntentIds(firestore, { meetingId });
 
       return firestore.runTransaction(async (tx) => {
         const ctx = await readSeasonMeetingContext(tx, firestore, meetingId);
@@ -218,7 +235,11 @@ export function createSeasonMeetingCancelFunction(
         if (window == null) {
           throw new HttpsError("failed-precondition", "season_schedule_pending_server_observation");
         }
-        const depositCaptured = await readCapturedDeposit(tx, firestore, meetingId);
+        const depositCaptured = await readCapturedDeposit(tx, firestore, {
+          meetingId,
+          participantUids: [...ctx.participants],
+          knownIntentIds,
+        });
         if (audit.exists) {
           throw new HttpsError("failed-precondition", "season_cancel_audit_conflict");
         }

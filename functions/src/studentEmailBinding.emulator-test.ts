@@ -1,47 +1,50 @@
 /**
- * P0-1 (2026-10 production audit) — one Yonsei mailbox ↔ at most one account.
+ * P0-1 — one Yonsei mailbox ↔ at most one account, after the legacy e-mail
+ * completion path was removed (FND-SAFE-4 / FND-AUTHX-11, 2026-12-12).
  *
- * Firestore Emulator E2E for the LEGACY completion callable
- * (completeStudentEmailLink). The real transaction runs against the emulator,
- * so sequential AND concurrent double-claims are exercised for real (no
- * in-memory Firestore double).
+ * `completePrimaryStudentEmailAuth` is the ONLY completion. This suite runs
+ * the real handler against the Firestore Emulator and pins what the removal
+ * must not break and what it must refuse:
+ *   - a legacy-shaped token (kakaoUserId, no purpose) completes nothing;
+ *   - a leftover legacy reservation is never ownership;
+ *   - an account the hosted page once stamped (legacy holder without a
+ *     confirmed binding) is still resolved to itself;
+ *   - a confirmed binding resolves the returning owner.
  *
- * Run (repo root, JDK 21 required by firebase-tools):
- *   npx tsc -p functions --outDir functions/.p01-verify-lib
- *   firebase emulators:exec --only firestore --project demo-p01-binding \
- *     "node --test functions/.p01-verify-lib/studentEmailBinding.emulator-test.js"
+ * Run (repo root, JDK 21):
+ *   firebase emulators:exec --only firestore --project demo-authz-binding \
+ *     "node --test functions/<outDir>/studentEmailBinding.emulator-test.js"
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 import { initializeApp } from "firebase-admin/app";
-import { getFirestore, Timestamp } from "firebase-admin/firestore";
 import type { Auth } from "firebase-admin/auth";
-import { HttpsError } from "firebase-functions/v2/https";
+import { getFirestore, Timestamp } from "firebase-admin/firestore";
 
+// The completion consults the safety identity and fails closed without its
+// key (read at call time).
+process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-test-sanction-key-0123456789abcdef";
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error(
     "FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec`."
   );
 }
 
-// RES-02: the binding claim consults the sanction identity registry and fails
-// closed without its key (read at call time).
-process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-test-sanction-key-0123456789abcdef";
-import { createCompleteStudentEmailLinkFunction } from "./emailLinkCompletion";
+import {
+  CURRENT_TERMS_VERSION,
+  createCompletePrimaryStudentEmailAuthFunction,
+} from "./primaryEmailAuth";
+import { studentEmailBindingId } from "./studentEmailBinding";
 
-initializeApp({ projectId: process.env.GCLOUD_PROJECT ?? "demo-p01-binding" });
+initializeApp({ projectId: process.env.GCLOUD_PROJECT ?? "demo-authz-binding" });
 const db = getFirestore();
 
-/** The binding id contract used by completePrimaryStudentEmailAuth. */
-function bindingIdFor(email: string): string {
-  return createHash("sha256")
-    .update(email.trim().toLowerCase(), "utf8")
-    .digest("hex");
-}
+let seq = 0;
+const T0 = Date.now().toString(36);
+const fresh = (prefix: string) => `${prefix}_authzbind_${T0}_${++seq}`;
+const freshMailbox = () => `authzbind${T0}x${++seq}@yonsei.ac.kr`;
 
-/** Fake Auth: every uid is a verified mailbox owner of the email we hand it. */
 function fakeAuth(emailByUid: Record<string, string>): Auth {
   return {
     async getUser(uid: string) {
@@ -53,238 +56,204 @@ function fakeAuth(emailByUid: Record<string, string>): Auth {
   } as unknown as Auth;
 }
 
-type Runnable = { run: (req: never) => Promise<unknown> };
-
-function runAs(
-  fn: Runnable,
-  session: { uid: string; email: string },
-  data: Record<string, unknown>
-) {
-  return fn.run({
-    data,
-    auth: {
-      uid: session.uid,
-      token: { email: session.email, email_verified: true },
-    },
-    rawRequest: {},
-  } as never);
-}
-
-let seq = 0;
-function fresh(prefix: string): string {
-  seq += 1;
-  return `${prefix}_${Date.now().toString(36)}_${seq}`;
-}
-
-async function seedKakaoShell(uid: string): Promise<void> {
-  await db.collection("users").doc(uid).set({ kakaoUserId: uid, nickname: uid });
-}
-
-/** Exactly what sendStudentVerificationEmail writes (Admin SDK). */
-async function seedLegacyToken(
-  tokenId: string,
-  params: { email: string; kakaoUserId: string; expiresInMs?: number }
-): Promise<void> {
-  const now = Date.now();
-  await db.collection("emailLinkTokens").doc(tokenId).set({
-    email: params.email,
-    kakaoUserId: params.kakaoUserId,
-    createdAt: Timestamp.fromMillis(now),
-    expiresAt: Timestamp.fromMillis(now + (params.expiresInMs ?? 30 * 60 * 1000)),
-  });
-}
-
-async function userDoc(uid: string): Promise<Record<string, unknown>> {
-  return ((await db.collection("users").doc(uid).get()).data() ?? {}) as Record<
-    string,
-    unknown
-  >;
-}
-
 async function bindingFor(email: string): Promise<Record<string, unknown> | null> {
   const snap = await db
     .collection("studentEmailBindings")
-    .doc(bindingIdFor(email))
+    .doc(studentEmailBindingId(email))
     .get();
   return snap.exists ? ((snap.data() ?? {}) as Record<string, unknown>) : null;
 }
 
-function assertNotVerifiedWith(data: Record<string, unknown>, email: string) {
-  assert.notEqual(data.isStudentVerified, true, "loser must not be verified");
-  assert.notEqual(
-    String(data.studentEmail ?? "").toLowerCase(),
-    email.toLowerCase(),
-    "loser must not carry the contested email"
-  );
+async function userDoc(uid: string): Promise<Record<string, unknown> | null> {
+  const snap = await db.collection("users").doc(uid).get();
+  return snap.exists ? ((snap.data() ?? {}) as Record<string, unknown>) : null;
 }
 
-async function isRejected(p: Promise<unknown>): Promise<boolean> {
+async function primaryToken(
+  email: string,
+  overrides: Record<string, unknown> = {}
+): Promise<string> {
+  const tokenId = fresh("ptok");
+  const now = Date.now();
+  await db.collection("emailLinkTokens").doc(tokenId).set({
+    email,
+    purpose: "primary_auth",
+    createdAt: Timestamp.fromMillis(now),
+    expiresAt: Timestamp.fromMillis(now + 30 * 60 * 1000),
+    termsVersion: CURRENT_TERMS_VERSION,
+    termsAcceptedAt: Timestamp.fromMillis(now),
+    termsOptionalConsents: { marketing: false, push: false, email: false },
+    ...overrides,
+  });
+  return tokenId;
+}
+
+async function complete(sessionUid: string, email: string, token: string) {
+  const fn = createCompletePrimaryStudentEmailAuthFunction(
+    db,
+    fakeAuth({ [sessionUid]: email })
+  );
+  return (await fn.run({
+    data: { token },
+    auth: { uid: sessionUid, token: { email, email_verified: true } },
+    rawRequest: {},
+  } as never)) as { appUserId: string; isNewUser: boolean; termsVersion: string | null };
+}
+
+async function refusal(promise: Promise<unknown>): Promise<{ code: string; detail?: unknown }> {
   try {
-    await p;
-    return false;
+    await promise;
   } catch (error) {
-    assert.ok(error instanceof HttpsError, `expected HttpsError, got ${String(error)}`);
-    return true;
+    const e = error as { code?: string; details?: { detail?: unknown } };
+    return { code: String(e.code), detail: e.details?.detail };
   }
+  throw new Error("expected the call to be refused");
 }
 
-test("TEST A: sequential — second account cannot complete with an email another account already owns", async () => {
-  const a = fresh("kakao_a");
-  const b = fresh("kakao_b");
-  const email = `${fresh("student")}@yonsei.ac.kr`;
-  await Promise.all([seedKakaoShell(a), seedKakaoShell(b)]);
-  await seedLegacyToken("tok-a", { email, kakaoUserId: a });
-  await seedLegacyToken("tok-b", { email, kakaoUserId: b });
+test("a legacy-shaped token (kakaoUserId, no purpose) completes nothing: no verified flag, no binding, token untouched", async () => {
+  const kakaoUid = fresh("kakao");
+  const email = freshMailbox();
+  await db.collection("users").doc(kakaoUid).set({ kakaoUserId: kakaoUid, status: "active", isActive: true });
+  const tokenId = fresh("ltok");
+  const now = Date.now();
+  await db.collection("emailLinkTokens").doc(tokenId).set({
+    email,
+    kakaoUserId: kakaoUid,
+    createdAt: Timestamp.fromMillis(now),
+    expiresAt: Timestamp.fromMillis(now + 30 * 60 * 1000),
+  });
+  const session = fresh("mailuid");
 
-  const fn = createCompleteStudentEmailLinkFunction(
-    db,
-    fakeAuth({ link_a: email, link_b: email })
-  );
+  const refused = await refusal(complete(session, email, tokenId));
+  assert.equal(refused.code, "failed-precondition");
 
-  await runAs(fn, { uid: "link_a", email }, { token: "tok-a" });
-  assert.equal((await userDoc(a)).isStudentVerified, true);
-
-  assert.equal(
-    await isRejected(runAs(fn, { uid: "link_b", email }, { token: "tok-b" })),
-    true,
-    "B must be rejected"
-  );
-  assertNotVerifiedWith(await userDoc(b), email);
-  assert.equal((await bindingFor(email))?.appUserId, a, "binding must name A");
-});
-
-test("TEST B: concurrent — exactly one of two accounts wins the same email (5 rounds)", async () => {
-  for (let round = 0; round < 5; round += 1) {
-    const a = fresh("kakao_ca");
-    const b = fresh("kakao_cb");
-    const email = `${fresh("race")}@yonsei.ac.kr`;
-    await Promise.all([seedKakaoShell(a), seedKakaoShell(b)]);
-    await seedLegacyToken(`ctok-a-${round}`, { email, kakaoUserId: a });
-    await seedLegacyToken(`ctok-b-${round}`, { email, kakaoUserId: b });
-    const fn = createCompleteStudentEmailLinkFunction(
-      db,
-      fakeAuth({ link_ca: email, link_cb: email })
-    );
-
-    const results = await Promise.allSettled([
-      runAs(fn, { uid: "link_ca", email }, { token: `ctok-a-${round}` }),
-      runAs(fn, { uid: "link_cb", email }, { token: `ctok-b-${round}` }),
-    ]);
-    const successes = results.filter((r) => r.status === "fulfilled").length;
-    const failures = results.filter((r) => r.status === "rejected").length;
-    assert.equal(successes, 1, `round ${round}: expected exactly one success`);
-    assert.equal(failures, 1, `round ${round}: expected exactly one rejection`);
-
-    const [docA, docB, binding] = await Promise.all([
-      userDoc(a),
-      userDoc(b),
-      bindingFor(email),
-    ]);
-    const verified = [
-      [a, docA],
-      [b, docB],
-    ].filter(([, d]) => (d as Record<string, unknown>).isStudentVerified === true);
-    assert.equal(verified.length, 1, `round ${round}: exactly one verified user`);
-    const winner = verified[0][0] as string;
-    assert.ok(binding, `round ${round}: binding must exist`);
-    assert.equal(binding?.appUserId, winner, `round ${round}: binding owner == winner`);
-    assertNotVerifiedWith(winner === a ? docB : docA, email);
-  }
-});
-
-test("TEST C: same owner re-completing with a fresh token is idempotent", async () => {
-  const a = fresh("kakao_retry");
-  const email = `${fresh("retry")}@yonsei.ac.kr`;
-  await seedKakaoShell(a);
-  await seedLegacyToken("rtok-1", { email, kakaoUserId: a });
-  await seedLegacyToken("rtok-2", { email, kakaoUserId: a });
-  const fn = createCompleteStudentEmailLinkFunction(db, fakeAuth({ link_r: email }));
-
-  await runAs(fn, { uid: "link_r", email }, { token: "rtok-1" });
-  await runAs(fn, { uid: "link_r", email }, { token: "rtok-2" });
-  assert.equal((await userDoc(a)).isStudentVerified, true);
-  assert.equal((await bindingFor(email))?.appUserId, a);
-});
-
-test("TEST D: different emails bind different accounts without interference", async () => {
-  const a = fresh("kakao_d1");
-  const b = fresh("kakao_d2");
-  const e1 = `${fresh("d1")}@yonsei.ac.kr`;
-  const e2 = `${fresh("d2")}@yonsei.ac.kr`;
-  await Promise.all([seedKakaoShell(a), seedKakaoShell(b)]);
-  await seedLegacyToken("dtok-a", { email: e1, kakaoUserId: a });
-  await seedLegacyToken("dtok-b", { email: e2, kakaoUserId: b });
-  const fn = createCompleteStudentEmailLinkFunction(
-    db,
-    fakeAuth({ link_d1: e1, link_d2: e2 })
-  );
-
-  const results = await Promise.allSettled([
-    runAs(fn, { uid: "link_d1", email: e1 }, { token: "dtok-a" }),
-    runAs(fn, { uid: "link_d2", email: e2 }, { token: "dtok-b" }),
-  ]);
-  assert.deepEqual(
-    results.map((r) => r.status),
-    ["fulfilled", "fulfilled"]
-  );
-  assert.equal((await bindingFor(e1))?.appUserId, a);
-  assert.equal((await bindingFor(e2))?.appUserId, b);
-});
-
-test("TEST F: a case-variant of an owned email resolves to the same binding and is rejected", async () => {
-  const a = fresh("kakao_f1");
-  const b = fresh("kakao_f2");
-  const local = fresh("Case");
-  const lower = `${local.toLowerCase()}@yonsei.ac.kr`;
-  const mixed = `${local}@YONSEI.ac.kr`;
-  await Promise.all([seedKakaoShell(a), seedKakaoShell(b)]);
-  // The server stores the normalized (lowercased) email on both tokens.
-  await seedLegacyToken("ftok-a", { email: lower, kakaoUserId: a });
-  await seedLegacyToken("ftok-b", { email: lower, kakaoUserId: b });
-  const fn = createCompleteStudentEmailLinkFunction(
-    db,
-    fakeAuth({ link_f1: mixed, link_f2: lower })
-  );
-
-  await runAs(fn, { uid: "link_f1", email: mixed }, { token: "ftok-a" });
-  assert.equal(
-    await isRejected(runAs(fn, { uid: "link_f2", email: lower }, { token: "ftok-b" })),
-    true
-  );
-  assert.equal(bindingIdFor(mixed), bindingIdFor(lower));
-  assert.equal((await bindingFor(lower))?.appUserId, a);
-  assertNotVerifiedWith(await userDoc(b), lower);
-});
-
-test("TEST G: an expired token neither verifies nor reserves the email", async () => {
-  const a = fresh("kakao_g");
-  const email = `${fresh("g")}@yonsei.ac.kr`;
-  await seedKakaoShell(a);
-  await seedLegacyToken("gtok", { email, kakaoUserId: a, expiresInMs: -1000 });
-  const fn = createCompleteStudentEmailLinkFunction(db, fakeAuth({ link_g: email }));
-
-  assert.equal(await isRejected(runAs(fn, { uid: "link_g", email }, { token: "gtok" })), true);
-  assertNotVerifiedWith(await userDoc(a), email);
+  const kakaoDoc = await userDoc(kakaoUid);
+  assert.notEqual(kakaoDoc?.isStudentVerified, true);
+  assert.equal(kakaoDoc?.studentEmail, undefined);
+  assert.equal(await userDoc(session), null, "no shell for the mailbox session");
   assert.equal(await bindingFor(email), null);
+  assert.equal((await db.collection("emailLinkTokens").doc(tokenId).get()).get("status"), undefined);
 });
 
-test("TEST H (legacy data): a verified user doc WITHOUT a binding still blocks a second account", async () => {
-  const legacy = fresh("kakao_legacy");
-  const b = fresh("kakao_h");
-  const email = `${fresh("h")}@yonsei.ac.kr`;
-  await db.collection("users").doc(legacy).set({
-    kakaoUserId: legacy,
+test("a leftover legacy reservation by another account never resolves the mailbox owner into that account", async () => {
+  const reserver = fresh("kakao_att");
+  const email = freshMailbox();
+  await db.collection("users").doc(reserver).set({ kakaoUserId: reserver, status: "active", isActive: true });
+  await db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).set({
+    appUserId: reserver,
+    emailHash: studentEmailBindingId(email),
+    status: "pending",
+    expiresAt: Timestamp.fromMillis(Date.now() + 30 * 60 * 1000),
+  });
+
+  const victimSession = fresh("emaillink_victim");
+  const result = await complete(victimSession, email, await primaryToken(email));
+
+  assert.equal(result.appUserId, victimSession, "the mailbox owner gets their own account");
+  assert.equal(result.isNewUser, true);
+  const reserverDoc = await userDoc(reserver);
+  assert.notEqual(reserverDoc?.isStudentVerified, true);
+  assert.equal(reserverDoc?.studentEmail, undefined);
+  const binding = await bindingFor(email);
+  assert.equal(binding?.appUserId, victimSession);
+  assert.equal(binding?.status, "confirmed");
+  assert.equal("expiresAt" in (binding ?? {}), false);
+});
+
+test("an account the hosted page once stamped under an unconfirmed reservation is resolved to itself and its binding is confirmed", async () => {
+  const holder = fresh("kakao_holder");
+  const email = freshMailbox();
+  await db.collection("users").doc(holder).set({
+    kakaoUserId: holder,
+    studentEmail: email,
+    isStudentVerified: true,
+    status: "active",
+    isActive: true,
+  });
+  await db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).set({
+    appUserId: holder,
+    emailHash: studentEmailBindingId(email),
+    status: "pending",
+    expiresAt: Timestamp.fromMillis(Date.now() - 60 * 1000),
+  });
+
+  const session = fresh("emaillink_holder");
+  const result = await complete(session, email, await primaryToken(email));
+
+  assert.equal(result.appUserId, holder);
+  assert.equal(result.isNewUser, false);
+  assert.equal(await userDoc(session), null, "no second account");
+  const binding = await bindingFor(email);
+  assert.equal(binding?.appUserId, holder);
+  assert.equal(binding?.status, "confirmed");
+});
+
+test("a legacy holder WITHOUT any binding document gets one on its next sign-in (FND-AUTHX-9 self-heal)", async () => {
+  const holder = fresh("kakao_nobinding");
+  const email = freshMailbox();
+  await db.collection("users").doc(holder).set({
+    kakaoUserId: holder,
+    studentEmail: email,
+    isStudentVerified: true,
+    status: "active",
+    isActive: true,
+  });
+  const session = fresh("emaillink_nobinding");
+  const result = await complete(session, email, await primaryToken(email));
+  assert.equal(result.appUserId, holder);
+  assert.equal((await bindingFor(email))?.appUserId, holder);
+  assert.equal(await userDoc(session), null);
+});
+
+test("a confirmed binding resolves the returning owner; a stored older terms version is reported, never rewritten without a fresh acceptance", async () => {
+  const owner = fresh("owner");
+  const email = freshMailbox();
+  await db.collection("users").doc(owner).set({
+    appUserId: owner,
     isStudentVerified: true,
     studentEmail: email,
+    status: "active",
+    isActive: true,
+    termsAcceptance: { schemaVersion: 1, version: "2026-05-16", source: "primary_auth_token" },
   });
-  await seedKakaoShell(b);
-  await seedLegacyToken("htok", { email, kakaoUserId: b });
-  const fn = createCompleteStudentEmailLinkFunction(db, fakeAuth({ link_h: email }));
+  await db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).set({
+    appUserId: owner,
+    emailHash: studentEmailBindingId(email),
+    status: "confirmed",
+  });
 
-  assert.equal(await isRejected(runAs(fn, { uid: "link_h", email }, { token: "htok" })), true);
-  assertNotVerifiedWith(await userDoc(b), email);
-  // The transaction aborted before any write: the still-valid token survives
-  // untouched and no binding was created for the loser.
-  assert.equal((await db.collection("emailLinkTokens").doc("htok").get()).exists, true);
-  assert.notEqual((await bindingFor(email))?.appUserId, b);
+  // A token whose terms proof is the OLD version (issued before the bump).
+  const session = fresh("emaillink_ret");
+  const stale = await complete(
+    session,
+    email,
+    await primaryToken(email, { termsVersion: "2026-05-16" })
+  );
+  assert.equal(stale.appUserId, owner, "an existing account is never locked out by its terms version");
+  assert.equal(stale.termsVersion, "2026-05-16", "the client routes on the stored version");
+  assert.equal(
+    ((await userDoc(owner))?.termsAcceptance as { version?: string }).version,
+    "2026-05-16",
+    "the stored acceptance is not rewritten"
+  );
+
+  // A token carrying a fresh acceptance of the current version records it.
+  const fresh2 = await complete(fresh("emaillink_ret"), email, await primaryToken(email));
+  assert.equal(fresh2.appUserId, owner);
+  assert.equal(fresh2.termsVersion, CURRENT_TERMS_VERSION);
+  assert.equal(
+    ((await userDoc(owner))?.termsAcceptance as { version?: string }).version,
+    CURRENT_TERMS_VERSION
+  );
+});
+
+test("a NEW account cannot be created from a token that carries the old terms version", async () => {
+  const email = freshMailbox();
+  const session = fresh("emaillink_new");
+  const refused = await refusal(
+    complete(session, email, await primaryToken(email, { termsVersion: "2026-05-16" }))
+  );
+  assert.deepEqual(refused, { code: "failed-precondition", detail: "terms_version_outdated" });
+  assert.equal(await userDoc(session), null);
+  assert.equal(await bindingFor(email), null);
 });

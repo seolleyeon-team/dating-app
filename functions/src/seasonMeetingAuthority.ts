@@ -409,14 +409,96 @@ export async function requireTeamLeader(
   throw new HttpsError("permission-denied", "season_cancel_requires_team_leader");
 }
 
+/**
+ * Deposit intents are read inside a transaction BY ID, never by a query in
+ * the transaction. Two sources name the ids, and together they miss nothing:
+ *
+ *  - `listSeasonDepositIntentIds`: an ordinary query run BEFORE the
+ *    transaction — every intent that existed by then;
+ *  - the per-(meeting, participant) index document
+ *    `seasonDepositIntents/sdx_<digest>`: `intentIds` gets the new id in the
+ *    same transaction that creates an intent, so an intent created after the
+ *    query above is still seen by a transaction that reads the index (two
+ *    creations of one participant conflict on that document).
+ *
+ * The index document carries no uid and no `meetingId` field (its id is a
+ * digest of both), so it never shows up in a query for a meeting's intents;
+ * it lives under the same server-only rule as the intents.
+ */
+export const SEASON_DEPOSIT_INTENT_READ_LIMIT = 50;
+
+export function seasonDepositIntentIndexRef(
+  firestore: Firestore,
+  meetingId: string,
+  uid: string,
+): DocumentReference {
+  return firestore
+    .collection(SEASON_DEPOSIT_INTENTS)
+    .doc(scopedDocId("sdx_", ["season_deposit_intent_index_v1", meetingId, uid]));
+}
+
+/** Ids of the intents stored for a meeting (optionally of one participant). Not transactional: call it before the transaction. */
+export async function listSeasonDepositIntentIds(
+  firestore: Firestore,
+  params: { meetingId: string; participantUid?: string },
+): Promise<string[]> {
+  let query = firestore
+    .collection(SEASON_DEPOSIT_INTENTS)
+    .where("meetingId", "==", params.meetingId);
+  if (params.participantUid) {
+    query = query.where("participantUid", "==", params.participantUid);
+  }
+  const snap = await query.limit(SEASON_DEPOSIT_INTENT_READ_LIMIT + 1).select().get();
+  if (snap.size > SEASON_DEPOSIT_INTENT_READ_LIMIT) {
+    // Fail closed: a decision must never be taken on a truncated ledger.
+    throw new HttpsError("resource-exhausted", "season_deposit_intent_limit");
+  }
+  return snap.docs.map((doc) => doc.id);
+}
+
+/**
+ * The intents of `participantUids` for this meeting, re-read in the
+ * transaction: `knownIntentIds` (listed before it) plus whatever the index
+ * documents name. Two `tx.getAll` calls, no query.
+ */
+export async function readSeasonDepositIntentsInTx(
+  tx: Transaction,
+  firestore: Firestore,
+  params: {
+    meetingId: string;
+    participantUids: readonly string[];
+    knownIntentIds: readonly string[];
+  },
+): Promise<DocumentSnapshot[]> {
+  const indexRefs = [...new Set(params.participantUids)]
+    .filter((uid) => SAFE_ID.test(uid))
+    .map((uid) => seasonDepositIntentIndexRef(firestore, params.meetingId, uid));
+  const indexSnaps = indexRefs.length > 0 ? await tx.getAll(...indexRefs) : [];
+  const ids = new Set<string>(params.knownIntentIds);
+  for (const snap of indexSnaps) {
+    for (const id of stringList(snap.get("intentIds"))) ids.add(id);
+  }
+  const safeIds = [...ids].filter((id) => SAFE_ID.test(id));
+  if (safeIds.length > SEASON_DEPOSIT_INTENT_READ_LIMIT) {
+    throw new HttpsError("resource-exhausted", "season_deposit_intent_limit");
+  }
+  if (safeIds.length === 0) return [];
+  const intents = await tx.getAll(
+    ...safeIds.map((id) => firestore.collection(SEASON_DEPOSIT_INTENTS).doc(id)),
+  );
+  return intents.filter((doc) => doc.exists && doc.get("meetingId") === params.meetingId);
+}
+
 /** Captured deposits of this meeting, from the server-only intent ledger. */
 export async function readCapturedDeposit(
   tx: Transaction,
   firestore: Firestore,
-  meetingId: string,
+  params: {
+    meetingId: string;
+    participantUids: readonly string[];
+    knownIntentIds: readonly string[];
+  },
 ): Promise<boolean> {
-  const intents = await tx.get(
-    firestore.collection(SEASON_DEPOSIT_INTENTS).where("meetingId", "==", meetingId).limit(50),
-  );
-  return intents.docs.some((doc) => ["captured", "refund_pending"].includes(String(doc.get("status") ?? "")));
+  const intents = await readSeasonDepositIntentsInTx(tx, firestore, params);
+  return intents.some((doc) => ["captured", "refund_pending"].includes(String(doc.get("status") ?? "")));
 }

@@ -89,13 +89,15 @@ test("blocks and user reports are server-written only", () => {
   // Clients used to write a one-directional block; that left the reporter
   // visible to the person they reported. Writes now go through
   // reportAndBlockUser / syncContactBlocks.
+  // G11: the owner reads only the edges it chose; no client write at all
+  // (a one-sided delete defeated the deletion clean-up and the carry-over).
   assertContains(
-    "block docs must deny client create/update",
-    "match /blocks/{viewerUid} { allow read: if isSelf(viewerUid); allow create, update: if false; allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent();"
+    "the block parent document is closed",
+    "match /blocks/{viewerUid} { allow read, write: if false; match /targets/{targetUid} {"
   );
   assertContains(
-    "block targets must deny client create/update",
-    "match /targets/{targetUid} { allow read: if isSelf(viewerUid); allow create, update: if false; allow delete: if isSelf(viewerUid) && callerMayWriteDatingContent(); } }"
+    "block targets: owner-visible edges only, no client write",
+    "match /targets/{targetUid} { allow get, list: if isSelf(viewerUid) && resource.data.ownerVisible == true; allow create, update, delete: if false; } }"
   );
   assertContains(
     "user reports must deny every client operation",
@@ -322,33 +324,26 @@ test("F8: users create has no email-verified branch (account creation is server-
   for (const removed of ["doesNotSelfAssertStudentVerification", "campusLifeZonesCreateOk", "allow create: if onboardingAvatarPhotoFieldsAbsent"]) {
     assert.ok(!compactRules.includes(removed), `${removed} belonged to the removed client create branch`);
   }
-  // hasVerifiedYonseiEmail() must survive ONLY in the update branch (legacy
-  // hosted page stamping verification onto a server-created doc). Exactly one
-  // call site remains; a second one means the create branch came back.
-  assert.equal(
-    (compactRules.match(/hasVerifiedYonseiEmail\(\)/g) ?? []).length,
-    2, // 1 declaration + 1 call site (the update branch)
-    "hasVerifiedYonseiEmail() must have exactly one call site: the users update branch"
-  );
+  // FND-SAFE-4 / FND-AUTHX-11: the hosted page no longer writes users/{id}.
+  // The e-mail-verified UPDATE branch, its helpers and the Rules-side binding
+  // lookup are gone; a verified mailbox claim is not ownership of a document.
+  for (const removed of [
+    "hasVerifiedYonseiEmail",
+    "writesOwnStudentEmail",
+    "studentEmailIsUnboundOrMine",
+    "emailLinkTokenBindsCallerTo",
+    "emailLinkTokenDataBindsCallerTo",
+    "studentEmailBindingNamesTarget",
+    "studentEmailBindingPath",
+    "isYonseiEmail",
+    "studentEmailLinkToken",
+    "hashing.sha256(request.auth.token.email",
+  ]) {
+    assert.ok(!rules.includes(removed), `${removed} belonged to the removed hosted-page write`);
+  }
   assertContains(
-    "the email-verified UPDATE branch must remain for legacy verification",
-    "hasVerifiedYonseiEmail() && writesOwnStudentEmail(request.resource.data) && studentEmailIsUnboundOrMine(resource.data) && request.resource.data.isStudentVerified == true"
-  );
-  // P0-1: that branch must bind the target document to the server-issued
-  // emailLinkTokens doc; a verified mailbox alone names no account.
-  assertContains(
-    "the email-verified UPDATE branch must be bound to the server-issued token",
-    "emailLinkTokenBindsCallerTo( kakaoUserId, request.resource.data.get('studentEmailLinkToken', null) ) && studentEmailBindingNamesTarget(kakaoUserId) && usersDocKakaoIdOk(request.resource.data, kakaoUserId)"
-  );
-  // P0-1 uniqueness: the hosted write is honoured only when the server-made
-  // reservation (studentEmailBindings/{sha256(email)}) names the target.
-  assertContains(
-    "the hosted write must be gated on the server-owned mailbox binding",
-    "function studentEmailBindingNamesTarget(kakaoUserId) { return exists(studentEmailBindingPath()) && get(studentEmailBindingPath()).data.get('appUserId', null) == kakaoUserId; }"
-  );
-  assertContains(
-    "the binding path must hash the normalized session mailbox exactly like the server",
-    "studentEmailBindings/$(hashing.sha256(request.auth.token.email.lower()).toHexString().lower())"
+    "document ownership is the uid, never an e-mail claim",
+    "function isUserDocOwner(kakaoUserId) { return request.auth != null && request.auth.uid == kakaoUserId; }"
   );
   assertContains(
     "studentEmailBindings must stay server-only",
@@ -471,9 +466,19 @@ test("chat rooms keep participantIds immutable and message updates scoped", () =
     false,
     "P0-2 retirement: no per-message read-receipt update branch remains"
   );
+  // NEW-18: the per-message readBy compatibility is retired; a message update
+  // is a promise lifecycle update and nothing else.
   assertContains(
-    "message updates are promise lifecycle updates or the transitional own-uid receipt append (NEW-18)",
-    "function canUpdateChatMessage(roomId) { return isExistingChatRoomParticipant(roomId) && (legacyOwnReceiptAppend() || onlyPromiseMessageLifecycleUpdate()); }"
+    "message updates are promise lifecycle updates only",
+    "function canUpdateChatMessage(roomId) { return isExistingChatRoomParticipant(roomId) && onlyPromiseMessageLifecycleUpdate(); }"
+  );
+  for (const removed of ["legacyOwnReceiptAppend", "legacyReadByOnCreateTolerated"]) {
+    assert.ok(!rules.includes(removed), `${removed} was the readBy compatibility (NEW-18)`);
+  }
+  assert.doesNotMatch(
+    rules.replace(/^\s*\/\/.*$/gm, "").replace(/hasAny\(\[[^\]]*'readBy'[^\]]*\]\)/g, ""),
+    /readBy/,
+    "readBy appears only in the create refusal list"
   );
   assertContains(
     "promise lifecycle updates must preserve the original sender identity",

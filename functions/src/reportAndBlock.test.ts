@@ -55,6 +55,18 @@ test("the reverse block is labelled so it can be audited separately", () => {
   assert.equal(blockFor(result, "bob")?.data.source, "report_mutual");
 });
 
+test("G11: only the edge the reporter chose is owner-visible; the reverse edge never is", () => {
+  const result = plan();
+
+  // firestore.rules let an owner read an edge only with this marker.
+  assert.equal(blockFor(result, "alice")?.data.ownerVisible, true);
+  // The reported user must not be able to read that somebody reported them.
+  const reverse = blockFor(result, "bob");
+  assert.ok(reverse);
+  assert.equal("ownerVisible" in reverse.data, false);
+  assert.deepEqual(Object.keys(reverse.data).sort(), ["fromUserId", "reason", "source", "toUserId"]);
+});
+
 test("report payload matches the reports collection contract", () => {
   const result = plan({ details: "sent abusive messages", source: "chat" });
 

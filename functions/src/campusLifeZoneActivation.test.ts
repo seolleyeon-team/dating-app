@@ -119,13 +119,11 @@ describe("campus life zone enforcement has no off state (AUD-26)", () => {
     assert.equal(RECOMMENDATION_CONFIG_DOC, "current");
   });
 
-  it("no server caller hard-codes the constraint off", () => {
-    // The pure matcher keeps a `campusLifeZoneEnforced` parameter (exercised
-    // by the matrix below). Every production caller must take its value from
-    // the loader, which can only say "enforced".
+  it("no server caller can switch the constraint off, and the blind-meeting code reads no activation state", () => {
     for (const file of [
       "blindMeeting/orchestrator.js",
       "blindMeeting/automaticReplacement.js",
+      "blindMeeting/matching.js",
       "recommendationRefresh.js",
       "index.js",
       "teamMeetingRequest.js",
@@ -137,31 +135,55 @@ describe("campus life zone enforcement has no off state (AUD-26)", () => {
         `${file} must not switch the campus life zone constraint off`
       );
     }
+    // Owner decision 2026-12-12: unconditional in the blind-meeting paths —
+    // no parameter, no loader, no config document.
+    for (const file of [
+      "blindMeeting/orchestrator.ts",
+      "blindMeeting/automaticReplacement.ts",
+      "blindMeeting/matching.ts",
+    ]) {
+      const source = readFileSync(resolve(__dirname, "..", "src", file), "utf8");
+      assert.doesNotMatch(
+        source,
+        /campusLifeZoneEnforced|loadCampusLifeZoneEnforced|loadCampusLifeZoneActivation|campusLifeZoneActivation["']/,
+        `${file} must not consult an activation state`
+      );
+    }
+    // Both transactions that seat somebody re-check the zone on live documents.
+    const orchestrator = readFileSync(resolve(__dirname, "..", "src", "blindMeeting/orchestrator.ts"), "utf8");
+    assert.match(orchestrator, /const liveZones = intersectCampusLifeZones\(\s*userSnaps\.map\(\(userSnap\) => blindMeetingCampusLifeZones\(userSnap\.data\(\)\)\)\s*\);\s*if \(liveZones\.length === 0\) \{/);
+    const replacement = readFileSync(resolve(__dirname, "..", "src", "blindMeeting/automaticReplacement.ts"), "utf8");
+    assert.match(replacement, /\.\.\.zoneUserIds\.map\(\(uid\) => db\(\)\.collection\("users"\)\.doc\(uid\)\)/);
+    assert.match(replacement, /!finalRosterSharesCampusLifeZone\(\{/);
   });
 });
 
-// The pure matcher's parameter. `false` is reachable only from tests: see
-// "no server caller hard-codes the constraint off" above.
-describe("blind meeting matcher: campusLifeZoneEnforced parameter", () => {
+// Owner decision 2026-12-12: the matcher has no switch. These used to assert
+// what an "OFF" parameter did; the parameter is gone, so the same inputs must
+// now be refused.
+describe("blind meeting matcher: the campus life zone constraint has no switch", () => {
   const sinchonTeam = () => zonedTeam("s", ["sinchon"]);
   const songdoTeam = () => zonedTeam("o", ["songdo"], "female");
 
-  it("OFF 면 생활권이 달라도 6인 구성이 가능하다", () => {
+  it("생활권이 다르면 6인 구성이 불가능하다 (끌 방법 없음)", () => {
     const pool = [...sinchonTeam(), ...songdoTeam()];
-    // ON (기본값) 에서는 불가
     assert.equal(bestGroup(pool, DATE, false), null);
-    // OFF 면 기존 정책만 적용되어 구성된다
-    const group = bestGroup(pool, DATE, false, CURRENT_MATCHING_CONFIG, false);
-    assert.ok(group != null, "OFF 에서는 기존 동작이 유지되어야 한다");
+    assert.equal(bestGroup(pool, DATE, false, CURRENT_MATCHING_CONFIG), null);
+    // A fifth positional argument (the removed switch) changes nothing.
+    const legacyCall = bestGroup as unknown as (...args: unknown[]) => unknown;
+    assert.equal(legacyCall(pool, DATE, false, CURRENT_MATCHING_CONFIG, false), null);
+    assert.equal(bestGroup.length <= 4, true);
   });
 
-  it("OFF 면 생활권 정보가 없어도 구성 가능하다", () => {
+  it("생활권 정보가 없으면 구성 불가능하다", () => {
     const pool = [...zonedTeam("a", []), ...zonedTeam("b", [], "female")];
     assert.equal(bestGroup(pool, DATE, false), null);
-    assert.ok(bestGroup(pool, DATE, false, CURRENT_MATCHING_CONFIG, false) != null);
+    assert.ok(checkGroupConstraints(pool, DATE, false, 6).includes("campusLifeZoneMissing"));
+    const legacyCheck = checkGroupConstraints as unknown as (...args: unknown[]) => string[];
+    assert.ok(legacyCheck(pool, DATE, false, 6, false).includes("campusLifeZoneMissing"));
   });
 
-  it("OFF 가 생활권 외의 조건까지 풀어주지는 않는다", () => {
+  it("생활권 조건은 다른 조건과 함께 항상 나타난다", () => {
     const blocked = [
       ...sinchonTeam(),
       ...zonedTeam("o", ["songdo"], "female").map((member, index) =>
@@ -170,36 +192,17 @@ describe("blind meeting matcher: campusLifeZoneEnforced parameter", () => {
           : member
       ),
     ];
-    const violations = checkGroupConstraints(
-      blocked,
-      DATE,
-      false,
-      6,
-      false // 생활권 OFF
+    const violations = checkGroupConstraints(blocked, DATE, false, 6);
+    assert.ok(violations.includes("blockedContact"));
+    assert.ok(violations.includes("campusLifeZoneMismatch"));
+    assert.equal(isGroupAllowed(blocked, DATE, false, 6), false);
+    assert.equal(
+      isGroupAllowed([...sinchonTeam(), ...songdoTeam()], DATE, false, 6),
+      false
     );
-    assert.ok(
-      violations.includes("blockedContact"),
-      "차단 조건은 OFF 와 무관하게 유지된다"
-    );
-    assert.ok(!violations.includes("campusLifeZoneMismatch"));
   });
 
-  it("OFF 면 생활권 위반이 constraint 목록에 나타나지 않는다", () => {
-    const members = [...sinchonTeam(), ...songdoTeam()];
-    assert.ok(
-      checkGroupConstraints(members, DATE, false, 6, true).includes(
-        "campusLifeZoneMismatch"
-      )
-    );
-    assert.ok(
-      !checkGroupConstraints(members, DATE, false, 6, false).includes(
-        "campusLifeZoneMismatch"
-      )
-    );
-    assert.equal(isGroupAllowed(members, DATE, false, 6, false), true);
-  });
-
-  it("대체 참가자 경로도 activation 을 따른다", () => {
+  it("대체 참가자 경로도 끌 수 없다", () => {
     const teamA = zonedTeam("a", ["sinchon"]);
     const teamB = zonedTeam("b", ["sinchon"], "female");
     const baseline = groupScore(
@@ -213,8 +216,7 @@ describe("blind meeting matcher: campusLifeZoneEnforced parameter", () => {
       gender: "male",
       campusLifeZones: ["songdo"],
     });
-
-    const onResult = evaluateReplacement({
+    const base = {
       teamA,
       teamB,
       vacantUserId: "a0",
@@ -223,21 +225,13 @@ describe("blind meeting matcher: campusLifeZoneEnforced parameter", () => {
       dateKey: DATE,
       alcoholFree: false,
       config: CURRENT_MATCHING_CONFIG,
-    });
-    assert.equal(onResult.accepted, false);
-
-    const offResult = evaluateReplacement({
-      teamA,
-      teamB,
-      vacantUserId: "a0",
-      candidate: crossZone,
-      baselineFinalGroupScore: baseline,
-      dateKey: DATE,
-      alcoholFree: false,
-      config: CURRENT_MATCHING_CONFIG,
-      campusLifeZoneEnforced: false,
-    });
-    assert.equal(offResult.accepted, true, "OFF 면 생활권으로 거부하지 않는다");
+    };
+    assert.equal(evaluateReplacement(base).accepted, false);
+    // The removed option is ignored when an old caller still passes it.
+    const withRemovedOption = { ...base, campusLifeZoneEnforced: false };
+    const offResult = evaluateReplacement(withRemovedOption);
+    assert.equal(offResult.accepted, false);
+    assert.ok(offResult.violations.includes("campusLifeZoneMismatch"));
   });
 
   it("ON 은 기존에 검증된 hard filter semantics 그대로다", () => {

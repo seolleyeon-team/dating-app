@@ -170,19 +170,20 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   decideCommunityRetentionReview: operator(MODERATION_CONSOLE),
   setCommunityLegalHold: operator(MODERATION_CONSOLE),
   clearCommunityLegalHold: operator(MODERATION_CONSOLE),
-  blindMeetingOps: operator("admin / blindMeetingOps custom claim"),
-  backfillVerifiedPhoneHashIndex: operator("admin custom claim"),
-  purgeLegacyKakaoPhoneHashes: operator("admin custom claim"),
-
-  // ---- sign-in, verification recovery, consent -----------------------------
-  createFirebaseCustomToken: {
+  listCommunityHiddenContent: operator(MODERATION_CONSOLE),
+  decideCommunityHiddenContent: operator(MODERATION_CONSOLE),
+  refreshMyAccountState: {
     gate: "exempt",
     reason:
-      "legacy pre-auth sign-in bridge (Kakao token -> custom token). It " +
-      "grants no access by itself: a moderated account has Firebase Auth " +
-      "disabled, and every later callable re-reads the state. A half-deleted " +
-      "legacy account must still be able to sign in to finish its deletion.",
+      "FND-MOD-2: the caller's own account state, normalised first (an ended " +
+      "timed suspension is lifted on the server clock). A suspended account " +
+      "is exactly who calls it, so it cannot sit behind the active-account " +
+      "gate. It returns only the caller's own classification and sanction " +
+      "notice fields and writes only what classifyAccountState already grants.",
   },
+  blindMeetingOps: operator("admin / blindMeetingOps custom claim"),
+
+  // ---- sign-in, verification recovery, consent -----------------------------
   sendPrimaryStudentEmailLink: {
     gate: "exempt",
     reason:
@@ -196,16 +197,6 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
       "inside the transaction and never creates a fresh one to bypass it; " +
       "the safety re-registration hook applies what the mailbox's identity " +
       "carries (ban refused, suspension inherited with its original end)",
-  },
-  sendStudentVerificationEmail: {
-    gate: "account_state",
-    reason: "legacy verification recovery: unverified allowed, restricted refused",
-  },
-  completeStudentEmailLink: {
-    gate: "account_state",
-    reason:
-      "legacy verification completion: emailLinkCompletion.ts asserts the " +
-      "account state inside the transaction that marks it verified",
   },
   recordTermsAcceptance: {
     gate: "account_state",

@@ -403,13 +403,32 @@ test("retention reached while a case is open: nothing is purged by the clock; th
 
   // Closed as unsubstantiated: released, and with nothing else to keep it the identity goes in the same run.
   await reportRef.set({ status: "dismissed" }, { merge: true });
+  // A closed report of someone else that a legal hold keeps (2026-12-12 closure contract, below).
+  const heldReport = db.collection("reports").doc(fresh("rep"));
+  await heldReport.set({
+    reporterId: fresh("r"), reportedId: fresh("u_other"), status: "dismissed", details: "kept words",
+    createdAt: Timestamp.fromMillis(T0 - DAY), legalHold: true,
+    caseLegalHold: {
+      basisCode: "serious_incident_evidence", ownerRole: "safety_lead",
+      reviewAt: Timestamp.fromMillis(T0 + 800 * DAY), setAt: Timestamp.fromMillis(T0), setBy: "op_seed",
+    },
+  });
   const afterClosure = await run(T0 + 401 * DAY);
   assert.equal(afterClosure.casesReleased, 1);
   assert.equal(afterClosure.identitiesDeleted, 1);
   assert.equal(afterClosure.keptForOpenCase, 1);
   assert.equal(await identityDoc(email), null);
   assert.ok(await identityDoc(lateEmail));
-  assert.equal((await reportRef.get()).exists, true, "the report itself is not this engine's to delete");
+  // Report-closure contract of 2026-12-12: the daily run settles every CLOSED report it finds. A dismissed
+  // report that nothing holds is destroyed by the run that released its case…
+  assert.equal((await reportRef.get()).exists, false, "a closed report that nothing holds is destroyed by the daily run");
+  // …while "the report itself is not this engine's to delete" still holds for a report that is open
+  // and for a closed one under a legal hold (kept whole).
+  assert.equal((await lateReport.get()).exists, true, "an open report is not this engine's to delete");
+  assert.equal((await lateReport.get()).get("status"), "reviewing");
+  assert.equal((await heldReport.get()).exists, true, "a closed report under a legal hold is not this engine's to delete");
+  assert.equal((await heldReport.get()).get("details"), "kept words");
+  assert.equal((await heldReport.get()).get("status"), "dismissed");
 
   // The other case ends with a confirmed sanction: the identity is kept for the sanction instead.
   await lateReport.set({ status: "resolved" }, { merge: true });

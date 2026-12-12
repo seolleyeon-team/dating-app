@@ -20,10 +20,11 @@
  *                        meeting is not on either team.
  *   evidence             evaluateProximityEvidence against the beacons the
  *                        server issued for THIS meeting.
- *   old client           decideLegacySubmission with the one policy constant
- *                        (SAFETY_STAMP_LEGACY_CLIENT_POLICY). A blind meeting
- *                        is a team meeting, which that policy refuses in
- *                        either setting.
+ *   no evidence          refused, as for a promise stamp: there is one
+ *                        contract and no self-attested path.
+ *   time                 the arrival stamp is accepted only around the
+ *                        meeting's server-recorded start (FND-BLINDX-12):
+ *                        evaluateBlindArrivalStampWindow, server clock.
  *
  * The only thing that differs from a promise stamp is where the per-meeting
  * secret lives: blindMeetings/{id}/safetyStampState/proximity (the meeting's
@@ -49,14 +50,12 @@ import { isRestrictedAccountData } from "../accountStatePolicy";
 import {
   SAFETY_STAMP_BEACON_REFRESH_AFTER_MS,
   SAFETY_STAMP_BEACON_VERSION,
-  SAFETY_STAMP_LEGACY_CLIENT_POLICY,
   SAFETY_STAMP_PROXIMITY_DOC,
   SAFETY_STAMP_STATE_COLLECTION,
   beaconServiceUuid,
   beaconSlot,
   beaconToken,
   blindSeatRefs,
-  decideLegacySubmission,
   evaluateProximityEvidence,
   readProximityClaim,
   readProximitySecret,
@@ -228,7 +227,51 @@ export async function prepareBlindMeetingStampProximity(params: {
   });
 }
 
-export type BlindStampEvidence = ProximityEvidenceKind | "legacy_client_unverified";
+export type BlindStampEvidence = ProximityEvidenceKind;
+
+// ---------------------------------------------------------------------------
+// FND-BLINDX-12 — the arrival stamp has a server time window.
+//
+// The meeting status alone (`schedule_confirmed`) let the arrival stamp be
+// recorded days before the meeting. The window is the one the server's own
+// lifecycle already uses for the check-in reminders (scheduled.ts: from 15
+// minutes before the start until 60 minutes after it) plus the clock-skew
+// grace of the promise stamp; it is not a new product period. The goodbye
+// stamp keeps its preconditions (own arrival stamp, meeting status).
+// ---------------------------------------------------------------------------
+export const BLIND_ARRIVAL_STAMP_OPEN_BEFORE_MS = 15 * 60 * 1000;
+export const BLIND_ARRIVAL_STAMP_CLOSE_AFTER_MS = 60 * 60 * 1000;
+export const BLIND_ARRIVAL_STAMP_CLOCK_GRACE_MS = 5 * 60 * 1000;
+
+export type BlindArrivalStampWindow =
+  | { ok: true }
+  | { ok: false; reason: "schedule_missing" | "too_early" | "too_late" };
+
+/** `nowMs` is the server clock; `scheduleStartMs` the meeting's scheduledStartAt. */
+export function evaluateBlindArrivalStampWindow(params: {
+  nowMs: number;
+  scheduleStartMs: number | null;
+}): BlindArrivalStampWindow {
+  const start = params.scheduleStartMs;
+  if (start == null || !Number.isFinite(start)) return { ok: false, reason: "schedule_missing" };
+  const grace = BLIND_ARRIVAL_STAMP_CLOCK_GRACE_MS;
+  if (params.nowMs < start - BLIND_ARRIVAL_STAMP_OPEN_BEFORE_MS - grace) {
+    return { ok: false, reason: "too_early" };
+  }
+  if (params.nowMs > start + BLIND_ARRIVAL_STAMP_CLOSE_AFTER_MS + grace) {
+    return { ok: false, reason: "too_late" };
+  }
+  return { ok: true };
+}
+
+export const BLIND_ARRIVAL_STAMP_WINDOW_MESSAGES: Record<
+  Exclude<BlindArrivalStampWindow, { ok: true }>["reason"],
+  string
+> = {
+  schedule_missing: "미팅 시간이 확정되지 않아 안전도장을 사용할 수 없어요.",
+  too_early: "도착 안전도장은 미팅 15분 전부터 찍을 수 있어요.",
+  too_late: "도착 안전도장을 찍을 수 있는 시간이 지났어요.",
+};
 
 /**
  * Decides whether `proximity` (what the caller's device observed) shows an
@@ -245,26 +288,36 @@ export async function verifyBlindMeetingStampProximity(params: {
 }): Promise<BlindStampEvidence> {
   const { meetingId, userId, phase } = params;
   const context = await loadStampContext((...refs) => db().getAll(...refs), meetingId, userId);
+  const nowMs = params.nowMs ?? Date.now();
+  if (phase === "meetup") {
+    const window = evaluateBlindArrivalStampWindow({
+      nowMs,
+      scheduleStartMs: context.scheduleStartMs,
+    });
+    if (!window.ok) {
+      logger.info("blind meeting stamp refused: outside server time window", {
+        meetingId,
+        reason: window.reason,
+      });
+      throw new HttpsError(
+        "failed-precondition",
+        BLIND_ARRIVAL_STAMP_WINDOW_MESSAGES[window.reason],
+        { reason: window.reason }
+      );
+    }
+  }
   const claim = readProximityClaim(params.proximity);
   if (claim == null) {
-    // A client built before the evidence contract, or one that observed
-    // nothing it can prove.
-    const legacy = decideLegacySubmission({
-      policy: SAFETY_STAMP_LEGACY_CLIENT_POLICY,
-      mode: context.sides.mode,
-    });
-    if (legacy === "refuse") {
-      logger.info("blind meeting stamp refused: no proximity evidence", { meetingId, phase });
-      throw blindStampProximityError("proximity_evidence_required");
-    }
-    return "legacy_client_unverified";
+    // One contract: no evidence the server can check, no stamp.
+    logger.info("blind meeting stamp refused: no proximity evidence", { meetingId, phase });
+    throw blindStampProximityError("proximity_evidence_required");
   }
   const secret = readProximitySecret(context.state);
   const decision =
     secret == null
       ? ({ ok: false, reason: "unknown_beacon" } as const)
       : evaluateProximityEvidence({
-          nowMs: params.nowMs ?? Date.now(),
+          nowMs,
           phase,
           secret,
           scope: { roomId: context.roomId, promiseId: BLIND_MEETING_STAMP_BEACON_SCOPE },

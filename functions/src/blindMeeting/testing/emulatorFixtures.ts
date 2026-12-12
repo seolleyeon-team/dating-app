@@ -219,10 +219,26 @@ export async function matchMeeting(
  */
 export async function observedBeaconOf(
   meetingId: string,
-  memberUid: string
+  memberUid: string,
+  nowMs?: number
 ): Promise<{ serviceUuid: string; token: string }> {
-  const plan = await prepareBlindMeetingStampProximity({ meetingId, userId: memberUid, platform: "android" });
+  const plan = await prepareBlindMeetingStampProximity({
+    meetingId,
+    userId: memberUid,
+    platform: "android",
+    nowMs,
+  });
   return { serviceUuid: plan.self.serviceUuid, token: plan.self.token };
+}
+
+/**
+ * FND-BLINDX-12: the arrival stamp is accepted only around the meeting's
+ * start. The server clock a test stamps at: the meeting's scheduledStartAt
+ * (undefined — the real clock — while no time is confirmed).
+ */
+export async function stampClockOf(meetingId: string): Promise<number | undefined> {
+  const startAt = (await firestore().collection("blindMeetings").doc(meetingId).get()).get("scheduledStartAt");
+  return startAt != null && typeof startAt.toMillis === "function" ? startAt.toMillis() : undefined;
 }
 
 /**
@@ -232,7 +248,8 @@ export async function observedBeaconOf(
  */
 export async function opposingBeaconFor(
   meetingId: string,
-  userId: string
+  userId: string,
+  nowMs?: number
 ): Promise<{ serviceUuid: string; token: string }> {
   const meeting = (await firestore().collection("blindMeetings").doc(meetingId).get()).data() ?? {};
   const teamA = (meeting.teamAUserIds ?? []) as string[];
@@ -242,7 +259,7 @@ export async function opposingBeaconFor(
   let lastError: unknown = new Error("no opposing member");
   for (const uid of opposing) {
     try {
-      return await observedBeaconOf(meetingId, uid);
+      return await observedBeaconOf(meetingId, uid, nowMs);
     } catch (error) {
       lastError = error;
     }

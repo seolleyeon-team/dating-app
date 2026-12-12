@@ -129,7 +129,7 @@ async function seedJob(id: string, data: Record<string, unknown>) {
   return ref;
 }
 
-test("M1 [M6] the hide job of a console sanction is kept while its sanction record exists and is deleted, with its items, when that record goes", async () => {
+test("M1 [M6] the hide job of a console sanction is kept while its sanction record exists, waits for the content decision when the sanction is overturned, and is then deleted with its items", async () => {
   const op = await seedOperator();
   const reporter = fresh("a");
   const author = fresh("b");
@@ -151,17 +151,30 @@ test("M1 [M6] the hide job of a console sanction is kept while its sanction reco
     data: { reportedUserId: author, reason: "harassment", source: "profile" }, auth: { uid: reporter, token: {} }, rawRequest: {},
   }) as Result;
   const reportId = String(filed.reportId);
-  const decided = await call("decideCommunityReport", asOperator(op), { reportId, decision: "ban", reason: "severe — operator words" });
+  const createdMs = ((await db.collection("reports").doc(reportId).get()).get("createdAt") as Timestamp).toMillis();
+  // FND-MOD-3: a sanction alone hides nothing. Hiding everything the account
+  // wrote is an explicit decision with a recorded safety need.
+  const decided = await call("decideCommunityReport", asOperator(op), {
+    reportId, decision: "ban", reason: "severe — operator words", contentAction: "hide_all", safetyNeedCode: "ongoing_harassment",
+  });
   assert.equal(decided.hiddenPosts, 2);
   assert.equal(decided.hiddenComments, 1);
   assert.equal(decided.contentHideComplete, true);
 
-  const sanctionId = reportSanctionId(reportId);
+  // The decision ids are salted with the report's creation time (a later
+  // report of the same pair reuses the report id, never the decision ids).
+  const sanctionId = reportSanctionId(reportId, createdMs);
+  assert.equal(decided.sanctionId, sanctionId);
   const job = jobRef(contentHideJobId(sanctionId));
   const stored = (await job.get()).data() ?? {};
   assert.equal(stored.status, "done");
   assert.equal(stored.userId, author);
   assert.equal(stored.sanctionId, sanctionId);
+  assert.equal(stored.scope, "all_content");
+  assert.equal(stored.basisKind, "safety_need");
+  assert.equal(stored.basisCode, "ongoing_harassment");
+  assert.equal((await db.collection("reports").doc(reportId).get()).exists, false, "the report is destroyed at its decision");
+  assert.equal("reportId" in stored, false, "the record of the hide does not point at the destroyed report");
   assert.equal(stored.retentionFollowsSanction, true);
   assert.equal(stored.retentionCategory, "confirmed_violation");
   assert.equal(await itemsOf(job), 3, "one item per hidden document");
@@ -175,16 +188,31 @@ test("M1 [M6] the hide job of a console sanction is kept while its sanction reco
     assert.equal(await itemsOf(job), 3);
   }
 
-  // The ban is overturned: the sanction record is an immediate purge target, and the job goes with it.
+  // The ban is overturned: the sanction record is an immediate purge target.
   const lifted = await call("liftCommunitySanction", asOperator(op), {
     sanctionId, disposition: "overturned", includePermanentBan: true, reason: "decision reversed",
   });
   assert.equal(lifted.lifted, true);
-  // One run: the identity pass purges the record, the job pass that follows finds it gone.
-  const summary = await run(Date.now());
+  // FND-MOD-4: the content hidden for it is not brought back automatically and
+  // not forgotten either — it waits for an operator's decision, and the job
+  // (the only record of WHAT was hidden) is kept for exactly that.
+  const waiting = await run(Date.now());
   assert.equal(await exists(db.collection(SAFETY_SANCTION_COLLECTION).doc(sanctionId)), false, "an overturned sanction record is not kept");
+  assert.equal(waiting.hideJobsDeleted, 0);
+  assert.equal((await job.get()).get("contentReview"), "pending");
+  assert.equal(await itemsOf(job), 3);
+  for (const id of posts) assert.equal((await db.collection("bamboo_posts").doc(id).get()).get("isDeleted"), true, "still hidden");
+  const restored = await call("decideCommunityHiddenContent", asOperator(op), {
+    hideJobId: job.id, decision: "restore", basisCode: "sanction_overturned", reason: "restored with the reversed decision",
+  });
+  assert.equal(restored.restored, 3);
+  assert.equal(restored.complete, true);
+  for (const id of posts) assert.equal((await db.collection("bamboo_posts").doc(id).get()).get("isDeleted"), false, "visible again");
+  // Decided: one run later the job goes with the sanction record it followed.
+  const summary = await run(Date.now());
   assert.equal(summary.hideJobsDeleted, 1);
   assert.equal(await exists(job), false, "the job (author uid) is deleted");
+  assert.equal(await exists(db.collection("moderation_audit_logs").doc(`hc_restore_${job.id}`)), false, "the record of the content decision goes with the job");
   assert.equal(await itemsOf(job), 0, "its items (document paths) are deleted with it");
   assert.equal((await run(Date.now())).hideJobsDeleted, 0, "a second run changes nothing");
   assert.equal((await db.collection(CONTENT_HIDE_JOB_COLLECTION).where("userId", "==", author).get()).size, 0);

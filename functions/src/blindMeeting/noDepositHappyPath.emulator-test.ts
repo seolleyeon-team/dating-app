@@ -51,7 +51,7 @@ import {
   createPaidBlindMeetingApplication,
 } from "./store";
 import { readBlindMeetingGender } from "./genderBalance";
-import { opposingBeaconFor } from "./testing/emulatorFixtures";
+import { opposingBeaconFor, stampClockOf } from "./testing/emulatorFixtures";
 import { LEGACY_DEPOSIT_LEDGER_COLLECTION } from "./legacyDepositStatus";
 
 let db: Firestore;
@@ -68,11 +68,15 @@ before(() => {
  * stampProximity.emulator-test.ts.
  */
 async function markSafetyStamp(
-  params: Omit<Parameters<typeof markSafetyStampWithEvidence>[0], "proximity">
+  params: Omit<Parameters<typeof markSafetyStampWithEvidence>[0], "proximity" | "nowMs">
 ): Promise<void> {
+  // FND-BLINDX-12: stamped at the meeting's start (the arrival window is
+  // judged by the server clock; these meetings are days ahead).
+  const nowMs = await stampClockOf(params.meetingId);
   await markSafetyStampWithEvidence({
     ...params,
-    proximity: await opposingBeaconFor(params.meetingId, params.userId),
+    proximity: await opposingBeaconFor(params.meetingId, params.userId, nowMs),
+    nowMs,
   });
 }
 
@@ -377,7 +381,6 @@ test("full happy path: matching → confirmed + room in one commit → promise �
       meetingId,
       userId: uid,
       phase: "meetup",
-      verification: { source: "test" },
     });
     const status = (await meetingData(meetingId)).serverStatus;
     if (index < 5) assert.equal(status, "checkin_open");
@@ -400,7 +403,6 @@ test("full happy path: matching → confirmed + room in one commit → promise �
       meetingId,
       userId: uid,
       phase: "goodbye",
-      verification: { source: "test" },
     });
   }
   const completed = await meetingData(meetingId);
@@ -740,10 +742,10 @@ test("recentlyMet follows attendance: no_show is never recorded, attendees are, 
   const absent = uids[5];
   const attendees = uids.slice(0, 5);
   for (const uid of attendees) {
-    await markSafetyStamp({ meetingId, userId: uid, phase: "meetup", verification: { source: "test" } });
+    await markSafetyStamp({ meetingId, userId: uid, phase: "meetup" });
   }
   // 재전송(retry)은 같은 관계를 다시 만들지 않는다.
-  await markSafetyStamp({ meetingId, userId: attendees[0], phase: "meetup", verification: { source: "retry" } });
+  await markSafetyStamp({ meetingId, userId: attendees[0], phase: "meetup" });
 
   for (const uid of attendees) {
     assert.deepEqual(
@@ -919,27 +921,27 @@ test("review P2-6: metAt is fixed when two people are first together and is neve
     return value?.toMillis?.() ?? null;
   };
 
-  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup", verification: null });
+  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup" });
   assert.deepEqual(await metUserIds(uids[0]), [], "one arrival makes no relationship");
 
-  await markSafetyStamp({ meetingId, userId: uids[1], phase: "meetup", verification: null });
+  await markSafetyStamp({ meetingId, userId: uids[1], phase: "meetup" });
   const firstPairAt = await metAtOf(uids[0], uids[1]);
   assert.ok(firstPairAt != null, "the first pair is recorded on the second arrival");
 
   // 세 번째 도착: 새 pair 만 생기고, 기존 pair 의 metAt 은 그대로다.
-  await markSafetyStamp({ meetingId, userId: uids[2], phase: "meetup", verification: null });
+  await markSafetyStamp({ meetingId, userId: uids[2], phase: "meetup" });
   assert.equal(await metAtOf(uids[0], uids[1]), firstPairAt, "later arrival does not refresh");
   assert.ok((await metAtOf(uids[0], uids[2])) != null);
   assert.ok((await metAtOf(uids[1], uids[2])) != null);
 
   // 재도장: 관계도 metAt 도 건드리지 않는다.
-  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup", verification: { source: "retry" } });
+  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup" });
   assert.equal(await metAtOf(uids[0], uids[1]), firstPairAt, "re-stamp does not refresh");
   assert.deepEqual(await metUserIds(uids[0]), [uids[1], uids[2]].sort());
 
   // 나머지 도착 후에도 각 관계는 정확히 한 번씩만 존재한다.
   for (const uid of uids.slice(3)) {
-    await markSafetyStamp({ meetingId, userId: uid, phase: "meetup", verification: null });
+    await markSafetyStamp({ meetingId, userId: uid, phase: "meetup" });
   }
   for (const uid of uids) {
     assert.deepEqual(
@@ -964,8 +966,8 @@ test("recheck P2-2: a lost met-history write is healed by the next safety stamp"
     await voteSchedule({ meetingId, userId: uid, preferredSlotIds: [slotId], preferredPlaceId: null });
   }
 
-  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup", verification: null });
-  await markSafetyStamp({ meetingId, userId: uids[1], phase: "meetup", verification: null });
+  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup" });
+  await markSafetyStamp({ meetingId, userId: uids[1], phase: "meetup" });
   assert.deepEqual(await metUserIds(uids[0]), [uids[1]]);
 
   // 이 write 가 한 번 실패해 관계가 유실된 상황을 만든다.
@@ -984,7 +986,7 @@ test("recheck P2-2: a lost met-history write is healed by the next safety stamp"
 
   // 재도장은 checkedIn 이 이미 true 지만, 멱등성이 pair 문서에서 오므로
   // 빠진 관계를 다시 채운다 (예전에는 영구히 유실됐다).
-  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup", verification: { source: "retry" } });
+  await markSafetyStamp({ meetingId, userId: uids[0], phase: "meetup" });
   assert.deepEqual(await metUserIds(uids[0]), [uids[1]], "healed on the next stamp");
   assert.deepEqual(await metUserIds(uids[1]), [uids[0]], "both directions healed");
 });

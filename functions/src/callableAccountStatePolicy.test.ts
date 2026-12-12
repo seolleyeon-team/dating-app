@@ -177,7 +177,6 @@ const SOURCE_MARKERS: Partial<Record<CallableAccountGate, RegExp>> = {
 const ACCOUNT_STATE_MODULE: Record<string, [file: string, marker: RegExp]> = {
   linkKakaoFriendIdentity: ["kakaoIdentityLink.ts", /assertActiveAccountState\(/],
   completePrimaryStudentEmailAuth: ["primaryEmailAuth.ts", /!isActiveAccountData\(userData\)/],
-  completeStudentEmailLink: ["emailLinkCompletion.ts", /assertActiveAccountState\(userData\)/],
   createKakaoFriendPairsOnce: [
     "kakaoFriendPairs.ts",
     /primary_email_auth_required"\);\s*\}\s*(?:\/\/.*\s*)*assertActiveAccountState\(userData\)/,

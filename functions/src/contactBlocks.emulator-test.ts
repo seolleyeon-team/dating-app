@@ -18,6 +18,8 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error("FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec`.");
 }
 process.env.SANCTION_IDENTITY_HMAC_KEY = "emulator-test-authx-contacts-key-0123456789abcdef";
+// FND-AUTHX-4: its own key, never the sanction-identity key.
+process.env.PHONE_HASH_HMAC_KEY = "emulator-test-authz-phone-hash-key-0123456789abcdef";
 
 // index.ts performs initializeApp(); only import here.
 import { syncContactBlocks } from "./index";
@@ -33,7 +35,15 @@ import {
   contactSyncResponseFloorMs,
   runContactBlockSync,
 } from "./contactBlocks";
+import { createBlockEdgeRecommendationTrigger } from "./contactBlocksEdgeTrigger";
+import { buildDeterministicMatchId, buildDirectRoomId } from "./matchIdentity";
 import { isBlockedEitherWay } from "./mutualMatchCreation";
+import {
+  parsePhoneHashKeyring,
+  readPhoneHashKeyring,
+  storedPhoneHashId,
+  storedPhoneHashIdCandidates,
+} from "./phoneHashKeyring";
 import { applyPendingBlockCarryover, captureBlockCarryover } from "./safety/blockCarryover";
 import { identityCandidatesForMailbox } from "./safety/identity";
 import {
@@ -65,11 +75,14 @@ async function seedUser(uid: string, extra: Record<string, unknown> = {}) {
     ...extra,
   });
 }
+const KEYRING = readPhoneHashKeyring();
+/** The id a number is stored under: never the hash the client sent. */
+const stored = (phoneHash: string) => storedPhoneHashId(KEYRING, phoneHash);
 /** What adult verification writes for a verified phone number. */
 async function seedVerifiedPhone(uid: string, phoneHash: string) {
   await db
     .collection(VERIFIED_PHONE_HASH_INDEX_COLLECTION)
-    .doc(phoneHash)
+    .doc(stored(phoneHash))
     .collection("owners")
     .doc(uid)
     .set({ uid });
@@ -145,7 +158,14 @@ test("C1 normal contact block: both directions, neutral edges, no match field an
 
   // The two per-hash documents are indistinguishable except for the hash.
   const docs = await hashDocs(caller);
-  assert.deepEqual(docs.map((doc) => doc.id).sort(), [registered, unregistered].sort());
+  assert.deepEqual(docs.map((doc) => doc.id).sort(), [registered, unregistered].map(stored).sort());
+  // FND-AUTHX-4: the hash the client sent is stored nowhere, as an id or as a value.
+  for (const sent of [registered, unregistered]) {
+    assert.equal(docs.some((doc) => JSON.stringify(doc.data()).includes(sent) || doc.id.includes(sent)), false);
+    for (const root of [CONTACT_BLOCKED_HASH_INDEX_COLLECTION, VERIFIED_PHONE_HASH_INDEX_COLLECTION]) {
+      assert.equal((await db.collection(root).doc(sent).collection("owners").get()).size, 0);
+    }
+  }
   const fieldSets = docs.map((doc) => Object.keys(doc.data()).sort().join(","));
   assert.equal(fieldSets[0], fieldSets[1]);
   assert.equal(fieldSets[0], "lastSeenInSyncAt,phoneHash,source,updatedAt");
@@ -153,7 +173,7 @@ test("C1 normal contact block: both directions, neutral edges, no match field an
   for (const phoneHash of [registered, unregistered]) {
     const owner = await db
       .collection(CONTACT_BLOCKED_HASH_INDEX_COLLECTION)
-      .doc(phoneHash)
+      .doc(stored(phoneHash))
       .collection("owners")
       .doc(caller)
       .get();
@@ -374,7 +394,7 @@ test("C6 only an authenticated, active, student-verified account may call it", a
   }
   const owners = await db
     .collection(CONTACT_BLOCKED_HASH_INDEX_COLLECTION)
-    .doc(phoneHash)
+    .doc(stored(phoneHash))
     .collection("owners")
     .get();
   assert.equal(owners.size, 0);
@@ -391,13 +411,13 @@ test("C7 the other direction: an account that verifies its phone later is blocke
   assert.equal(await isBlockedEitherWay(db, uploader, late), false);
 
   await seedVerifiedPhone(late, phoneHash);
-  assert.deepEqual(await blockContactOwnersOfVerifiedPhone(db, late, phoneHash), { ownerCount: 2 });
+  assert.deepEqual(await blockContactOwnersOfVerifiedPhone(db, late, storedPhoneHashIdCandidates(KEYRING, phoneHash)), { ownerCount: 2 });
   for (const uid of [uploader, other]) {
     assert.equal((await edge(uid, late).get()).get("source"), "contacts");
     assert.equal((await edge(late, uid).get()).get("source"), "contacts");
     // The uploader's per-hash document did not change shape: it cannot be
     // polled to learn that the number has registered.
-    const doc = await db.collection("users").doc(uid).collection("contactBlockedHashes").doc(phoneHash).get();
+    const doc = await db.collection("users").doc(uid).collection("contactBlockedHashes").doc(stored(phoneHash)).get();
     assert.deepEqual(Object.keys(doc.data() ?? {}).sort(), ["lastSeenInSyncAt", "phoneHash", "source", "updatedAt"]);
     assert.deepEqual(await ownTreeMentions(uid, late), []);
   }
@@ -531,4 +551,173 @@ test("C10 re-registration: a contact block survives withdrawal and comes back co
   assert.equal((await edge(returned, caller).get()).get("source"), "contacts");
   assert.equal((await edge(caller, returned).get()).get("reason"), "contact_block");
   assert.deepEqual(await ownTreeMentions(caller, returned), []);
+});
+
+test("C11 FND-AUTHX-6: a pair with an existing match or direct chat gets no contact edge, in either order of events", async () => {
+  const caller = fresh("chatting");
+  const chatFriend = fresh("chatfriend");
+  const matchFriend = fresh("matchfriend");
+  const stranger = fresh("nochat");
+  const lateFriend = fresh("latechat");
+  const [chatHash, matchHash, strangerHash, lateHash] = [freshHash(), freshHash(), freshHash(), freshHash()];
+  await Promise.all([
+    seedUser(caller),
+    seedUser(chatFriend),
+    seedUser(matchFriend),
+    seedUser(stranger),
+    seedUser(lateFriend),
+    seedVerifiedPhone(chatFriend, chatHash),
+    seedVerifiedPhone(matchFriend, matchHash),
+    seedVerifiedPhone(stranger, strangerHash),
+    db.collection("chat_rooms").doc(buildDirectRoomId(caller, chatFriend)).set({
+      type: "one_to_one",
+      participantIds: [caller, chatFriend].sort(),
+      status: "active",
+    }),
+    db.collection("matches").doc(buildDeterministicMatchId(caller, matchFriend)).set({
+      userIds: [caller, matchFriend].sort(),
+      status: "active",
+    }),
+    db.collection("chat_rooms").doc(buildDirectRoomId(caller, lateFriend)).set({
+      type: "one_to_one",
+      participantIds: [caller, lateFriend].sort(),
+      status: "active",
+    }),
+  ]);
+
+  // The response is the same function of the input as for any other number.
+  const response = await runContactBlockSync(
+    db,
+    { uid: caller, rawHashes: [chatHash, matchHash, strangerHash, lateHash] },
+    instant
+  );
+  assert.deepEqual(response, { acceptedHashCount: 4, invalidHashCount: 0 });
+
+  for (const friend of [chatFriend, matchFriend]) {
+    assert.equal((await edge(caller, friend).get()).exists, false);
+    assert.equal((await edge(friend, caller).get()).exists, false);
+    assert.equal(await isBlockedEitherWay(db, caller, friend), false, "the existing chat stays usable");
+  }
+  // No relationship: the contact match keeps its full effect.
+  assert.equal((await edge(caller, stranger).get()).get("source"), "contacts");
+  assert.equal((await edge(stranger, caller).get()).get("source"), "contacts");
+
+  // The other order: the friend verifies the phone number later.
+  await seedVerifiedPhone(lateFriend, lateHash);
+  await blockContactOwnersOfVerifiedPhone(db, lateFriend, storedPhoneHashIdCandidates(KEYRING, lateHash));
+  assert.equal(await isBlockedEitherWay(db, caller, lateFriend), false);
+
+  // A block the user chose is a block whatever the chat: one direction in
+  // force is completed, never dropped.
+  await edge(caller, chatFriend).set({
+    fromUserId: caller,
+    toUserId: chatFriend,
+    reason: "user_report",
+    source: "report",
+    ownerVisible: true,
+  });
+  await runContactBlockSync(db, { uid: caller, rawHashes: [chatHash] }, instant);
+  assert.equal((await edge(caller, chatFriend).get()).get("source"), "report");
+  assert.equal((await edge(chatFriend, caller).get()).get("source"), "contacts");
+});
+
+test("C12 G11: no contact edge and no carried-over edge is marked owner-visible", async () => {
+  const caller = fresh("owner");
+  const friend = fresh("hidden");
+  const phoneHash = freshHash();
+  await Promise.all([seedUser(caller), seedUser(friend), seedVerifiedPhone(friend, phoneHash)]);
+  await runContactBlockSync(db, { uid: caller, rawHashes: [phoneHash] }, instant);
+
+  for (const ref of [edge(caller, friend), edge(friend, caller)]) {
+    const data = (await ref.get()).data() ?? {};
+    assert.deepEqual(Object.keys(data).sort(), ["createdAt", "fromUserId", "reason", "source", "toUserId"]);
+    assert.equal("ownerVisible" in data, false);
+  }
+  // What the current client asks for (firestore.rules allows this list only).
+  const visible = await db
+    .collection("blocks")
+    .doc(caller)
+    .collection("targets")
+    .where("ownerVisible", "==", true)
+    .get();
+  assert.equal(visible.size, 0);
+});
+
+test("C13 G11: every new block edge, whoever wrote it, removes the pair from the existing daily documents", async () => {
+  const reporter = fresh("reporter");
+  const reported = fresh("reportedside");
+  const stranger = fresh("thirdparty");
+  const now = new Date();
+  const today = kstDateKeyCompact(now);
+  const yesterday = kstDateKeyCompact(new Date(now.getTime() - DAY));
+  const items = (...uids: string[]) => uids.map((uid, index) => ({ uid, rank: index + 1 }));
+  await Promise.all([
+    recsRef(reporter, today, "rrf").set({ status: "ready", items: items(reported, stranger) }),
+    recsRef(reported, today, "rrf").set({ status: "ready", items: items(stranger, reporter) }),
+    recsRef(reported, yesterday, "clip").set({ status: "ready", items: items(reporter) }),
+    recsRef(stranger, today, "rrf").set({ status: "ready", items: items(reporter, reported) }),
+  ]);
+  const trigger = createBlockEdgeRecommendationTrigger(db) as unknown as Runnable;
+  const event = (ownerUid: string, targetUid: string) => ({
+    params: { ownerUid, targetUid },
+    time: now.toISOString(),
+    data: undefined,
+  });
+
+  // The reverse edge of a report: the reported side cannot read it, so only
+  // the server can take the reporter out of the reported side's feed.
+  await trigger.run(event(reported, reporter));
+  const uidsOf = async (ref: FirebaseFirestore.DocumentReference) =>
+    ((await ref.get()).get("items") as { uid: string }[]).map((item) => item.uid);
+  assert.deepEqual(await uidsOf(recsRef(reporter, today, "rrf")), [stranger]);
+  assert.deepEqual(await uidsOf(recsRef(reported, today, "rrf")), [stranger]);
+  assert.deepEqual(await uidsOf(recsRef(reported, yesterday, "clip")), []);
+  assert.deepEqual(await uidsOf(recsRef(stranger, today, "rrf")), [reporter, reported]);
+
+  // The second event of the pair, and a malformed path: nothing to do, no error.
+  await trigger.run(event(reporter, reported));
+  await trigger.run(event(reporter, reporter));
+  await trigger.run(event("bad/uid", reported));
+  assert.deepEqual(await uidsOf(recsRef(stranger, today, "rrf")), [reporter, reported]);
+});
+
+test("C14 FND-AUTHX-4: without the key nothing is stored; a rotated key still matches what the old key wrote", async () => {
+  const caller = fresh("nokey");
+  const friend = fresh("oldkeyfriend");
+  const phoneHash = freshHash();
+  await Promise.all([seedUser(caller), seedUser(friend)]);
+
+  // No key in the runtime: refused before the quota, whatever was sent.
+  const saved = process.env.PHONE_HASH_HMAC_KEY;
+  try {
+    for (const broken of [undefined, "too-short", process.env.SANCTION_IDENTITY_HMAC_KEY]) {
+      if (broken === undefined) delete process.env.PHONE_HASH_HMAC_KEY;
+      else process.env.PHONE_HASH_HMAC_KEY = broken;
+      assert.deepEqual(
+        await outcome(runContactBlockSync(db, { uid: caller, rawHashes: [phoneHash] }, instant)),
+        { code: "unavailable", detail: "phone_hash_unavailable" }
+      );
+    }
+  } finally {
+    process.env.PHONE_HASH_HMAC_KEY = saved;
+  }
+  assert.equal((await db.collection("users").doc(caller).collection("contactBlockedHashes").get()).size, 0);
+
+  // The friend verified under key v1; the keyring has since moved to v2.
+  const v1 = "emulator-test-authz-phone-hash-key-v1-0123456789abcdef";
+  const v2 = "emulator-test-authz-phone-hash-key-v2-0123456789abcdef";
+  const before = parsePhoneHashKeyring(v1);
+  const after = parsePhoneHashKeyring(`v2:${v2},v1:${v1}`);
+  await db
+    .collection(VERIFIED_PHONE_HASH_INDEX_COLLECTION)
+    .doc(storedPhoneHashId(before, phoneHash))
+    .collection("owners")
+    .doc(friend)
+    .set({ userId: friend });
+  await runContactBlockSync(db, { uid: caller, rawHashes: [phoneHash] }, { ...instant, phoneHashKeyring: after });
+  assert.equal(await isBlockedEitherWay(db, caller, friend), true);
+  const ids = (await hashDocs(caller)).map((doc) => doc.id);
+  assert.deepEqual(ids, [storedPhoneHashId(after, phoneHash)]);
+  assert.match(ids[0], /^k2_[0-9a-f]{64}$/);
+  assert.notEqual(storedPhoneHashId(before, phoneHash).slice(3), ids[0].slice(3));
 });

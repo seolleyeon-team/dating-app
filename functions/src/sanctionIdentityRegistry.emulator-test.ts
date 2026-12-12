@@ -9,8 +9,8 @@
  * handleCleanupAvatarMediaRequest with the production executor), primary
  * e-mail issuance and completion, legacy verification issuance
  * (sendStudentVerificationEmail) and completion (completeStudentEmailLink),
- * the legacy Kakao sign-in bridge (createFirebaseCustomToken, Kakao HTTP
- * mocked) and the appeal callable (submitSafetyAppeal).
+ * the removed legacy Kakao sign-in bridge (createFirebaseCustomToken: pinned
+ * absent, FND-MOD-12) and the appeal callable (submitSafetyAppeal).
  *
  * Run (repo root, JDK 21) — a session of its own is not required, ids and
  * mailboxes are unique per run:
@@ -98,10 +98,9 @@ globalThis.fetch = (async (input: unknown, init?: unknown) => {
 }) as unknown as typeof fetch;
 
 // index.ts performs initializeApp(); import only after the environment is set.
+import * as indexModule from "./index";
 import {
   cleanupAvatarMedia,
-  createFirebaseCustomToken,
-  sendStudentVerificationEmail,
   submitInquiry,
 } from "./index";
 import { classifyAccountState } from "./accountStatePolicy";
@@ -118,7 +117,6 @@ import {
   handleCleanupAvatarMediaRequest,
   type CleanupOperation,
 } from "./avatarCleanup";
-import { createCompleteStudentEmailLinkFunction } from "./emailLinkCompletion";
 import {
   CURRENT_TERMS_VERSION,
   REQUIRED_TERMS_DOCUMENT_IDS,
@@ -236,7 +234,6 @@ const fakeAuth = {
 } as unknown as Auth;
 
 const completePrimary = createCompletePrimaryStudentEmailAuthFunction(db, fakeAuth) as unknown as Runnable;
-const completeLegacy = createCompleteStudentEmailLinkFunction(db, fakeAuth) as unknown as Runnable;
 let linksGenerated = 0;
 let primaryMailsDelivered = 0;
 const sendPrimary = createSendPrimaryStudentEmailLinkFunction({
@@ -283,53 +280,6 @@ function primarySend(email: string, requestId = fresh("preq").padEnd(16, "0")) {
   );
 }
 
-async function seedKakaoShell(uid: string) {
-  await db.collection("users").doc(uid).set({ kakaoUserId: uid, status: "active", isActive: true });
-}
-
-function legacySend(uid: string, email: string) {
-  return outcome(
-    (sendStudentVerificationEmail as unknown as Runnable).run({
-      data: { email, requestId: fresh("lreq").padEnd(16, "0") },
-      auth: { uid, token: {} },
-      rawRequest: {},
-    } as never)
-  );
-}
-
-async function legacyComplete(kakaoUid: string, email: string) {
-  const authUid = fresh("mailuid");
-  emailByAuthUid[authUid] = email;
-  const token = fresh("ltok");
-  const now = Date.now();
-  await db.collection("emailLinkTokens").doc(token).set({
-    email, kakaoUserId: kakaoUid,
-    createdAt: Timestamp.fromMillis(now), expiresAt: Timestamp.fromMillis(now + 30 * 60 * 1000),
-  });
-  return outcome(
-    completeLegacy.run({ data: { token }, auth: { uid: authUid, token: { email, email_verified: true } }, rawRequest: {} } as never)
-  );
-}
-
-/** The `details` of a refused legacy completion (FND-SAFE-2: sanction notice + appeal ticket). */
-async function legacyRefusalDetails(kakaoUid: string, email: string): Promise<Record<string, unknown>> {
-  const authUid = fresh("mailuid");
-  emailByAuthUid[authUid] = email;
-  const token = fresh("ltok");
-  const now = Date.now();
-  await db.collection("emailLinkTokens").doc(token).set({
-    email, kakaoUserId: kakaoUid,
-    createdAt: Timestamp.fromMillis(now), expiresAt: Timestamp.fromMillis(now + 30 * 60 * 1000),
-  });
-  try {
-    await completeLegacy.run({ data: { token }, auth: { uid: authUid, token: { email, email_verified: true } }, rawRequest: {} } as never);
-  } catch (error) {
-    assert.ok(error instanceof HttpsError);
-    return (error.details ?? {}) as Record<string, unknown>;
-  }
-  return {};
-}
-
 const REJOIN = { ok: false, code: "failed-precondition", detail: "rejoin_restricted" };
 const pick = (o: Outcome) => (o.ok ? { ok: true } : { ok: false, code: o.code, detail: o.detail });
 const DAY = 24 * 60 * 60 * 1000;
@@ -339,7 +289,6 @@ const userDoc = async (uid: string) =>
 const submitAppeal = createSubmitSafetyAppealFunction(db, fakeAuth) as unknown as Runnable;
 const RESTRICTION_FIELDS = ["suspensionEndsAt", "moderationSanctionId", "moderationActionType", "moderationCategoryCode"];
 const UNAVAILABLE = { ok: false, code: "unavailable", detail: "sanction_registry_unavailable" };
-const NOT_AVAILABLE = { ok: false, code: "already-exists", detail: "bound_to_other_account" };
 
 /** The registration response of a mailbox owner never shows what the server linked. */
 function assertNoLinkageDisclosed(result: Outcome, ...secrets: string[]) {
@@ -401,20 +350,8 @@ test("ordinary withdrawal: a minimal 30-day identity and nothing else; the same 
   assert.equal(linked?.currentUid, again.authUid, "linked server-side to the new uid");
   assert.deepEqual(linked?.priorUids, [uid]);
 
-  // Legacy verification path, another ordinary withdrawal.
-  const uid2 = fresh("u_plain2");
-  const email2 = mailbox("plain2");
-  await seedVerifiedAccount(uid2, email2);
-  await deleteAccount(uid2);
-  assert.equal((await registryEntry(email2))?.status, "none");
-  const shell = fresh("kshell");
-  await seedKakaoShell(shell);
-  const before2 = mailsDelivered;
-  assert.equal((await legacySend(shell, email2)).ok, true);
-  assert.equal(mailsDelivered, before2 + 1);
-  assert.equal((await legacyComplete(shell, email2)).ok, true);
-  assert.equal(classifyAccountState(await userDoc(shell)), "active");
-  assert.equal((await registryEntry(email2))?.currentUid, shell);
+  // FND-SAFE-4: there is no legacy verification path any more — the primary
+  // completion above is the only way a mailbox is bound.
 });
 
 test("permanently banned account deleted -> re-registration is refused with the generic rejoin refusal; a different mailbox is accepted", async () => {
@@ -559,42 +496,7 @@ test("primary e-mail issuance treats a banned mailbox like any other: same respo
   assert.deepEqual(pick(await primaryComplete(email)), REJOIN, "and the ban is enforced at completion");
 });
 
-test("legacy student verification path: a reservation is refused for a banned AND for a suspended mailbox with the 'not available' shape; completion binds what the identity carries", async () => {
-  for (const kind of ["banned", "suspended"] as const) {
-    const uid = fresh(`u_leg_${kind}`);
-    const email = mailbox(`leg${kind}`);
-    await seedVerifiedAccount(uid, email);
-    await sanction(uid, kind);
-    await deleteAccount(uid);
-    const shell = fresh("kshell");
-    await seedKakaoShell(shell);
-    const before = mailsDelivered;
-    assert.deepEqual(pick(await legacySend(shell, email)), NOT_AVAILABLE, kind);
-    assert.equal(mailsDelivered, before, "no mail for a reservation that was refused");
-    const completed = await legacyComplete(shell, email);
-    if (kind === "banned") {
-      // FND-SAFE-2 (MOD M5): the completion is only reached with a Firebase
-      // session whose VERIFIED e-mail is this mailbox, so its owner is told
-      // the truth and handed an appeal ticket (a banned account has no other
-      // way to appeal). The reservation above — any signed-in account, any
-      // address, no proof — keeps the "not available" shape: no oracle.
-      assert.deepEqual(pick(completed), REJOIN);
-      const details = await legacyRefusalDetails(shell, email);
-      assert.equal(details.detail, "rejoin_restricted");
-      assert.equal((details.sanction as { kind?: string }).kind, "permanent_ban");
-      assert.match(String((details.appeal as { ticket?: string }).ticket), /^[A-Za-z0-9_-]{43}$/);
-      assert.ok(!JSON.stringify(details).includes(email), "the refusal does not echo the address");
-      assert.notEqual((await userDoc(shell))?.isStudentVerified, true);
-    } else {
-      // The server completion binds the mailbox and applies the suspension.
-      assert.equal(completed.ok, true);
-      assert.equal((await userDoc(shell))?.status, "suspended");
-      assert.equal((await registryEntry(email))?.currentUid, shell);
-    }
-  }
-});
-
-test("Kakao login path: the sign-in itself carries no mailbox and is not blocked; verifying the banned mailbox is", async () => {
+test("Kakao login path: there is none — the bridge is removed, so the uid of a banned and deleted account cannot be brought back as a shell (FND-MOD-12); no legacy verification path either", async () => {
   kakaoMemberId = String(4_100_000_000 + Math.floor(Math.random() * 1_000_000));
   const uid = kakaoMemberId;
   const email = mailbox("kakao");
@@ -604,15 +506,18 @@ test("Kakao login path: the sign-in itself carries no mailbox and is not blocked
   await assertFullyDeleted(uid, email);
   assert.ok(await registryEntry(email));
 
-  const login = await outcome((createFirebaseCustomToken as unknown as Runnable).run({ data: { accessToken: "kakao-token" }, rawRequest: {} } as never));
-  assert.equal(login.ok, true, "a Kakao sign-in has no mailbox to match");
-  assert.equal(login.ok && login.value.created, true, "a fresh, unverified shell");
-  assert.equal(login.ok && login.value.isStudentVerified, false);
+  // Before FND-MOD-12 this test called createFirebaseCustomToken here and
+  // asserted `created: true`: the banned, deleted uid got a fresh active shell.
+  const index = indexModule as Record<string, unknown>;
+  assert.equal("createFirebaseCustomToken" in index, false, "the Kakao custom-token bridge is gone");
+  assert.equal((await db.collection("users").doc(uid).get()).exists, false, "the deleted account stays deleted");
 
-  assert.deepEqual(pick(await legacySend(uid, email)), NOT_AVAILABLE, "no proof of the mailbox: the 'not available' shape");
-  // with the mailbox proven (verified e-mail-link session): the refusal names the restriction (FND-SAFE-2)
-  assert.deepEqual(pick(await legacyComplete(uid, email)), REJOIN);
-  assert.notEqual((await db.collection("users").doc(uid).get()).get("isStudentVerified"), true, "the re-created account stays unverified");
+  // FND-SAFE-4 / FND-AUTHX-11: a Kakao session has no verification path left.
+  assert.equal("sendStudentVerificationEmail" in index, false);
+  assert.equal("completeStudentEmailLink" in index, false);
+  // The banned mailbox proven through the ONLY completion: refused, appeal ticket.
+  assert.deepEqual(pick(await primaryComplete(email)), REJOIN);
+  assert.equal((await db.collection("users").doc(uid).get()).exists, false, "and nothing re-created the account");
 });
 
 test("lift (operator, legacy names): a lifted suspension is no longer inherited; a permanent ban is lifted only by the explicit option", async () => {
@@ -842,30 +747,6 @@ test("block carry-over through the real deletion and re-registration: the blocke
   assert.equal(after?.hasBlockCarryover, false);
 });
 
-test("block carry-over on the legacy verification completion: the blocks exist before the session is minted", async () => {
-  const uid = fresh("u_lblocked");
-  const blocker = fresh("u_lblocker");
-  const email = mailbox("lblocked");
-  await seedVerifiedAccount(uid, email);
-  await seedVerifiedAccount(blocker, mailbox("lblocker"));
-  const doc = (from: string, to: string, source: string) =>
-    db.collection("blocks").doc(from).collection("targets").doc(to).set({
-      fromUserId: from, toUserId: to, reason: "user_report", source,
-      dataPartition: "production", reviewFixture: false, createdAt: Timestamp.now(),
-    });
-  await Promise.all([doc(blocker, uid, "report"), doc(uid, blocker, "report_mutual")]);
-  await deleteAccount(uid);
-
-  const shell = fresh("kshell");
-  await seedKakaoShell(shell);
-  const completed = await legacyComplete(shell, email);
-  assert.equal(completed.ok, true);
-  assert.deepEqual(Object.keys(completed.ok ? completed.value : {}).sort(), ["customToken", "email", "kakaoUserId"]);
-  assert.equal((await db.collection("blocks").doc(blocker).collection("targets").doc(shell).get()).get("source"), "report");
-  assert.equal((await db.collection("blocks").doc(shell).collection("targets").doc(blocker).get()).get("source"), "report_mutual");
-  assert.equal((await registryEntry(email))?.blockCarryoverPendingUid, null);
-});
-
 test("appeal callable: works for a refused re-registration and for a suspended account; one answer for every outcome; submitInquiry stays gated", async () => {
   const appealsWhere = async (field: string, value: string) =>
     (await db.collection(SAFETY_APPEAL_COLLECTION).where(field, "==", value).get()).docs.map((d) => d.data());
@@ -968,9 +849,6 @@ test("key not configured: a sanctioned or reported account cannot be deleted (re
         assert.equal((await db.collection("studentEmailBindings").doc(studentEmailBindingId(email)).get()).exists, true);
       }
       assert.deepEqual(pick(await primaryComplete(mailbox("nokeynew"))), UNAVAILABLE, "registration never guesses");
-      const shell = fresh("kshell");
-      await seedKakaoShell(shell);
-      assert.deepEqual(pick(await legacySend(shell, mailbox("nokeyleg"))), UNAVAILABLE);
       const appeal = await outcome(submitAppeal.run({ data: { text: "이의를 신청합니다. 확인 부탁드립니다." }, auth: { uid: sanctionedUid, token: {} }, rawRequest: {} } as never));
       assert.deepEqual(pick(appeal), UNAVAILABLE);
     } finally {

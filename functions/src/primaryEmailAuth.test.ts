@@ -17,6 +17,7 @@ import {
   evaluateTermsAcceptancePayload,
   readStoredTermsVersion,
   shouldRenewPrimaryEmailSend,
+  termsAcceptanceError,
 } from "./primaryEmailAuth";
 
 const NOW = new Date("2026-08-31T12:00:00.000Z");
@@ -557,8 +558,9 @@ test("new user shell carries exactly the contract fields with fail-closed defaul
 // ============================================================================
 
 test("terms constants match the contract exactly", () => {
-  assert.equal(CURRENT_TERMS_VERSION, "2026-05-16");
-  assert.deepEqual([...SUPPORTED_TERMS_VERSIONS], ["2026-05-16"]);
+  assert.equal(CURRENT_TERMS_VERSION, "2026-12-12");
+  // No old-client compatibility: exactly the current version is supported.
+  assert.deepEqual([...SUPPORTED_TERMS_VERSIONS], ["2026-12-12"]);
   assert.deepEqual(
     [...REQUIRED_TERMS_DOCUMENT_IDS],
     ["termsOfService", "privacyPolicy", "kakaoNamePhone", "ageOver20"]
@@ -808,6 +810,50 @@ test("a token carrying an unsupported version rejects as terms-stale", () => {
   assert.deepEqual(
     evaluatePrimaryEmailLinkTerms({ termsVersion: "2025-01-01" }),
     { ok: false, reason: "terms-stale" }
+  );
+});
+
+// 2026-12-12 notice revision: the previous version is no longer supported on
+// any server path, and the current one is.
+test("the previous terms version (2026-05-16) is refused as outdated; the current one is accepted", () => {
+  assert.deepEqual(
+    evaluateTermsAcceptancePayload({
+      version: "2026-05-16",
+      acceptedDocumentIds: [...REQUIRED_TERMS_DOCUMENT_IDS],
+    }),
+    { ok: false, reason: "terms_version_outdated" }
+  );
+  assert.deepEqual(
+    evaluatePrimaryEmailLinkTerms({ termsVersion: "2026-05-16" }),
+    { ok: false, reason: "terms-stale" }
+  );
+  assert.equal(
+    evaluateTermsAcceptancePayload({
+      version: "2026-12-12",
+      acceptedDocumentIds: [...REQUIRED_TERMS_DOCUMENT_IDS],
+    }).ok,
+    true
+  );
+  assert.equal(
+    evaluatePrimaryEmailLinkTerms({ termsVersion: "2026-12-12" }).ok,
+    true
+  );
+  // The wire shape of the refusal is unchanged.
+  const error = termsAcceptanceError("terms_version_outdated");
+  assert.equal(error.code, "failed-precondition");
+  assert.deepEqual(error.details, { detail: "terms_version_outdated" });
+});
+
+test("a returning account whose token carries the old version still resolves; only its terms proof is stale (no lockout, no rewrite)", () => {
+  const decision = evaluateToken(primaryToken({ termsVersion: "2026-05-16" }));
+  assert.equal(decision.ok, true);
+  assert.deepEqual(decision.ok && decision.terms, {
+    ok: false,
+    reason: "terms-stale",
+  });
+  assert.equal(
+    readStoredTermsVersion({ termsAcceptance: { version: "2026-05-16" } }),
+    "2026-05-16"
   );
 });
 

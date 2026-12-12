@@ -60,7 +60,6 @@
  *                                    have no end time
  *             moderationAppealChannel fixed code of where an appeal goes
  */
-import { createHash } from "node:crypto";
 import {
   FieldPath, FieldValue, Timestamp,
   type DocumentReference, type DocumentSnapshot, type Firestore, type QueryDocumentSnapshot, type Transaction,
@@ -73,22 +72,33 @@ import { accountStateError, classifyAccountState } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
 import {
   CONTENT_HIDE_JOB_COLLECTION,
+  CONTENT_SAFETY_NEED_CODES,
   contentHideJobId,
+  hideReportedContentInTransaction,
   newContentHideJob,
+  reportedContentPath,
   resumeCommunityContentHideJobs,
   runCommunityContentHideJobSafely,
 } from "./communityContentHideJob";
 import { isAccountReportData } from "./reportAndBlock";
 import { SAFETY_IDENTITY_COLLECTION, SAFETY_SANCTION_COLLECTION, isSafetyIdentityDocId } from "./safety/identity";
-import { unsubstantiatedRetention, type SanctionKind } from "./safety/retentionPolicy";
+import {
+  applyClosedReportPlan,
+  closeReportWithoutSanction,
+  findPendingAppealSides,
+  planClosedReport,
+  purgeReportReferencesSafely,
+  reportDecisionId,
+  settleClosedReportSafely,
+} from "./safety/reportClosure";
+import type { SanctionKind } from "./safety/retentionPolicy";
+import { runEndedSuspensionSweep } from "./safety/suspensionExpiry";
 import {
   SAFETY_APPEAL_CHANNEL,
   clearInvestigationRestriction,
   confirmSafetySanction,
   liftSafetySanction,
   listIdentityCaseHistory,
-  releaseCaseFromIdentities,
-  retentionFields,
   setInvestigationRestriction,
   type ConfirmSanctionResult,
   type IdentityCaseHistory,
@@ -165,13 +175,45 @@ export function isSanctionDecision(value: unknown): value is SanctionDecision {
 }
 
 /**
- * Decisions that hide the account's Bamboo content (unchanged: the two
- * sanctions the console already had). A temporary suspension, a warning, a
- * confirmed violation and an investigation restriction do not: restoring an
- * account does not un-hide its content today, so hiding for a sanction that
- * ends by itself would be permanent. Whether those should hide is not decided.
+ * FND-MOD-3 — what a sanctioning decision hides (owner direction 2026-12-12).
+ * A sanction alone hides nothing. Content is hidden
+ *   hide_reported  because the reported post / comment itself violates: the
+ *                  default of a Bamboo report whose violation is confirmed
+ *                  (any sanctioning decision); only that one document;
+ *   hide_all       because the operator records a concrete safety need
+ *                  (`safetyNeedCode`, CONTENT_SAFETY_NEED_CODES): everything
+ *                  the account wrote. Never implied by a suspension or a ban.
+ *   none           nothing (the default of an account report).
+ * Lifting the sanction does not un-hide (decideCommunityHiddenContent does,
+ * as an operator decision with a basis code).
  */
-const HIDING_DECISIONS: ReadonlySet<SanctionDecision> = new Set(["suspend", "ban"]);
+export const CONTENT_ACTIONS = ["none", "hide_reported", "hide_all"] as const;
+export type ContentAction = typeof CONTENT_ACTIONS[number];
+
+/** The content action of a decision, validated; throws `invalid-argument`. */
+export function resolveContentAction(
+  input: { contentAction?: unknown; safetyNeedCode?: unknown },
+  queue: ModerationQueue,
+): { action: ContentAction; safetyNeedCode: string | null } {
+  const requested = input.contentAction;
+  const action: ContentAction | null = requested === undefined || requested === null || requested === ""
+    ? (queue === "bamboo" ? "hide_reported" : "none")
+    : (CONTENT_ACTIONS as readonly unknown[]).includes(requested) ? requested as ContentAction : null;
+  if (!action) throw new HttpsError("invalid-argument", "contentAction is invalid.");
+  if (action === "hide_reported" && queue !== "bamboo") {
+    throw new HttpsError("invalid-argument", "계정 신고에는 신고된 콘텐츠가 없어요.", { detail: "no_reported_content" });
+  }
+  const need = typeof input.safetyNeedCode === "string" ? input.safetyNeedCode : "";
+  if (action === "hide_all") {
+    if (!(CONTENT_SAFETY_NEED_CODES as readonly string[]).includes(need)) {
+      throw new HttpsError(
+        "invalid-argument", "전체 콘텐츠 숨김에는 구체적인 안전상 필요(safetyNeedCode)가 필요해요.", { detail: "safety_need_required" });
+    }
+    return { action, safetyNeedCode: need };
+  }
+  if (need) throw new HttpsError("invalid-argument", "safetyNeedCode is only valid with hide_all.");
+  return { action, safetyNeedCode: null };
+}
 /** Suspensions `restoreCommunityAccount` lifts when the safety store holds them. */
 const RESTORABLE_STORE_ACTION_TYPES: ReadonlySet<string> = new Set(["indefinite_suspension", "temporary_suspension"]);
 
@@ -238,42 +280,27 @@ export function temporarySuspensionEnd(input: { endsAt?: unknown; durationHours?
   return endsAtMs;
 }
 
-function decisionId(prefix: string, domain: string, reportId: string): string {
-  return `${prefix}_${createHash("sha256").update(`${domain}\u0000${reportId}`, "utf8").digest("hex").slice(0, 40)}`;
-}
 /**
  * Idempotency key of a decision = the id of the sanction it confirms, derived
- * from the report: ONE closing sanction per report, one investigation
- * restriction per report, one reporter sanction per report. A retry, a second
- * operator and a concurrent duplicate all address the same document.
+ * from the report INSTANCE (its id and its creation time): ONE closing
+ * sanction per report, one investigation restriction per report, one reporter
+ * sanction per report. A retry, a second operator and a concurrent duplicate
+ * all address the same document.
+ *
+ * The creation time is part of the key since reports are destroyed at closure
+ * (safety/reportClosure.ts): the pair's next report gets the same
+ * deterministic report id and must not address the sanction of the previous
+ * one. `createdAtMs` is omitted only for a document without a creation time.
  */
-export function reportSanctionId(reportId: string): string {
-  return decisionId("rs", "report_sanction_v1", reportId);
+export function reportSanctionId(reportId: string, createdAtMs: number | null = null): string {
+  return reportDecisionId("rs", reportId, createdAtMs);
 }
-export function reportRestrictionId(reportId: string): string {
-  return decisionId("ri", "report_investigation_restriction_v1", reportId);
+export function reportRestrictionId(reportId: string, createdAtMs: number | null = null): string {
+  return reportDecisionId("ri", reportId, createdAtMs);
 }
-export function reporterSanctionId(reportId: string): string {
-  return decisionId("rp", "reporter_sanction_v1", reportId);
+export function reporterSanctionId(reportId: string, createdAtMs: number | null = null): string {
+  return reportDecisionId("rp", reportId, createdAtMs);
 }
-
-/**
- * Closed without a confirmed violation: the fields removed from the report at
- * closure, and why the rest stays.
- *   removed  details          the reporter's free text (may name third parties)
- *            contentSnapshot  the copy of the reported Bamboo content
- *            interactionEvidence  what proved the prior interaction of a
- *                             report filed after the target withdrew
- *   kept     reporterId / reportedId / reportKind / source / content ids /
- *            dataPartition / createdAt / deadlineAt   the pair tracker of
- *                             reportAndBlockUser, the per-account counts and
- *                             the reporter's finding history (M4) read them
- *            reason           the category the reporter picked
- *            status, finding / closure code, operator, time  the closure itself
- * How long this minimal closure record is kept is NOT decided (no period is
- * written; nothing purges it).
- */
-export const UNSUBSTANTIATED_REMOVED_FIELDS = ["details", "contentSnapshot", "interactionEvidence"] as const;
 
 /** What Firebase Auth has to enforce for a restricted account document. */
 function enforcementFromAccount(data: Record<string, unknown>): SanctionEnforcement {
@@ -466,9 +493,21 @@ function reportView(id: string, data: Record<string, unknown>, queue: Moderation
     interactionEvidence: Array.isArray(data.interactionEvidence)
       ? data.interactionEvidence.filter((entry): entry is string => typeof entry === "string").slice(0, 10)
       : [],
-    // Evidence destroyed at closure (no confirmed violation): the fields
-    // above that held it are gone and stay gone.
-    materialDestroyedAt: timestampMs(data.materialDestroyedAt),
+    // A closed report that still exists is HELD (safety/reportClosure.ts):
+    // only the fields its purposes need are left; it is destroyed when the
+    // last purpose ends. A closed report without a hold does not exist.
+    closureHold: Array.isArray(record(data.closureHold).purposes)
+      ? {
+          purposes: (record(data.closureHold).purposes as unknown[])
+            .filter((entry): entry is string => typeof entry === "string").slice(0, 8),
+          since: timestampMs(record(data.closureHold).since),
+        }
+      : null,
+    materialMinimisedAt: timestampMs(data.materialMinimisedAt),
+    // M4: the explicit follow-up about the reporter ("open" until decided).
+    reporterReviewStatus: text(record(data.reporterReview).status, 20) || null,
+    contentAction: text(data.contentAction, 20) || null,
+    hideJobId: text(data.hideJobId, 160) || null,
     legalHold: record(data.caseLegalHold).basisCode
       ? {
           basisCode: text(record(data.caseLegalHold).basisCode, 60),
@@ -635,13 +674,18 @@ export function createCommunityModerationCallables(deps: Dependencies) {
   const reports = () => firestore.collection("reports");
   const audits = () => firestore.collection(AUDIT_COLLECTION);
   const alreadyClosed = () => new HttpsError("failed-precondition", "이미 처리된 신고예요.");
-  const releaseCaseSafely = async (reportId: string) => {
+  // A closed report is destroyed with its material: "not found" is also the
+  // answer to a repeated decision on a report that was closed before.
+  const reportMissing = () => new HttpsError(
+    "not-found", "신고를 찾을 수 없어요. 종결된 신고는 자료가 파기되어 다시 조회하거나 처리할 수 없어요.",
+    { detail: "report_not_found_or_destroyed" });
+  /** A follow-up mark on a report: never re-creates a report that was destroyed. */
+  const markReport = async (reportRef: DocumentReference, fields: Record<string, unknown>) => {
     try {
-      await releaseCaseFromIdentities(firestore, reportId);
+      await reportRef.update(fields);
     } catch (error) {
-      logger.warn("communityModeration: closed case not released from its identity (the daily retention run does it)", {
-        errorType: error instanceof Error ? error.name : typeof error,
-      });
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== 5 && code !== "not-found") throw error;
     }
   };
   const isClosed = (status: unknown) => CLOSED_STATUSES.includes(text(status, 40));
@@ -704,7 +748,7 @@ export function createCommunityModerationCallables(deps: Dependencies) {
     const snapshot = await reports().doc(reportId).get();
     const data = record(snapshot.data());
     const queue = snapshot.exists ? moderationQueueOf(data) : null;
-    if (!queue) throw new HttpsError("not-found", "신고를 찾을 수 없어요.");
+    if (!queue) throw reportMissing();
     const item = reportView(reportId, data, queue);
     const [target, summary, byReport, byAccount] = await Promise.all([
       item.reportedId ? targetView(firestore, item.reportedId) : null,
@@ -737,7 +781,7 @@ export function createCommunityModerationCallables(deps: Dependencies) {
     await firestore.runTransaction(async (transaction) => {
       const report = await transaction.get(ref);
       const queue = report.exists ? moderationQueueOf(record(report.data())) : null;
-      if (!queue) throw new HttpsError("not-found", "신고를 찾을 수 없어요.");
+      if (!queue) throw reportMissing();
       if (isClosed(report.get("status"))) throw alreadyClosed();
       transaction.set(ref, { status: "reviewing", reviewingBy: operatorId, reviewingAt: FieldValue.serverTimestamp() }, { merge: true });
       transaction.set(audits().doc(), {
@@ -765,7 +809,13 @@ export function createCommunityModerationCallables(deps: Dependencies) {
   //   2. after the commit, each idempotent and repeatable by sending the same
   //      decision again ("closed report" branch): the investigation
   //      restriction of the case is cleared, Firebase Auth is enforced, the
-  //      hide job runs, the case is released from its identity.
+  //      hide job runs.
+  //   3. the report material is destroyed (safety/reportClosure.ts). The
+  //      closing transaction already reduces the report to what the unfinished
+  //      steps of 2 read (or deletes it when there are none); when they are
+  //      done the report, its alerts and its audit records go, and the
+  //      sanction stays as an independent record. The daily retention run
+  //      repeats this step for every closed report it still finds.
   // -------------------------------------------------------------------------
   const targetUnbindable = () => new HttpsError(
     "failed-precondition",
@@ -899,22 +949,8 @@ export function createCommunityModerationCallables(deps: Dependencies) {
    */
   const clearCaseRestriction = async (reportRef: DocumentReference, restrictionId: string): Promise<boolean> => {
     const cleared = await clearInvestigationRestriction(firestore, restrictionId);
-    await reportRef.set({ investigationRestrictionClearedAt: FieldValue.serverTimestamp() }, { merge: true });
+    await markReport(reportRef, { investigationRestrictionClearedAt: FieldValue.serverTimestamp() });
     return cleared.lifted;
-  };
-
-  /** Material of a report that is closed without a confirmed violation (09 §2.3). */
-  const closureMinimisation = (data: Record<string, unknown>, nowMs: number): Record<string, unknown> => {
-    if (record(data.caseLegalHold).basisCode) {
-      // Serious-incident evidence: nothing is destroyed while the hold stands
-      // (clearCommunityLegalHold destroys it when the hold is released).
-      return { materialDestructionDeferred: "legal_hold" };
-    }
-    return {
-      ...Object.fromEntries(UNSUBSTANTIATED_REMOVED_FIELDS.map((field) => [field, FieldValue.delete()])),
-      materialDestroyedAt: Timestamp.fromMillis(nowMs),
-      ...retentionFields(unsubstantiatedRetention(nowMs)),
-    };
   };
 
   const decideCommunityReport = onCall(withAppCheck({ secrets: [SANCTION_IDENTITY_HMAC_KEY] }), async (request) => {
@@ -956,7 +992,7 @@ export function createCommunityModerationCallables(deps: Dependencies) {
     }
     const reportRef = reports().doc(reportId);
     const reportSnap = await reportRef.get();
-    if (!reportSnap.exists) throw new HttpsError("not-found", "신고를 찾을 수 없어요.");
+    if (!reportSnap.exists) throw reportMissing();
     const report = record(reportSnap.data());
     const queue = moderationQueueOf(report);
     if (!queue) {
@@ -964,56 +1000,71 @@ export function createCommunityModerationCallables(deps: Dependencies) {
     }
     const sanctionDecision = isSanctionDecision(decision) ? decision : null;
     const actionType = sanctionDecision ? SANCTION_DECISIONS[sanctionDecision].actionType : null;
-    const markAuthEnforced = () => reportRef.set({ authEnforcedAt: FieldValue.serverTimestamp() }, { merge: true });
-    const restrictionId = reportRestrictionId(reportId);
+    // FND-MOD-3: validated before anything is written.
+    const content = sanctionDecision
+      ? resolveContentAction(input, queue)
+      : { action: "none" as ContentAction, safetyNeedCode: null };
+    if (!sanctionDecision && (input.contentAction != null || input.safetyNeedCode != null)) {
+      throw new HttpsError("invalid-argument", "contentAction is only valid with a decision that confirms a violation.");
+    }
+    const markAuthEnforced = () => markReport(reportRef, { authEnforcedAt: FieldValue.serverTimestamp() });
+    // Decision ids belong to THIS report instance (see reportSanctionId).
+    const createdAtMs = timestampMs(report.createdAt);
+    const restrictionId = text(report.investigationRestrictionId, 128) || reportRestrictionId(reportId, createdAtMs);
     if (isClosed(report.status)) {
-      // A closing commit whose restriction clearance did not finish.
-      if (text(report.investigationRestrictionId, 128) && !(report.investigationRestrictionClearedAt instanceof Timestamp)) {
-        await clearCaseRestriction(reportRef, restrictionId);
+      // A closed report that still exists is held; whatever happens below, it
+      // is re-evaluated at the end (destroyed once nothing holds it).
+      try {
+        // A closing commit whose restriction clearance did not finish.
+        if (text(report.investigationRestrictionId, 128) && !(report.investigationRestrictionClearedAt instanceof Timestamp)) {
+          await clearCaseRestriction(reportRef, restrictionId);
+        }
+        // The sign-in block (Auth disable + token revocation) and the hide job
+        // run after the sanction is stored and cannot share its transaction.
+        // The same decision on an already actioned report only repeats the
+        // unfinished steps.
+        const sanctionedId = text(report.reportedId, 128);
+        const decided = text(report.decisionActionType, 40) || text(report.actionType, 40);
+        if (!actionType || text(report.status, 40) !== "actioned" || decided !== actionType || !sanctionedId) {
+          throw alreadyClosed();
+        }
+        const hideJobId = text(report.hideJobId, 160);
+        const hideJob = hideJobId ? await firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(hideJobId).get() : null;
+        const authPending = report.authEnforcementRequired !== false && !(report.authEnforcedAt instanceof Timestamp);
+        const hidePending = hideJob?.exists === true && hideJob.get("status") !== "done";
+        if (!authPending && !hidePending) throw alreadyClosed();
+        const resumed = hidePending ? await runCommunityContentHideJobSafely(firestore, hideJobId) : null;
+        if (authPending) {
+          // Only while the account still carries this sanction (not restored
+          // since). A withdrawn target: the account that registered again with
+          // its mailbox, if there is one.
+          let enforcedId = safeUid(sanctionedId, "reportedId");
+          let sanctionedSnap = await firestore.collection("users").doc(enforcedId).get();
+          if (!sanctionedSnap.exists) {
+            const currentUid = (await listIdentityCaseHistory(firestore, { uid: enforcedId }))?.currentUid ?? null;
+            if (!currentUid || currentUid === enforcedId) throw alreadyClosed();
+            enforcedId = currentUid;
+            sanctionedSnap = await firestore.collection("users").doc(enforcedId).get();
+          }
+          const sanctioned = record(sanctionedSnap.data());
+          const state = classifyAccountState(sanctioned);
+          if (text(sanctioned.moderationActionType, 40) !== text(report.actionType, 40) || (state !== "suspended" && state !== "banned")) {
+            throw alreadyClosed();
+          }
+          await enforceAuth(enforcedId, enforcementFromAccount(sanctioned), { decision });
+          await markAuthEnforced();
+        }
+        return {
+          ok: true, decision,
+          ...(authPending ? { signInBlockRetried: true } : {}),
+          ...(resumed ? {
+            contentHideResumed: true, hiddenPosts: resumed.hiddenPosts, hiddenComments: resumed.hiddenComments,
+            contentHideComplete: resumed.complete,
+          } : {}),
+        };
+      } finally {
+        await settleClosedReportSafely(firestore, reportId);
       }
-      // The sign-in block (Auth disable + token revocation) and the hide job
-      // run after the sanction is stored and cannot share its transaction.
-      // The same decision on an already actioned report only repeats the
-      // unfinished steps.
-      const sanctionedId = text(report.reportedId, 128);
-      const decided = text(report.decisionActionType, 40) || text(report.actionType, 40);
-      if (!actionType || text(report.status, 40) !== "actioned" || decided !== actionType || !sanctionedId) {
-        throw alreadyClosed();
-      }
-      const hideJobId = text(report.hideJobId, 160);
-      const hideJob = hideJobId ? await firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(hideJobId).get() : null;
-      const authPending = !(report.authEnforcedAt instanceof Timestamp);
-      const hidePending = hideJob?.exists === true && hideJob.get("status") !== "done";
-      if (!authPending && !hidePending) throw alreadyClosed();
-      // Only while the account still carries this sanction (not restored
-      // since). A withdrawn target: the account that registered again with
-      // its mailbox, if there is one.
-      let enforcedId = safeUid(sanctionedId, "reportedId");
-      let sanctionedSnap = await firestore.collection("users").doc(enforcedId).get();
-      if (!sanctionedSnap.exists) {
-        const currentUid = (await listIdentityCaseHistory(firestore, { uid: enforcedId }))?.currentUid ?? null;
-        if (!currentUid || currentUid === enforcedId) throw alreadyClosed();
-        enforcedId = currentUid;
-        sanctionedSnap = await firestore.collection("users").doc(enforcedId).get();
-      }
-      const sanctioned = record(sanctionedSnap.data());
-      const state = classifyAccountState(sanctioned);
-      if (text(sanctioned.moderationActionType, 40) !== text(report.actionType, 40) || (state !== "suspended" && state !== "banned")) {
-        throw alreadyClosed();
-      }
-      if (authPending) {
-        await enforceAuth(enforcedId, enforcementFromAccount(sanctioned), { reportId, decision });
-        await markAuthEnforced();
-      }
-      const resumed = hidePending ? await runCommunityContentHideJobSafely(firestore, hideJobId) : null;
-      return {
-        ok: true, decision,
-        ...(authPending ? { signInBlockRetried: true } : {}),
-        ...(resumed ? {
-          contentHideResumed: true, hiddenPosts: resumed.hiddenPosts, hiddenComments: resumed.hiddenComments,
-          contentHideComplete: resumed.complete,
-        } : {}),
-      };
     }
     const dataPartition = partition(report.dataPartition);
 
@@ -1066,7 +1117,7 @@ export function createCommunityModerationCallables(deps: Dependencies) {
         if (detail === "safety_subject_not_found") throw targetUnbindable();
         throw error;
       }
-      if (restricted.appliedToUid) await enforceAuth(restricted.appliedToUid, restricted.enforcement, { reportId, decision });
+      if (restricted.appliedToUid) await enforceAuth(restricted.appliedToUid, restricted.enforcement, { decision });
       return {
         ok: true, decision, restrictionId,
         restrictionRecorded: restricted.created,
@@ -1083,55 +1134,68 @@ export function createCommunityModerationCallables(deps: Dependencies) {
       // still open at commit time, and never while a sanction of this report
       // stands (a crash between its confirmation and the report update is
       // finished by repeating that decision, not by dismissing).
-      const sanctionRef = firestore.collection(SAFETY_SANCTION_COLLECTION).doc(reportSanctionId(reportId));
-      let restrictedCase = false;
-      await firestore.runTransaction(async (transaction) => {
-        const [current, sanction] = await transaction.getAll(reportRef, sanctionRef);
-        if (!current.exists || isClosed(current.get("status"))) throw alreadyClosed();
-        restrictedCase = Boolean(text(current.get("investigationRestrictionId"), 128));
-        if (sanction.exists && sanction.get("liftedAt") == null) {
-          throw new HttpsError("failed-precondition", "이 신고로 확정된 제재가 기록돼 있어요. 같은 제재 처리를 다시 시도하거나 제재를 해제한 뒤 닫아주세요.", { detail: "sanction_recorded" });
-        }
-        const currentData = record(current.data());
-        transaction.set(reportRef, {
-          ...(decision === "dismiss"
-            ? { status: "dismissed", dismissalReason: reason, dismissalFinding: finding, dismissedBy: operatorId, dismissedAt: FieldValue.serverTimestamp() }
-            : { status: "closed", closureReason: reason, closureCode, closedBy: operatorId, closedAt: FieldValue.serverTimestamp() }),
-          // No violation was confirmed: what is not needed any more goes now.
-          ...closureMinimisation(currentData, nowMs),
-          updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-        transaction.set(audits().doc(), {
-          type: decision === "dismiss" ? "report_dismissed" : "report_closed", reportId, reportKind: queue,
-          reportedId: text(report.reportedId, 128) || null, dataPartition, reason,
-          ...(decision === "dismiss" ? { finding } : { closureCode }),
-          actorId: operatorId, createdAt: FieldValue.serverTimestamp(),
-        });
-      });
-      const cleared = restrictedCase ? await clearCaseRestriction(reportRef, restrictionId) : false;
-      // The identity stops being retained for this case. Best-effort: the
-      // daily retention run releases closed cases as well.
-      await releaseCaseSafely(reportId);
+      //
+      // No violation was confirmed: the report material is destroyed in the
+      // closing transaction. Only a legal hold, an open appeal against the
+      // case's investigation restriction, the clearance of that restriction
+      // and — for a finding that allows a reporter sanction — the explicit
+      // follow-up about the reporter keep a reduced document (reportClosure).
+      const closed = await closeReportWithoutSanction(firestore, {
+        reportId, decision: decision as "dismiss" | "close",
+        code: (decision === "dismiss" ? finding : closureCode) as string,
+        reason, actorId: operatorId, reportKind: queue,
+      }, { nowMs });
+      if (closed.outcome === "sanction_recorded") {
+        throw new HttpsError("failed-precondition", "이 신고로 확정된 제재가 기록돼 있어요. 같은 제재 처리를 다시 시도하거나 제재를 해제한 뒤 닫아주세요.", { detail: "sanction_recorded" });
+      }
+      if (closed.outcome !== "closed") throw alreadyClosed();
+      const cleared = closed.restrictedCase ? await clearCaseRestriction(reportRef, restrictionId) : false;
+      // References of a destroyed report; a kept one is re-evaluated (the
+      // restriction clearance above may have been its only hold). The daily
+      // retention run repeats both.
+      const settled = closed.plan === "delete"
+        ? (await purgeReportReferencesSafely(firestore, reportId), { state: "destroyed" as const })
+        : await settleClosedReportSafely(firestore, reportId);
       return {
         ok: true, decision,
         ...(decision === "dismiss" ? { finding } : { closureCode }),
         ...(cleared ? { investigationRestrictionCleared: true } : {}),
+        materialDestroyed: settled?.state === "destroyed",
+        ...(settled?.state === "held" ? { heldFor: settled.purposes } : {}),
       };
     }
 
     // An account action needs a resolved account of the report's partition.
     const reportedId = safeUid(report.reportedId, "reportedId");
+    // An appeal against the case's investigation restriction that is still
+    // open keeps the evidence it is about (query: before the transaction).
+    const openAppealSides = await findPendingAppealSides(firestore, reportId, report);
     // The sanction's audit record has the sanction's id (provenance); the
     // content-hide job is named after it.
-    const sanctionId = reportSanctionId(reportId);
+    const sanctionId = reportSanctionId(reportId, createdAtMs);
     const auditRef = audits().doc(sanctionId);
     const hideJobRef = firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(contentHideJobId(sanctionId));
-    const committed = { hides: false, restrictedCase: false };
+    // FND-MOD-3: the one reported document (hide_reported). Its path comes
+    // from the report the server wrote at intake, never from the request.
+    const reportedPath = content.action === "hide_reported"
+      ? reportedContentPath({
+          dataPartition, contentType: report.contentType, contentId: report.contentId, parentContentId: report.parentContentId,
+        })
+      : null;
+    if (content.action === "hide_reported" && !reportedPath && input.contentAction != null) {
+      throw new HttpsError("failed-precondition", "이 신고에는 숨길 수 있는 콘텐츠 경로가 없어요.", { detail: "no_reported_content" });
+    }
+    const contentRef = reportedPath ? firestore.doc(reportedPath) : null;
+    const committed = {
+      hideAll: false, restrictedCase: false,
+      plan: null as "delete" | "keep_whole" | "stub" | null,
+      hidden: null as { hiddenPosts: number; hiddenComments: number } | null,
+      contentAction: "none" as ContentAction,
+    };
     const outcome = await applySanctionDecision({
       sanctionId, targetUid: reportedId, dataPartition, decision: sanctionDecision, categoryCode, endsAtMs, reportId,
-      refs: [reportRef, auditRef, hideJobRef],
-      commit: (transaction, [current, audit, hideJob], decided) => {
-        committed.hides = false;
+      refs: [reportRef, auditRef, hideJobRef, ...(contentRef ? [contentRef] : [])],
+      commit: (transaction, [current, audit, hideJob, reportedContent], decided) => {
         if (!current.exists) throw alreadyClosed();
         committed.restrictedCase = Boolean(text(current.get("investigationRestrictionId"), 128));
         if (isClosed(current.get("status"))) {
@@ -1141,13 +1205,24 @@ export function createCommunityModerationCallables(deps: Dependencies) {
           // goes through the "closed report" branch above.)
           throw alreadyClosed();
         }
-        const hides = decided.applied && decided.live && HIDING_DECISIONS.has(sanctionDecision);
-        committed.hides = hides;
-        transaction.set(reportRef, {
+        // The content of an account that is gone was removed by its deletion.
+        const hideAll = content.action === "hide_all" && decided.live;
+        const hideOne = contentRef !== null && reportedContent !== undefined;
+        const contentAction: ContentAction = hideAll ? "hide_all" : hideOne ? "hide_reported" : "none";
+        committed.hideAll = hideAll;
+        committed.contentAction = contentAction;
+        committed.hidden = null;
+        const jobParams = {
+          userId: reportedId, dataPartition, reportId, sanctionId,
+          ...(hideAll
+            ? { scope: "all_content" as const, basisKind: "safety_need" as const, basisCode: content.safetyNeedCode as string }
+            : { scope: "reported_content" as const, basisKind: "content_violation" as const, basisCode: categoryCode }),
+        };
+        const closing: Record<string, unknown> = {
           status: "actioned",
           actionType: decided.superseded ? decided.keptActionType : actionType,
           decisionActionType: actionType,
-          actionReason: reason, actionCategoryCode: categoryCode, actionedBy: operatorId, actionedAt: FieldValue.serverTimestamp(),
+          actionCategoryCode: categoryCode, actionedAt: FieldValue.serverTimestamp(),
           // "A restriction was applied by this decision".
           sanctionApplied: decided.applied,
           sanctionId: decided.superseded ? decided.keptSanctionId : sanctionId,
@@ -1155,57 +1230,89 @@ export function createCommunityModerationCallables(deps: Dependencies) {
           violationRecordId: sanctionId,
           sanctionIdentityBound: decided.confirmed.identityId !== null,
           targetStateAtDecision: decided.targetState,
-          ...(hides ? { hideJobId: hideJobRef.id } : {}),
+          contentAction,
+          // Follow-up steps the report is kept for (reportClosure.pendingFollowUps).
+          authEnforcementRequired: decided.restricting,
+          ...(contentAction !== "none" ? { hideJobId: hideJobRef.id } : {}),
           ...(decided.confirmed.endsAtMs !== null ? { suspensionEndsAt: Timestamp.fromMillis(decided.confirmed.endsAtMs) } : {}),
-          updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
+        };
+        // The violation is confirmed and recorded in the safety store: the
+        // report keeps only what the unfinished follow-up steps read, or
+        // nothing at all (deleted here) when there are none.
+        const plan = planClosedReport({ ...record(current.data()), ...closing }, {
+          hideJobFinished: hideAll ? false : hideOne ? true : null,
+          appealSides: openAppealSides, nowMs,
+        });
+        committed.plan = plan.action;
+        applyClosedReportPlan(transaction, reportRef, plan, {
+          ...closing, actionReason: reason, actionedBy: operatorId, updatedAt: FieldValue.serverTimestamp(),
+        });
         if (!audit.exists) {
+          // The sanction's own audit record (same id): operator, reason,
+          // category. It outlives the report and loses `reportId` with it.
           transaction.create(auditRef, {
             type: decided.superseded ? "report_actioned" : actionType, reportId, reportKind: queue, reportedId, dataPartition,
             reason, categoryCode, actorId: operatorId, sanctionApplied: decided.applied,
             decisionActionType: actionType, targetState: decided.targetState,
             ...(decided.confirmed.endsAtMs !== null ? { endsAt: Timestamp.fromMillis(decided.confirmed.endsAtMs) } : {}),
-            ...(hides ? { hideJobId: hideJobRef.id } : {}),
+            ...(contentAction !== "none"
+              ? { hideJobId: hideJobRef.id, contentAction, contentBasisKind: jobParams.basisKind, contentBasisCode: jobParams.basisCode }
+              : {}),
             ...(decided.superseded ? { existingSanction: decided.keptActionType } : {}),
             createdAt: FieldValue.serverTimestamp(),
           });
         }
-        if (hides && !hideJob.exists) {
-          transaction.create(hideJobRef, newContentHideJob({
-            userId: reportedId, dataPartition, reportId, sanctionId,
-          }));
+        if (hideAll && !hideJob.exists) {
+          transaction.create(hideJobRef, newContentHideJob(jobParams));
+        } else if (!hideAll && hideOne) {
+          committed.hidden = hideReportedContentInTransaction(transaction, hideJobRef, hideJob, reportedContent, jobParams);
         }
       },
     });
-    const hides = committed.hides;
     const cleared = committed.restrictedCase ? await clearCaseRestriction(reportRef, restrictionId) : false;
     // Neither step can share the transaction. Both are attempted; the hide job
     // keeps its checkpoint and the sign-in block can be repeated.
     let signInError: unknown = null;
     try {
-      await enforceDecision(outcome, reportedId, { reportId, decision });
+      await enforceDecision(outcome, reportedId, { decision });
       await markAuthEnforced();
     } catch (error) {
       signInError = error;
     }
-    const hidden = hides ? await runCommunityContentHideJobSafely(firestore, hideJobRef.id) : null;
-    await releaseCaseSafely(reportId);
+    const hiddenAll = committed.hideAll ? await runCommunityContentHideJobSafely(firestore, hideJobRef.id) : null;
+    // Follow-up done (or not): destroy the report, or leave the reduced
+    // document for the retry / the daily retention run.
+    const settled = committed.plan === "delete"
+      ? (await purgeReportReferencesSafely(firestore, reportId), { state: "destroyed" as const })
+      : await settleClosedReportSafely(firestore, reportId);
     if (signInError) throw signInError;
+    const hidden = hiddenAll ?? (committed.hidden ? { ...committed.hidden, complete: true } : null);
     return {
       ok: true, decision,
       // Plain statements for the operator about what the sanction is bound to.
       targetState: outcome.targetState,
       identityBound: outcome.confirmed.identityId !== null,
+      // The id the sanction keeps after its report is gone (lift, appeal, hide record).
+      sanctionId,
+      contentAction: committed.contentAction,
+      ...(committed.contentAction !== "none" ? { hideJobId: hideJobRef.id } : {}),
       ...(outcome.confirmed.endsAtMs !== null ? { suspensionEndsAt: outcome.confirmed.endsAtMs } : {}),
       ...(cleared ? { investigationRestrictionCleared: true } : {}),
+      materialDestroyed: settled?.state === "destroyed",
+      ...(settled?.state === "held" ? { heldFor: settled.purposes } : {}),
       ...(hidden
         ? { hiddenPosts: hidden.hiddenPosts, hiddenComments: hidden.hiddenComments, contentHideComplete: hidden.complete }
-        : outcome.superseded ? { alreadySanctioned: true } : { sanctionRecorded: true }),
+        : {}),
+      ...(outcome.superseded ? { alreadySanctioned: true } : { sanctionRecorded: true }),
     };
   });
 
   // M4 — a sanction for the REPORTER. Never automatic: a dismissed report
-  // sanctions nobody. An operator may decide one explicitly, only for a
+  // sanctions nobody. A dismissal with one of the two findings below opens an
+  // explicit follow-up (`reporterReview.status == "open"`) and the report is
+  // kept — reduced to the reporter's uid and own statement — only while that
+  // follow-up is open. It ends with a sanction decision here or with
+  // `decision: "no_sanction"`; either way the report is then destroyed. An operator may decide one explicitly, only for a
   // report that was closed with the finding "deliberately false" or "repeated
   // malicious reporting", through the same sanction path as above (identity
   // binding, no double sanction, idempotent on the report).
@@ -1216,50 +1323,85 @@ export function createCommunityModerationCallables(deps: Dependencies) {
     const decision = text(input.decision, 40);
     const reason = text(input.reason, MAX_ACTION_REASON_LENGTH);
     if (!reason) throw new HttpsError("invalid-argument", "처리 사유를 입력해주세요.");
-    if (!isSanctionDecision(decision)) throw new HttpsError("invalid-argument", "decision is invalid.");
+    const noSanction = decision === "no_sanction";
+    if (!noSanction && !isSanctionDecision(decision)) throw new HttpsError("invalid-argument", "decision is invalid.");
     const categoryCode = moderationCategoryCode(input.categoryCode == null ? "false_reporting" : input.categoryCode);
     if (!categoryCode) throw new HttpsError("invalid-argument", "categoryCode is invalid.");
-    const endsAtMs = decision === "suspend_temporary" ? temporarySuspensionEnd(input, Date.now()) : null;
+    const nowMs = Date.now();
+    const endsAtMs = decision === "suspend_temporary" ? temporarySuspensionEnd(input, nowMs) : null;
     const reportRef = reports().doc(reportId);
     const snapshot = await reportRef.get();
     const report = record(snapshot.data());
     const queue = snapshot.exists ? moderationQueueOf(report) : null;
-    if (!queue) throw new HttpsError("not-found", "신고를 찾을 수 없어요.");
-    if (
-      text(report.status, 40) !== "dismissed" ||
-      !(REPORTER_SANCTIONABLE_FINDINGS as readonly string[]).includes(text(report.dismissalFinding, 60))
-    ) {
-      throw new HttpsError(
-        "failed-precondition",
-        "신고자 제재는 '고의적 허위 신고' 또는 '반복적 악의 신고'로 기각된 신고에 대해서만 결정할 수 있어요.",
-        { detail: "finding_not_sanctionable" },
-      );
-    }
-    const reporterId = safeUid(report.reporterId, "reporterId");
-    const dataPartition = partition(report.dataPartition);
-    const sanctionId = reporterSanctionId(reportId);
-    const actionType = SANCTION_DECISIONS[decision].actionType;
-    const auditRef = audits().doc(sanctionId);
+    if (!queue) throw reportMissing();
     const notSanctionable = () => new HttpsError(
       "failed-precondition",
       "신고자 제재는 '고의적 허위 신고' 또는 '반복적 악의 신고'로 기각된 신고에 대해서만 결정할 수 있어요.",
       { detail: "finding_not_sanctionable" },
     );
+    const sanctionable = (data: Record<string, unknown>) =>
+      text(data.status, 40) === "dismissed" &&
+      (REPORTER_SANCTIONABLE_FINDINGS as readonly string[]).includes(text(data.dismissalFinding, 60));
+    const reviewClosedWithout = (data: Record<string, unknown>) => record(data.reporterReview).outcome === "no_sanction";
+    const reviewClosed = () => new HttpsError(
+      "failed-precondition", "이 신고의 신고자 검토는 이미 종료됐어요.", { detail: "reporter_review_closed" });
+    if (!sanctionable(report)) throw notSanctionable();
+    // An open appeal keeps what it is about (query: before the transaction).
+    const appealSides = await findPendingAppealSides(firestore, reportId, report);
+    const finish = async (plan: "delete" | "keep_whole" | "stub" | null) => plan === "delete"
+      ? (await purgeReportReferencesSafely(firestore, reportId), { state: "destroyed" as const })
+      : await settleClosedReportSafely(firestore, reportId);
+
+    if (noSanction) {
+      // The follow-up ends without a sanction: nothing about the reporter is
+      // recorded anywhere, and the report is destroyed unless another purpose
+      // (a legal hold, an appeal) still holds it.
+      const plan = await firestore.runTransaction(async (transaction) => {
+        const current = await transaction.get(reportRef);
+        if (!current.exists) throw reportMissing();
+        const data = record(current.data());
+        if (!sanctionable(data)) throw notSanctionable();
+        if (text(data.reporterSanctionId, 128)) {
+          throw new HttpsError("failed-precondition", "이미 신고자 제재가 결정된 신고예요.", { detail: "reporter_sanction_recorded" });
+        }
+        const closing = { reporterReview: { status: "closed", outcome: "no_sanction", closedAt: Timestamp.fromMillis(nowMs) } };
+        const planned = planClosedReport({ ...data, ...closing }, { hideJobFinished: null, appealSides, nowMs });
+        applyClosedReportPlan(transaction, reportRef, planned, { ...closing, updatedAt: FieldValue.serverTimestamp() });
+        return planned.action;
+      });
+      const settled = await finish(plan);
+      return {
+        ok: true, decision, subject: "reporter",
+        materialDestroyed: settled?.state === "destroyed",
+        ...(settled?.state === "held" ? { heldFor: settled.purposes } : {}),
+      };
+    }
+    if (!isSanctionDecision(decision)) throw new HttpsError("invalid-argument", "decision is invalid.");
+    if (reviewClosedWithout(report)) throw reviewClosed();
+    const reporterId = safeUid(report.reporterId, "reporterId");
+    const dataPartition = partition(report.dataPartition);
+    const sanctionId = text(report.reporterSanctionId, 128) || reporterSanctionId(reportId, timestampMs(report.createdAt));
+    const actionType = SANCTION_DECISIONS[decision].actionType;
+    const auditRef = audits().doc(sanctionId);
+    const committed = { plan: null as "delete" | "keep_whole" | "stub" | null };
     const outcome = await applySanctionDecision({
       sanctionId, targetUid: reporterId, dataPartition, decision, categoryCode, endsAtMs, reportId,
       refs: [reportRef, auditRef],
       commit: (transaction, [current, audit], decided) => {
         // Still the dismissal with that finding at commit time.
-        if (
-          !current.exists || current.get("status") !== "dismissed" ||
-          !(REPORTER_SANCTIONABLE_FINDINGS as readonly string[]).includes(text(current.get("dismissalFinding"), 60))
-        ) {
-          throw notSanctionable();
-        }
-        transaction.set(reportRef, {
+        const data = record(current.data());
+        if (!current.exists || !sanctionable(data)) throw notSanctionable();
+        if (reviewClosedWithout(data)) throw reviewClosed();
+        const closing = {
           reporterSanctionId: sanctionId, reporterSanctionDecision: actionType,
-          reporterSanctionApplied: decided.applied, updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
+          reporterSanctionApplied: decided.applied,
+          // The follow-up is decided; only the sign-in block may be left.
+          reporterReview: { status: "closed", outcome: "sanction", closedAt: Timestamp.fromMillis(nowMs) },
+          reporterAuthEnforcementRequired: decided.restricting,
+        };
+        const planned = planClosedReport({ ...data, ...closing }, { hideJobFinished: null, appealSides, nowMs });
+        committed.plan = planned.action;
+        applyClosedReportPlan(transaction, reportRef, planned, { ...closing, updatedAt: FieldValue.serverTimestamp() });
         if (!audit.exists) {
           transaction.create(auditRef, {
             // `reportedId` is the SANCTIONED account on every sanction record
@@ -1274,11 +1416,17 @@ export function createCommunityModerationCallables(deps: Dependencies) {
         }
       },
     });
-    await enforceDecision(outcome, reporterId, { reportId, decision, subject: "reporter" });
+    await enforceDecision(outcome, reporterId, { decision, subject: "reporter" });
+    await markReport(reportRef, { reporterAuthEnforcedAt: FieldValue.serverTimestamp() });
+    const settled = await finish(committed.plan);
     return {
       ok: true, decision, subject: "reporter",
       targetState: outcome.targetState,
       identityBound: outcome.confirmed.identityId !== null,
+      // The id the sanction keeps after its report is gone.
+      sanctionId,
+      materialDestroyed: settled?.state === "destroyed",
+      ...(settled?.state === "held" ? { heldFor: settled.purposes } : {}),
       ...(outcome.superseded ? { alreadySanctioned: true } : { sanctionRecorded: true }),
     };
   });
@@ -1809,6 +1957,15 @@ export function createCommunityModerationDeadlineSchedule(firestore: Firestore) 
     } catch (error) {
       // Never let the hide jobs cost the deadline alerts of this run.
       logger.error("communityModeration.hide: resume failed", { error: String(error) });
+    }
+    try {
+      // FND-MOD-2: timed suspensions that have ended are normalised on the
+      // server clock, whether or not the client is running.
+      await runEndedSuspensionSweep(firestore);
+    } catch (error) {
+      logger.error("communityModeration.suspensions: ended-suspension sweep failed", {
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
     }
     const stats = await runCommunityModerationDeadlineSweep(firestore);
     if (stats.truncated) {

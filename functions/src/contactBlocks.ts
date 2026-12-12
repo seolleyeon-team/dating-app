@@ -24,14 +24,25 @@
  *     them by reading its own block edges.
  *
  * A SHA-256 of a phone number is NOT protection: the number space is small
- * enough to enumerate. The stored hashes are treated as phone numbers
- * (server-only index, deleted with the account).
+ * enough to enumerate. The value the client sends is therefore never stored:
+ * every document id and field below is the keyed id of phoneHashKeyring.ts
+ * (FND-AUTHX-4), and is still treated as personal data (server-only index,
+ * deleted with the account).
  *
  * Never log a uid, a hash or a per-call match count together with a uid.
  */
 import { FieldValue, type Firestore } from "firebase-admin/firestore";
 import { HttpsError } from "firebase-functions/v2/https";
 
+import { buildDeterministicMatchId, buildDirectRoomId } from "./matchIdentity";
+import {
+  PhoneHashConfigError,
+  phoneHashUnavailableError,
+  readPhoneHashKeyring,
+  storedPhoneHashId,
+  storedPhoneHashIdCandidates,
+  type PhoneHashKeyring,
+} from "./phoneHashKeyring";
 import { runWithConcurrency } from "./shared/boundedConcurrency";
 import { kstDateKeyCompact } from "./shared/kstDate";
 
@@ -236,6 +247,7 @@ export async function reserveContactSyncQuota(
 export async function storeContactHashes(
   db: Firestore,
   uid: string,
+  /** Keyed ids (storedPhoneHashId), never the hashes the client sent. */
   hashes: readonly string[]
 ): Promise<void> {
   const now = FieldValue.serverTimestamp();
@@ -275,6 +287,15 @@ function blockRef(db: Firestore, owner: string, target: string) {
  * the same neutral fields, so neither side's document says who holds whose
  * number, and an existing edge (a report block, a carried-over block) is never
  * overwritten. Returns whether anything was written.
+ *
+ * FND-AUTHX-6: the feature is "acquaintances are not recommended to each
+ * other", and its screen promises that an existing match or chat stays as it
+ * is. A block edge refuses new messages in a one-to-one room, so a pair that
+ * already has a match or a direct room gets NO edge: there is nothing left to
+ * keep out of the recommendations of two people who already matched. The two
+ * documents have deterministic ids, so they are read by reference in the same
+ * `getAll` (never a query inside a transaction). A block the user chose
+ * (reportAndBlockUser) is not affected: it is written by its own callable.
  */
 export async function ensureMutualContactBlock(
   db: Firestore,
@@ -284,9 +305,23 @@ export async function ensureMutualContactBlock(
   if (!uidA || !uidB || uidA === uidB) return false;
   const refAB = blockRef(db, uidA, uidB);
   const refBA = blockRef(db, uidB, uidA);
+  const roomRef = db.collection("chat_rooms").doc(buildDirectRoomId(uidA, uidB));
+  const matchRef = db
+    .collection("matches")
+    .doc(buildDeterministicMatchId(uidA, uidB));
   return db.runTransaction(async (transaction) => {
-    const [snapAB, snapBA] = await transaction.getAll(refAB, refBA);
+    const [snapAB, snapBA, room, match] = await transaction.getAll(
+      refAB,
+      refBA,
+      roomRef,
+      matchRef
+    );
     if (snapAB.exists && snapBA.exists) return false;
+    // An edge that exists in one direction is a block in force already
+    // (every check is mutual); completing it changes nothing for the pair.
+    if (!snapAB.exists && !snapBA.exists && (room.exists || match.exists)) {
+      return false;
+    }
     const createdAt = FieldValue.serverTimestamp();
     const edge = (from: string, to: string) => ({
       fromUserId: from,
@@ -377,9 +412,10 @@ async function blockPair(
 }
 
 /**
- * Matches the caller's hashes against the verified-phone index and blocks
- * every matched account in both directions. The result is for an aggregate
- * log line only; it must never reach the response.
+ * Matches the caller's numbers against the verified-phone index and blocks
+ * every matched account in both directions. `hashes` are keyed ids: every
+ * candidate id of every submitted number (one per key version). The result is
+ * for an aggregate log line only; it must never reach the response.
  */
 export async function matchAndBlockContactHashes(
   db: Firestore,
@@ -414,19 +450,24 @@ export async function matchAndBlockContactHashes(
 export async function blockContactOwnersOfVerifiedPhone(
   db: Firestore,
   verifiedUid: string,
-  phoneHash: string,
+  /** Every keyed id of the verified number (storedPhoneHashIdCandidates). */
+  phoneHashIds: readonly string[],
   now: Date = new Date()
 ): Promise<{ ownerCount: number }> {
-  const owners = await db
-    .collection(CONTACT_BLOCKED_HASH_INDEX_COLLECTION)
-    .doc(phoneHash)
-    .collection("owners")
-    .get();
-  for (const owner of owners.docs) {
-    if (owner.id === verifiedUid) continue;
-    await blockPair(db, owner.id, verifiedUid, now);
+  const ownerUids = new Set<string>();
+  for (const phoneHashId of new Set(phoneHashIds)) {
+    const owners = await db
+      .collection(CONTACT_BLOCKED_HASH_INDEX_COLLECTION)
+      .doc(phoneHashId)
+      .collection("owners")
+      .get();
+    for (const owner of owners.docs) ownerUids.add(owner.id);
   }
-  return { ownerCount: owners.size };
+  ownerUids.delete(verifiedUid);
+  for (const ownerUid of ownerUids) {
+    await blockPair(db, ownerUid, verifiedUid, now);
+  }
+  return { ownerCount: ownerUids.size };
 }
 
 export type ContactBlockSyncResponse = {
@@ -439,6 +480,8 @@ export type ContactBlockSyncResponse = {
 export type ContactBlockSyncDeps = {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
+  /** Test seam; the runtime reads PHONE_HASH_HMAC_KEY. */
+  phoneHashKeyring?: PhoneHashKeyring;
   /** Aggregate, identifier-free operational log. */
   onCompleted?: (summary: {
     acceptedHashCount: number;
@@ -466,17 +509,30 @@ export async function runContactBlockSync(
     acceptedHashCount: hashes.length,
     invalidHashCount: invalidCount,
   };
+  // FND-AUTHX-4: without the key nothing may be stored (an unkeyed hash is
+  // the phone number). The refusal does not depend on the numbers sent.
+  let keyring: PhoneHashKeyring;
+  try {
+    keyring = deps.phoneHashKeyring ?? readPhoneHashKeyring();
+  } catch (error) {
+    if (error instanceof PhoneHashConfigError) throw phoneHashUnavailableError();
+    throw error;
+  }
   await reserveContactSyncQuota(db, params.uid, hashes.length, now);
   if (hashes.length === 0) return response;
+  const storedIds = hashes.map((hash) => storedPhoneHashId(keyring, hash));
+  const lookupIds = [
+    ...new Set(hashes.flatMap((hash) => storedPhoneHashIdCandidates(keyring, hash))),
+  ];
 
   const floor = sleep(contactSyncResponseFloorMs(hashes.length));
   let newPairs = 0;
   try {
-    await storeContactHashes(db, params.uid, hashes);
+    await storeContactHashes(db, params.uid, storedIds);
     ({ newPairs } = await matchAndBlockContactHashes(
       db,
       params.uid,
-      hashes,
+      lookupIds,
       now
     ));
   } finally {

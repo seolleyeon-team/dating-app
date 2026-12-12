@@ -273,7 +273,7 @@ describe("matching rejects malformed zone values", () => {
     const pool = [...team("a", ["garbage"]), ...team("b", ["garbage"], "female")];
     assert.deepEqual(sharedCampusLifeZones(pool), []);
     assert.ok(
-      checkGroupConstraints(pool, DATE, false, 6, true).includes(
+      checkGroupConstraints(pool, DATE, false, 6).includes(
         "campusLifeZoneMissing"
       )
     );

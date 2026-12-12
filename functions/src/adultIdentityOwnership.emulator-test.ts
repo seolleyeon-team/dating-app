@@ -11,6 +11,8 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 
 import { getFirestore } from "firebase-admin/firestore";
@@ -416,4 +418,53 @@ test("A12 backfill: read-only audit, dry run writes nothing, apply is create-onl
   assert.deepEqual((await records.doc("u-two").get()).data(), two);
   const afterApply = await auditAdultIdentityOwnership(db);
   assert.deepEqual([afterApply.missing, afterApply.sharedIdentityKeys, afterApply.stale, afterApply.ok], [0, 1, 1, false]);
+});
+
+// FND-AUTHX-10: the claim must not run a QUERY inside its transaction. A
+// query takes a range lock on the whole `userPrivateVerifications`
+// collection, so verifications of UNRELATED people block one another and
+// run out of retries; reads by id do not.
+for (const n of [2, 10, 25]) {
+  test(`A13 [contention] ${n} unrelated accounts verify at once: every one succeeds`, async () => {
+    const uids = Array.from({ length: n }, () => fresh("a13"));
+    const people = uids.map(() => person());
+    const sessions = uids.map(() => fresh("iv"));
+    await Promise.all(uids.map((uid) => seedUser(uid)));
+    sessions.forEach((id, i) => verified(id, people[i]));
+    const started = Date.now();
+    const results = await Promise.allSettled(uids.map((uid, i) => verify(uid, sessions[i])));
+    const failed: Record<string, number> = {};
+    for (const result of results) {
+      if (result.status === "fulfilled") continue;
+      const failure = String((result.reason as { code?: unknown })?.code ?? "no-code");
+      failed[failure] = (failed[failure] ?? 0) + 1;
+    }
+    const ok = results.filter((result) => result.status === "fulfilled").length;
+    console.log(
+      `CONTENTION adult-verification distinct-identities n=${n} ok=${ok} failed=${JSON.stringify(failed)} ms=${Date.now() - started}`
+    );
+    assert.deepEqual(failed, {});
+    assert.equal(ok, n);
+    for (let i = 0; i < n; i += 1) {
+      assert.equal(await ownerOfKey("ci", sha(people[i].ci)), uids[i]);
+      assert.deepEqual(await ownersOf(uids[i]), expectedOwnerIds(people[i], sessions[i]));
+    }
+  });
+}
+
+test("A14 [FND-AUTHX-10] the claim's transaction reads documents by id only; the legacy lookup is the one query and runs outside it", () => {
+  const source = readFileSync(join(__dirname, "..", "src", "adultIdentityOwnership.ts"), "utf8");
+  const start = source.indexOf("export async function planAdultIdentityClaim(");
+  const end = source.indexOf("export type IncompleteAdultVerificationOutcome");
+  assert.ok(start > 0 && end > start);
+  const claim = source.slice(start, end);
+  assert.equal(/\.where\(/.test(claim), false, "no query in the claim itself");
+  assert.match(claim, /await findLegacyAdultIdentityHolderIds\(db, nextKeys, uid\)/);
+  assert.match(claim, /transaction\.getAll\(\.\.\.refs\)/);
+  const lookupStart = source.indexOf("async function findLegacyAdultIdentityHolderIds(");
+  const lookupEnd = source.indexOf("export type AdultIdentityClaim");
+  assert.ok(lookupStart > 0 && lookupEnd > lookupStart && lookupEnd < start);
+  const lookup = source.slice(lookupStart, lookupEnd);
+  assert.match(lookup, /\.where\(key\.recordField, "==", key\.recordValue\)/);
+  assert.equal(/transaction/i.test(lookup), false, "the lookup takes no transaction");
 });

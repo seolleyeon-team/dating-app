@@ -66,6 +66,7 @@ import {
   asStr,
   asStrArray,
   asTrimmedOrNull,
+  isBlindMeetingId,
   isDateKeyWithinWindow,
   isRecord,
   isValidDateKey,
@@ -86,7 +87,8 @@ function getData(request: { data?: unknown }): Record<string, unknown> {
 
 function requireMeetingId(data: Record<string, unknown>): string {
   const meetingId = asTrimmedOrNull(data.meetingId);
-  if (!meetingId) {
+  // FND-BLINDX-10: one document id, never a path.
+  if (!meetingId || !isBlindMeetingId(meetingId)) {
     throw new HttpsError("invalid-argument", "meetingId가 필요해요.");
   }
   return meetingId;
@@ -545,7 +547,6 @@ async function markBlindMeetingSafetyStampHandler(request: BlindMeetingRequest) 
     meetingId,
     userId: user.userId,
     phase,
-    verification: isRecord(data.verification) ? data.verification : null,
     proximity: data.proximity,
   });
   return { ok: true };

@@ -26,6 +26,7 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
 // index.ts performs initializeApp(); only import here.
 import { onInteractionCreated, onRecEventCreated } from "./index";
 import { buildDeterministicMatchId, buildDirectRoomId } from "./matchIdentity";
+import { ensureMutualMatch } from "./mutualMatchCreation";
 
 const db = getFirestore();
 let seq = 0;
@@ -313,4 +314,61 @@ test("L (AUD-26): a like across campus life zones, or with no zone on either sid
   assert.equal((await matchesBetween(sinchon, both)).length, 1);
   await like(songdo, both); await like(both, songdo);
   assert.equal((await matchesBetween(songdo, both)).length, 1);
+});
+
+test("M (AUD-26, final transaction): the creating transaction itself refuses a pair that stopped being eligible after the trigger's own check", async () => {
+  // The triggers check zone and account state BEFORE they call
+  // ensureMutualMatch. This drives the transaction directly, i.e. the state
+  // a trigger would hand over when a user document changed in between.
+  const call = (a: string, b: string) =>
+    ensureMutualMatch(db, {
+      userA: a,
+      userB: b,
+      matchType: "mutual_like",
+      dataPartition: "production",
+      reverseLikeSource: "interactions",
+      chatRoom: {
+        participantInfo: { [a]: { nickname: "a", avatarUrl: null }, [b]: { nickname: "b", avatarUrl: null } },
+        systemMessage: "hello",
+      },
+    });
+  const nothingWritten = async (a: string, b: string) => {
+    assert.equal((await matchesBetween(a, b)).length, 0);
+    assert.equal((await db.collection("chat_rooms").doc(buildDirectRoomId(a, b)).get()).exists, false);
+  };
+
+  // 1. The zone changed after both likes were written.
+  const moved = await pair();
+  await writeLike(moved.b, moved.a);
+  await db.collection("users").doc(moved.b).set({ onboarding: { campusLifeZones: ["songdo"] } }, { merge: true });
+  assert.equal((await call(moved.a, moved.b)).outcome, "pair_ineligible");
+  await nothingWritten(moved.a, moved.b);
+
+  // 2. One account was deleted in between.
+  const gone = await pair();
+  await writeLike(gone.b, gone.a);
+  await db.collection("users").doc(gone.b).delete();
+  assert.equal((await call(gone.a, gone.b)).outcome, "pair_ineligible");
+  await nothingWritten(gone.a, gone.b);
+
+  // 3. One account was sanctioned or withdrawn in between.
+  for (const restriction of [{ status: "banned" }, { status: "suspended" }, { status: "withdrawn" }]) {
+    const restricted = await pair();
+    await writeLike(restricted.b, restricted.a);
+    await db.collection("users").doc(restricted.a).set(restriction, { merge: true });
+    assert.equal((await call(restricted.a, restricted.b)).outcome, "pair_ineligible", JSON.stringify(restriction));
+    await nothingWritten(restricted.a, restricted.b);
+  }
+
+  // 4. Control: the same call on an eligible pair creates the match and room.
+  const fine = await pair();
+  await writeLike(fine.b, fine.a);
+  const created = await call(fine.a, fine.b);
+  assert.equal(created.outcome, "created");
+  assert.equal((await matchesBetween(fine.a, fine.b)).length, 1);
+
+  // 5. An existing match is not ended by this check: creation only.
+  await db.collection("users").doc(fine.b).set({ onboarding: { campusLifeZones: ["songdo"] } }, { merge: true });
+  assert.equal((await call(fine.a, fine.b)).outcome, "existing_active");
+  assert.equal((await matchesBetween(fine.a, fine.b)).length, 1);
 });

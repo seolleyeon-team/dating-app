@@ -24,7 +24,6 @@ test("index callables never use bare onCall without options", () => {
 
 test("auth and bootstrap callables pass through withAppCheck", () => {
   const required = [
-    "createFirebaseCustomToken",
     "recordTermsAcceptance",
     "verifyAdultIdentityAfterLogin",
     "createFriendInvite",
@@ -35,8 +34,6 @@ test("auth and bootstrap callables pass through withAppCheck", () => {
     "spinSeasonMeetingRoulette",
     "syncContactBlocks",
     "syncKakaoTalkFriendBlocks",
-    "backfillVerifiedPhoneHashIndex",
-    "purgeLegacyKakaoPhoneHashes",
   ];
 
   for (const name of required) {
@@ -103,9 +100,15 @@ test("snapshot callable carries the contract §4 timeout and memory options", ()
   );
 });
 
-test("legacy Kakao auth endpoints stay marked as required for old clients", () => {
+test("the legacy Kakao e-mail verification endpoints and the Kakao sign-in bridge are gone; no legacy marker is left", () => {
+  // FND-SAFE-4 / FND-AUTHX-11 (2026-12-12): sendStudentVerificationEmail and
+  // completeStudentEmailLink were removed with their markers. FND-MOD-12:
+  // the last one, createFirebaseCustomToken, is removed too.
   const markers = indexSrc.match(
     /LEGACY_KAKAO_AUTH_BACKEND_STILL_REQUIRED_FOR_OLD_CLIENTS/g
   );
-  assert.equal((markers ?? []).length, 3);
+  assert.equal((markers ?? []).length, 0);
+  assert.doesNotMatch(indexSrc, /export const createFirebaseCustomToken\b/);
+  assert.doesNotMatch(indexSrc, /export const sendStudentVerificationEmail\b/);
+  assert.doesNotMatch(indexSrc, /export const completeStudentEmailLink\b/);
 });

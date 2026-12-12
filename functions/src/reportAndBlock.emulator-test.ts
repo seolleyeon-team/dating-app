@@ -218,3 +218,36 @@ test("N9 [recovered] a suspended or banned account cannot report (stale ID token
   await seedUser(ok, { status: "active" });
   assert.ok((await report(ok, { reportedUserId: b, reason: "x" })).reportId);
 });
+
+test("N10 [G11] the reporter's edge is the only owner-visible one; a counter-report does not rewrite the edge its owner can read", async () => {
+  const a = fresh("a"), b = fresh("b");
+  await seedUser(a);
+  await seedUser(b);
+  const edge = (owner: string, target: string) => db.collection("blocks").doc(owner).collection("targets").doc(target);
+  const visibleTo = async (owner: string) =>
+    (await db.collection("blocks").doc(owner).collection("targets").where("ownerVisible", "==", true).get()).docs.map((doc) => doc.id);
+
+  await report(a, { reportedUserId: b, reason: "harassment" });
+  const forward = (await edge(a, b).get()).data() ?? {};
+  const reverse = (await edge(b, a).get()).data() ?? {};
+  assert.equal(forward.ownerVisible, true);
+  assert.equal(forward.source, "report");
+  assert.equal(reverse.source, "report_mutual");
+  assert.equal("ownerVisible" in reverse, false, "the reported user cannot read the edge that a report created");
+  assert.deepEqual(await visibleTo(a), [b]);
+  assert.deepEqual(await visibleTo(b), []);
+
+  // b reports a back: b's own edge becomes b's choice (visible to b) …
+  await report(b, { reportedUserId: a, reason: "spam" });
+  const bOwn = (await edge(b, a).get()).data() ?? {};
+  assert.equal(bOwn.ownerVisible, true);
+  assert.equal(bOwn.source, "report");
+  assert.deepEqual(await visibleTo(b), [a]);
+  // … and a's readable edge is NOT rewritten: neither its source nor its time
+  // tells a that b reported them.
+  const aOwn = (await edge(a, b).get()).data() ?? {};
+  assert.equal(aOwn.source, "report");
+  assert.equal(aOwn.ownerVisible, true);
+  assert.equal((aOwn.createdAt as Timestamp).toMillis(), (forward.createdAt as Timestamp).toMillis());
+  assert.deepEqual(await visibleTo(a), [b]);
+});

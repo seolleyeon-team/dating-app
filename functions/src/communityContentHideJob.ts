@@ -44,8 +44,45 @@
  *
  * The job is driven by the decision request itself (bounded time), by a
  * repeated decision on the same report, and by the moderation schedule.
+ *
+ * 2026-12-12 (FND-MOD-3 / FND-MOD-4) — what is hidden, and why, is recorded:
+ *   scope "reported_content"  the ONE post / comment a Bamboo report was about,
+ *                             hidden because that content itself violates
+ *                             (basisKind "content_violation"). Hidden inside
+ *                             the decision's transaction; the job is created
+ *                             already "done".
+ *   scope "all_content"       everything the account wrote, hidden only when
+ *                             the operator records a concrete safety need
+ *                             (basisKind "safety_need", a code of
+ *                             CONTENT_SAFETY_NEED_CODES). A sanction alone no
+ *                             longer hides anything.
+ * Lifting a sanction never un-hides content. A restore is an operator
+ * decision of its own (`decideCommunityHiddenContent`); a job whose sanction
+ * was overturned waits for that decision (`contentReview: "pending"`, kept by
+ * the retention run). One document can be hidden on several bases: every job
+ * records an item for it (`alreadyHidden` when another job hid it first) and a
+ * restore leaves a document hidden while another job of the same author
+ * still holds it. The job does not need its report (the report is destroyed
+ * at closure): it is addressed by its sanction.
+ *
+ * 2026-12-12 (FND-MOD-1) — what an open comment stream can still receive
+ * after its post was hidden. Rules refuse every NEW get / list / like under a
+ * post that is not visible, and createCommunityComment refuses a new comment
+ * there, so nothing new is ever written under a hidden post except by this
+ * job (scope "all_content": the comments of the sanctioned account). A
+ * listener attached before the hide is not re-evaluated by the rules and
+ * would see those comments leave the thread — in the thread of the account's
+ * OWN post that marks them as written by the post's author. Therefore a
+ * comment under a post this job holds hidden is recorded
+ * (`underHeldPost: true`) but not rewritten; it is unreadable through its
+ * post and becomes readable again with it. `hiddenComments` counts rewritten
+ * comments only. Not solved here (inherent to hiding in place, FND-HIDE-5):
+ * a listener on ANOTHER, visible thread sees the account's comments leave it.
  */
-import { FieldPath, FieldValue, type DocumentReference, type Firestore, type Query } from "firebase-admin/firestore";
+import {
+  FieldPath, FieldValue,
+  type DocumentReference, type DocumentSnapshot, type Firestore, type Query, type Transaction,
+} from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 
 export const CONTENT_HIDE_JOB_COLLECTION = "moderation_content_hide_jobs";
@@ -93,15 +130,34 @@ export function contentHideJobId(sanctionId: string): string {
   return `hide_${sanctionId}`;
 }
 
+export type ContentHideScope = "reported_content" | "all_content";
+export type ContentHideBasisKind = "content_violation" | "safety_need";
+/** The concrete safety need an operator records to hide ALL content of an account. */
+export const CONTENT_SAFETY_NEED_CODES = [
+  "ongoing_harassment", "coordinated_abuse", "personal_data_exposure", "threat_of_harm", "spam_flood",
+] as const;
+/** Why hidden content is brought back / stays hidden after its sanction was overturned. */
+export const CONTENT_RESTORE_BASIS_CODES = [
+  "sanction_overturned", "content_not_violating", "operator_error", "safety_need_ended",
+] as const;
+export const CONTENT_KEEP_HIDDEN_BASIS_CODES = ["content_violates_policy", "safety_need_continues"] as const;
+
 /** The job document the sanction transaction creates. */
 export function newContentHideJob(params: {
   userId: string;
   dataPartition: ContentHidePartition;
   reportId: string;
   sanctionId: string;
+  scope?: ContentHideScope;
+  basisKind?: ContentHideBasisKind;
+  /** content_violation: the sanction's category code; safety_need: a CONTENT_SAFETY_NEED_CODES code. */
+  basisCode?: string;
 }): Record<string, unknown> {
   return {
     ...params,
+    scope: params.scope ?? "all_content",
+    basisKind: params.basisKind ?? "safety_need",
+    basisCode: params.basisCode ?? "unspecified",
     status: "pending",
     phase: PHASES[0],
     cursor: null,
@@ -131,6 +187,57 @@ function view(jobId: string, data: Record<string, unknown>): ContentHideJobView 
 type Target = { ref: DocumentReference; kind: "post" | "comment" };
 
 export const CONTENT_HIDE_ITEM_COLLECTION = "items";
+
+/** Path of the Bamboo post / comment a report is about; null when the report does not name one. */
+export function reportedContentPath(report: {
+  dataPartition: ContentHidePartition; contentType: unknown; contentId: unknown; parentContentId: unknown;
+}): string | null {
+  const posts = roots(report.dataPartition).posts;
+  const contentId = text(report.contentId);
+  if (!SAFE_ID.test(contentId)) return null;
+  if (report.contentType === "bamboo_post") return `${posts}/${contentId}`;
+  const postId = text(report.parentContentId);
+  if (report.contentType !== "bamboo_comment" || !SAFE_ID.test(postId)) return null;
+  return `${posts}/${postId}/comments/${contentId}`;
+}
+
+/**
+ * Scope "reported_content": hides the one reported document inside the
+ * caller's transaction (write only — `content` and `job` were read by it) and
+ * creates the job, already finished, with its item record. Idempotent: an
+ * existing job is left alone.
+ */
+export function hideReportedContentInTransaction(
+  transaction: Transaction,
+  jobRef: DocumentReference,
+  job: DocumentSnapshot,
+  content: DocumentSnapshot,
+  params: Parameters<typeof newContentHideJob>[0],
+): { hiddenPosts: number; hiddenComments: number } {
+  const kind: Target["kind"] = content.ref.path.includes("/comments/") ? "comment" : "post";
+  const alreadyHidden = content.exists && content.get("moderationHidden") === true;
+  const hides = content.exists && !alreadyHidden;
+  const counts = { hiddenPosts: hides && kind === "post" ? 1 : 0, hiddenComments: hides && kind === "comment" ? 1 : 0 };
+  if (job.exists) return { hiddenPosts: count(job.get("hiddenPosts")), hiddenComments: count(job.get("hiddenComments")) };
+  // FND-MOD2-2: no time and no report reference on the public document.
+  if (hides) transaction.update(content.ref, { isDeleted: true, moderationHidden: true });
+  transaction.create(jobRef, {
+    ...newContentHideJob({ ...params, scope: "reported_content", basisKind: "content_violation" }),
+    targetPath: content.ref.path,
+    status: "done", phase: null, ...counts, pages: 1,
+    completedAt: FieldValue.serverTimestamp(),
+  });
+  if (content.exists) {
+    transaction.set(jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION).doc(contentHideItemId(content.ref.path)), {
+      path: content.ref.path, kind,
+      wasDeleted: alreadyHidden ? null : content.get("isDeleted") === true,
+      ...(alreadyHidden ? { alreadyHidden: true } : {}),
+      hiddenAt: FieldValue.serverTimestamp(),
+      restoredAt: null,
+    });
+  }
+  return counts;
+}
 
 /**
  * Id of the per-document record: the document's path with "/" replaced, so a
@@ -226,10 +333,16 @@ export async function runCommunityContentHideJob(
     const finishing = page.exhausted && nextPhase === null;
     const reportRef = finishing && SAFE_ID.test(reportId) ? firestore.collection("reports").doc(reportId) : null;
     await options.beforePage?.(pageIndex);
+    // FND-MOD-1: this job's own records of the posts the page's comments sit
+    // under (see `underHeldPost` below). Read by id in the page transaction.
+    const parentItemRefs = [...new Set(page.targets.flatMap((target) => {
+      const post = target.kind === "comment" ? target.ref.parent.parent : null;
+      return post ? [post.path] : [];
+    }))].map((path) => jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION).doc(contentHideItemId(path)));
     await firestore.runTransaction(async (transaction) => {
       // One read RPC for the checkpoint, the report and the page (AUD-17).
       const read = await transaction.getAll(
-        jobRef, ...(reportRef ? [reportRef] : []), ...page.targets.map((target) => target.ref),
+        jobRef, ...(reportRef ? [reportRef] : []), ...page.targets.map((target) => target.ref), ...parentItemRefs,
       );
       const current = read[0];
       // Another runner applied this page (or finished the job): reload.
@@ -237,16 +350,51 @@ export async function runCommunityContentHideJob(
         !current.exists || current.get("status") === "done" ||
         text(current.get("phase")) !== phase || (text(current.get("cursor")) || null) !== cursor
       ) return;
-      const documents = read.slice(reportRef ? 2 : 1);
+      const first = reportRef ? 2 : 1;
+      const documents = read.slice(first, first + page.targets.length);
+      // Posts this job itself holds hidden (hidden by an earlier page, or
+      // recorded as already hidden): item ids of `items/{post path}`.
+      const heldPostItems = new Set(read.slice(first + page.targets.length)
+        .filter((item) => item.exists && item.get("restoredAt") == null)
+        .map((item) => item.id));
       let hiddenPosts = count(current.get("hiddenPosts"));
       let hiddenComments = count(current.get("hiddenComments"));
       documents.forEach((document, index) => {
         // A mapping can outlive its document: never create a stub. A hidden
-        // document is left exactly as the first job wrote it.
-        if (!document.exists || document.get("moderationHidden") === true) return;
+        // document is left exactly as the first job wrote it; this job only
+        // records that it holds the document too (a restore of the other job
+        // must not un-hide it).
+        if (!document.exists) return;
+        const itemRef = jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION).doc(contentHideItemId(document.ref.path));
+        if (document.get("moderationHidden") === true) {
+          transaction.set(itemRef, {
+            path: document.ref.path, kind: page.targets[index].kind,
+            wasDeleted: null, alreadyHidden: true,
+            hiddenAt: FieldValue.serverTimestamp(), restoredAt: null,
+          }, { merge: true });
+          return;
+        }
+        // FND-MOD-1: a comment under a post that THIS job holds hidden is
+        // not rewritten. The security rules already refuse every read of a
+        // comment whose post is not visible, so the write would add no
+        // protection — but it would be delivered to a comment listener that
+        // was attached before the post was hidden (rules are not re-evaluated
+        // for an open stream), and the comments that vanish from the thread
+        // at that moment are exactly the ones the post's author wrote: an
+        // authorship link (P0-3). The record keeps the hold, so the comment
+        // shares the fate of its post: readable again only when the post is.
+        const parentPost = page.targets[index].kind === "comment" ? document.ref.parent.parent : null;
+        if (parentPost && heldPostItems.has(contentHideItemId(parentPost.path))) {
+          transaction.set(itemRef, {
+            path: document.ref.path, kind: "comment",
+            wasDeleted: document.get("isDeleted") === true, underHeldPost: true,
+            hiddenAt: FieldValue.serverTimestamp(), restoredAt: null,
+          }, { merge: true });
+          return;
+        }
         // FND-MOD2-2: no time and no report reference on the public document.
         transaction.update(document.ref, { isDeleted: true, moderationHidden: true });
-        transaction.set(jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION).doc(contentHideItemId(document.ref.path)), {
+        transaction.set(itemRef, {
           path: document.ref.path,
           kind: page.targets[index].kind,
           // What a restore must give back: a document its author had already
@@ -278,7 +426,14 @@ export async function runCommunityContentHideJob(
   }
 }
 
-export type ContentRestoreView = { jobId: string; complete: boolean; restored: number };
+export type ContentRestoreView = {
+  jobId: string;
+  complete: boolean;
+  /** Documents that are readable again. */
+  restored: number;
+  /** Documents this job let go of that stay hidden on another job's basis. */
+  stillHeldByOtherBasis: number;
+};
 
 /**
  * Reverses one finished hide job: every document the job hid (and only
@@ -287,51 +442,114 @@ export type ContentRestoreView = { jobId: string; complete: boolean; restored: n
  * re-reads the item records and the documents, so a retry or a second
  * runner changes nothing twice. A document that is gone, or that is no
  * longer hidden, is skipped. The public documents again receive no time.
+ *
+ * Other bases: a document that another unfinished-or-finished job of the same
+ * author still holds (an item record without `restoredAt`) stays hidden; this
+ * job only releases its own hold and hands the document's prior state to the
+ * job that keeps it. A document whose prior state is not known (it was
+ * already hidden when this job recorded it, and the first job's record is
+ * gone) comes back as deleted, never as visible.
  */
 export async function restoreCommunityContentHiddenByJob(
   firestore: Firestore,
   jobId: string,
   options: { pageSize?: number; budgetMs?: number } = {},
 ): Promise<ContentRestoreView> {
-  const pageSize = Math.min(Math.max(options.pageSize ?? MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE);
+  const pageSize = Math.min(Math.max(options.pageSize ?? MAX_PAGE_SIZE, 1), 100);
   const budgetMs = options.budgetMs ?? DEFAULT_INLINE_BUDGET_MS;
   const startedAt = Date.now();
-  const jobRef = firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(jobId);
+  const jobs = firestore.collection(CONTENT_HIDE_JOB_COLLECTION);
+  const jobRef = jobs.doc(jobId);
   const job = await jobRef.get();
   if (!job.exists) throw new Error("content_hide_job_missing");
   // A job that is still hiding would race the restore page by page.
   if (job.get("status") !== "done") throw new Error("content_hide_job_not_finished");
+  // The other jobs of the same author (query outside the transaction; their
+  // item records are read by id inside it).
+  const userId = text(job.get("userId"));
+  const others = SAFE_ID.test(userId)
+    ? (await jobs.where("userId", "==", userId).limit(50).get()).docs
+        .filter((other) => other.id !== jobId)
+        .map((other) => other.ref)
+    : [];
   let restored = 0;
+  let stillHeldByOtherBasis = 0;
   for (;;) {
-    if (Date.now() - startedAt >= budgetMs) return { jobId, complete: false, restored };
+    if (Date.now() - startedAt >= budgetMs) return { jobId, complete: false, restored, stillHeldByOtherBasis };
     // Query outside the transaction; the records are re-read by id inside it.
     const page = await jobRef.collection(CONTENT_HIDE_ITEM_COLLECTION)
       .where("restoredAt", "==", null).limit(pageSize).get();
     const pending = page.docs.filter((item) => SAFE_PATH.test(text(item.get("path"))));
     if (pending.length === 0) {
       await jobRef.update({ contentRestoredAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
-      return { jobId, complete: true, restored };
+      return { jobId, complete: true, restored, stillHeldByOtherBasis };
     }
-    restored += await firestore.runTransaction(async (transaction) => {
+    const counts = await firestore.runTransaction(async (transaction) => {
       const targets = pending.map((item) => firestore.doc(text(item.get("path"))));
-      const read = await transaction.getAll(...pending.map((item) => item.ref), ...targets);
-      let count = 0;
+      const otherItems = pending.flatMap((item) =>
+        others.map((other) => other.collection(CONTENT_HIDE_ITEM_COLLECTION).doc(item.id)));
+      const read = await transaction.getAll(...pending.map((item) => item.ref), ...targets, ...otherItems);
+      const local = { restored: 0, held: 0 };
       pending.forEach((_, index) => {
         const item = read[index];
         const document = read[pending.length + index];
         if (!item.exists || item.get("restoredAt") != null) return;
+        const holders = read
+          .slice(2 * pending.length + index * others.length, 2 * pending.length + (index + 1) * others.length)
+          .filter((other) => other.exists && other.get("restoredAt") == null);
+        if (holders.length > 0) {
+          // Still hidden on another basis. The job that keeps it learns the
+          // prior state this job recorded.
+          if (item.get("alreadyHidden") !== true) {
+            const heir = holders.find((other) => other.get("alreadyHidden") === true);
+            if (heir) {
+              transaction.update(heir.ref, { wasDeleted: item.get("wasDeleted") === true, alreadyHidden: FieldValue.delete() });
+            }
+          }
+          transaction.update(item.ref, { restoredAt: FieldValue.serverTimestamp(), releasedToOtherBasis: true });
+          local.held += 1;
+          return;
+        }
         if (document.exists && document.get("moderationHidden") === true) {
-          transaction.update(document.ref, {
-            isDeleted: item.get("wasDeleted") === true,
-            moderationHidden: FieldValue.delete(),
-          });
-          count += 1;
+          // Unknown prior state: deleted (a document its author had removed
+          // must never come back).
+          const wasDeleted = item.get("alreadyHidden") === true || item.get("wasDeleted") === true;
+          transaction.update(document.ref, { isDeleted: wasDeleted, moderationHidden: FieldValue.delete() });
+          if (!wasDeleted) local.restored += 1;
         }
         transaction.update(item.ref, { restoredAt: FieldValue.serverTimestamp() });
       });
-      return count;
+      return local;
     });
+    restored += counts.restored;
+    stillHeldByOtherBasis += counts.held;
   }
+}
+
+/** What the console shows about one hide record (server-only fields; never a client response of a user). */
+export function contentHideRecordView(jobId: string, data: Record<string, unknown>) {
+  const ms = (value: unknown) =>
+    value && typeof (value as { toMillis?: unknown }).toMillis === "function" ? (value as { toMillis: () => number }).toMillis() : null;
+  return {
+    hideJobId: jobId,
+    sanctionId: text(data.sanctionId) || null,
+    authorId: text(data.userId) || null,
+    dataPartition: data.dataPartition === "play_review" ? "play_review" : "production",
+    scope: data.scope === "reported_content" ? "reported_content" : "all_content",
+    basisKind: text(data.basisKind) || null,
+    basisCode: text(data.basisCode) || null,
+    targetPath: text(data.targetPath) || null,
+    status: text(data.status) || "pending",
+    hiddenPosts: count(data.hiddenPosts),
+    hiddenComments: count(data.hiddenComments),
+    createdAt: ms(data.createdAt),
+    completedAt: ms(data.completedAt),
+    // "pending": the sanction was overturned and an operator has to decide.
+    contentReview: text(data.contentReview) || null,
+    contentReviewBasisCode: text(data.contentReviewBasisCode) || null,
+    contentRestoredAt: ms(data.contentRestoredAt),
+    legalHold: data.legalHold === true,
+  };
 }
 
 /** `runCommunityContentHideJob` for a request path: a failure is logged, never thrown. */

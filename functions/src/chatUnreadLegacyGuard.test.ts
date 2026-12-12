@@ -62,15 +62,27 @@ test("the accounting module carries no legacy readBy rule", () => {
   assert.equal(/\breadBy\b/.test(codeLines(source).join("\n")), false);
 });
 
-test("the rules carry no general per-message receipt branch; only the NEW-18 transitional own-uid tolerance", () => {
+test("NEW-18 retired: the rules carry no per-message receipt branch at all and refuse readBy on create", () => {
   const rules = readFileSync(join(__dirname, "..", "..", "firestore.rules"), "utf8");
   assert.equal(rules.includes("onlyMessageReadReceiptUpdate"), false);
   assert.equal(rules.includes("request.resource.data.readBy is list"), false);
-  // Transitional tolerance for installed old builds: must stay narrow
-  // (exactly [own uid]) and must carry its retirement marker.
-  assert.equal(rules.includes("function legacyReadByOnCreateTolerated()"), true);
-  assert.equal(rules.includes("function legacyOwnReceiptAppend()"), true);
-  assert.equal((rules.match(/request\.resource\.data\.readBy == \[request\.auth\.uid\]/g) ?? []).length, 2);
-  assert.equal(rules.includes("before.get('readBy', []).concat([request.auth.uid])"), true);
-  assert.ok(rules.includes("NEW-18"), "the transitional rule must name its retirement item");
+  // The transitional tolerance for installed old builds (exactly [own uid] on
+  // create, "append my uid" on update) is gone: the owner decided on
+  // 2026-12-12 that no old client is supported.
+  assert.equal(rules.includes("legacyReadByOnCreateTolerated"), false);
+  assert.equal(rules.includes("legacyOwnReceiptAppend"), false);
+  assert.equal(/request\.resource\.data\.readBy\b/.test(rules), false);
+  assert.equal(/before\.get\('readBy'/.test(rules), false);
+  // A message that carries the field in any shape is refused on create.
+  assert.match(
+    rules,
+    /!request\.resource\.data\.keys\(\)\.hasAny\(\[[^\]]*'readBy'[^\]]*\]\)/
+  );
+  // Outside comments, that refusal list is the only place the field is named:
+  // no rule can let a client write or change it on an existing message.
+  const code = rules
+    .replace(/^\s*\/\/.*$/gm, "")
+    .replace(/!request\.resource\.data\.keys\(\)\.hasAny\(\[[^\]]*'readBy'[^\]]*\]\)/g, "");
+  assert.equal(/\breadBy\b/.test(code), false);
+  assert.ok(rules.includes("NEW-18"), "the refusal must name the item that retired the field");
 });

@@ -29,14 +29,13 @@ import * as logger from "firebase-functions/logger";
 import { isRestrictedAccountData, requireActiveAccount } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
 import {
-  SAFETY_STAMP_LEGACY_CLIENT_POLICY,
   blindSeatRefs,
-  decideLegacySubmission,
   evaluateProximityEvidence,
   proximityStateRef,
   readProximityClaim,
   readProximitySecret,
   resolveSafetyStampSides,
+  roomIdForLog,
   seatStatusOf,
   sidesSourceRef,
 } from "./safetyStampProximity";
@@ -309,6 +308,24 @@ function safetyStampProximityError(reason: SafetyStampProximityRefusal): HttpsEr
   return new HttpsError("failed-precondition", message, { reason });
 }
 
+/**
+ * What is kept about one participant's stamp, next to the stamp lists
+ * (promise document + room mirror — both readable by every participant).
+ * Server-built only; the request's `verification` blob of older builds is
+ * neither read nor stored.
+ */
+export function buildSafetyStampVerificationRecord(params: {
+  uid: string;
+  proximityEvidence: string;
+  nowMs: number;
+}): { verifierUserId: string; proximityEvidence: string; verifiedAtMs: number } {
+  return {
+    verifierUserId: params.uid,
+    proximityEvidence: params.proximityEvidence,
+    verifiedAtMs: params.nowMs,
+  };
+}
+
 export type SafetyStampResult = {
   ok: true;
   /** 이미 찍혀 있어 side effect 없이 끝난 경우. */
@@ -338,11 +355,11 @@ export const submitSafetyStamp = onCall(
     const roomId = asTrimmed(data.roomId);
     const promiseId = asTrimmed(data.promiseId);
     const phase = normalizeSafetyStampPhase(data.phase);
-    // 근접 검증 결과는 단말이 만든 불투명한 기록이다. 서버는 재현할 수 없으므로
-    // 내용을 신뢰하지 않고, 호출자 본인 키 아래에만 그대로 보관한다.
-    const verification = isRecord(data.verification) ? data.verification : null;
-    // The advertisement the caller says it observed. This — not the blob
-    // above — is what the server checks (safetyStampProximity.ts).
+    // The advertisement the caller says it observed: the only client input
+    // the server checks (safetyStampProximity.ts). Nothing else the device
+    // reports about the check (signal strength, location, its own clock) is
+    // read or stored: the promise document and the room mirror are readable
+    // by every participant of the room (FND-BLINDX-12).
     const proximityClaim = readProximityClaim(data.proximity);
 
     if (!isSingleDocumentId(roomId) || !isSingleDocumentId(promiseId) || phase == null) {
@@ -473,7 +490,7 @@ export const submitSafetyStamp = onCall(
       const safetyStamp = carryOver ? storedStamp : {};
       if (!carryOver) {
         logger.info("safety stamps reset: promise was rescheduled", {
-          roomId,
+          room: roomIdForLog(roomId),
           promiseId,
         });
       }
@@ -515,7 +532,7 @@ export const submitSafetyStamp = onCall(
       });
       if (!window.ok) {
         logger.info("safety stamp refused: outside server time window", {
-          roomId,
+          room: roomIdForLog(roomId),
           promiseId,
           phase,
           reason: window.reason,
@@ -556,7 +573,7 @@ export const submitSafetyStamp = onCall(
       });
       if (!sides.ok) {
         logger.info("safety stamp refused: sides unavailable", {
-          roomId,
+          room: roomIdForLog(roomId),
           promiseId,
           reason: sides.reason,
         });
@@ -564,21 +581,14 @@ export const submitSafetyStamp = onCall(
       }
       let proximityEvidence: string;
       if (proximityClaim == null) {
-        // A client built before the evidence contract (or one that observed
-        // nothing it can prove).
-        const legacy = decideLegacySubmission({
-          policy: SAFETY_STAMP_LEGACY_CLIENT_POLICY,
-          mode: sides.mode,
+        // One contract (owner decision, 2026-12-12): a new stamp without
+        // evidence the server can check is refused, in every kind of room.
+        logger.info("safety stamp refused: no proximity evidence", {
+          room: roomIdForLog(roomId),
+          promiseId,
+          phase,
         });
-        if (legacy === "refuse") {
-          logger.info("safety stamp refused: no proximity evidence", {
-            roomId,
-            promiseId,
-            phase,
-          });
-          throw safetyStampProximityError("proximity_evidence_required");
-        }
-        proximityEvidence = "legacy_client_unverified";
+        throw safetyStampProximityError("proximity_evidence_required");
       } else {
         const proximityState = proximitySnap.exists
           ? (proximitySnap.data() as Record<string, unknown>)
@@ -601,7 +611,7 @@ export const submitSafetyStamp = onCall(
               });
         if (!decision.ok) {
           logger.info("safety stamp refused: proximity evidence", {
-            roomId,
+            room: roomIdForLog(roomId),
             promiseId,
             phase,
             reason: decision.reason,
@@ -618,7 +628,7 @@ export const submitSafetyStamp = onCall(
           isRestrictedAccountData(counterpartSnap.data() as Record<string, unknown>)
         ) {
           logger.info("safety stamp refused: counterpart account not eligible", {
-            roomId,
+            room: roomIdForLog(roomId),
             promiseId,
             phase,
           });
@@ -646,15 +656,14 @@ export const submitSafetyStamp = onCall(
           ? { ...(nextSafetyStamp[recordKey] as Record<string, unknown>) }
           : {};
         // 본인 키만 쓴다. 다른 참가자의 검증 기록은 건드리지 않는다.
-        // blob 안의 verifierUserId 는 클라이언트가 채운 값이므로,
-        // 귀속이 어긋나지 않도록 서버가 인증된 uid 로 덮어쓴다.
-        // proximityEvidence is the SERVER's verdict on the evidence (which
-        // kind was accepted); a value the client put there is overwritten.
-        existing[uid] = {
-          ...(verification ?? {}),
-          verifierUserId: uid,
+        // The record is built by the server alone: the authenticated uid,
+        // the SERVER's verdict on the evidence (which kind was accepted) and
+        // the server clock. No client-supplied field is copied.
+        existing[uid] = buildSafetyStampVerificationRecord({
+          uid,
           proximityEvidence,
-        };
+          nowMs: Date.now(),
+        });
         nextSafetyStamp[recordKey] = existing;
       }
       // legacy 배열은 meetupStampedUserIds 로 흡수됐으므로 남기지 않는다.
@@ -754,7 +763,7 @@ export const submitSafetyStamp = onCall(
       tx.update(roomRef, roomPatch);
 
       logger.info("safety stamp recorded", {
-        roomId,
+        room: roomIdForLog(roomId),
         promiseId,
         phase,
         phaseCompleted,

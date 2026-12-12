@@ -8,6 +8,7 @@ import * as logger from "firebase-functions/logger";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 
 import { SCHEDULER_CHECKPOINT_COLLECTION } from "./goodbyeAutoCompleteSweep";
+import { runPrimaryAuthRequestPurgeStep } from "./primaryEmailAuthRequestPurge";
 
 export const EMAIL_LINK_TOKEN_PURGE_CHECKPOINT_ID = "purgeExpiredEmailLinkTokens";
 
@@ -166,9 +167,20 @@ export function createPurgeExpiredEmailLinkTokensSchedule(firestore: Firestore) 
       cpu: "gcf_gen1",
       concurrency: 1,
       maxInstances: 1,
-      timeoutSeconds: 300,
+      timeoutSeconds: 540,
     },
     async () => {
+      // FND-AUTHX-7: the reservation and rate documents of a sign-in mail
+      // request are purged in the same run. The two steps do not depend on
+      // each other: a failure of one is logged (type only) and the other
+      // still runs; the next night repeats both.
+      try {
+        await runPrimaryAuthRequestPurgeStep(firestore);
+      } catch (error) {
+        logger.error("purgeExpiredPrimaryAuthRequests failed", {
+          errorType: error instanceof Error ? error.name : typeof error,
+        });
+      }
       const result = await purgeExpiredEmailLinkTokens(firestore, { limit: 500 });
       logger.info("purgeExpiredEmailLinkTokens completed", result);
     }

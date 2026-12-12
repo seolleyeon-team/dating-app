@@ -294,7 +294,9 @@ describe("B-12 submitSafetyStamp reads no client-supplied time", () => {
     // Request fields the handler reads: ids, the phase, the opaque blob and
     // the observed advertisement (checked by safetyStampProximity.ts).
     const requestFields = [...body.matchAll(/\bdata\.([A-Za-z]+)/g)].map((m) => m[1]).sort();
-    assert.deepEqual([...new Set(requestFields)], ["phase", "promiseId", "proximity", "roomId", "verification"]);
+    // FND-BLINDX-12: the request's `verification` blob (device clock, signal
+    // strength, location) is not read any more.
+    assert.deepEqual([...new Set(requestFields)], ["phase", "promiseId", "proximity", "roomId"]);
     // No team id, side or counterpart uid is ever taken from the request.
     assert.equal(/data\.(team|side|counterpart|partner)/i.test(body), false);
   });

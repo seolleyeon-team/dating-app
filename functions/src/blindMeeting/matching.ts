@@ -745,12 +745,7 @@ export function checkGroupConstraints(
   members: Candidate[],
   dateKey: string,
   alcoholFreeGroup: boolean,
-  expectedSize?: number,
-  /**
-   * 생활권 hard filter 의 rollout activation.
-   * false 면 생활권 조건만 비활성이고 나머지 조건은 전부 유지된다.
-   */
-  campusLifeZoneEnforced: boolean = true
+  expectedSize?: number
 ): ConstraintViolation[] {
   const violations = new Set<ConstraintViolation>();
   if (expectedSize !== undefined && members.length !== expectedSize) {
@@ -778,7 +773,10 @@ export function checkGroupConstraints(
   // 생활권은 날짜와 달리 per-candidate proxy가 없는 진짜 그룹 속성이라
   // (개인은 여러 생활권을 가질 수 있다) 여기서 교집합을 직접 확인한다.
   // 실제로 함께 만나려면 전원이 최소 하나의 공통 생활권을 가져야 한다.
-  if (campusLifeZoneEnforced && members.length > 0) {
+  // Owner decision (2026-12-12): unconditional. There is no parameter, flag
+  // or config value that turns this off — a member without a valid zone, or a
+  // group without a common zone, is never matched.
+  if (members.length > 0) {
     if (hasMissingCampusLifeZone(members)) {
       violations.add("campusLifeZoneMissing");
     } else if (sharedCampusLifeZones(members).length === 0) {
@@ -813,17 +811,11 @@ export function isGroupAllowed(
   members: Candidate[],
   dateKey: string,
   alcoholFreeGroup: boolean,
-  expectedSize?: number,
-  campusLifeZoneEnforced: boolean = true
+  expectedSize?: number
 ): boolean {
   return (
-    checkGroupConstraints(
-      members,
-      dateKey,
-      alcoholFreeGroup,
-      expectedSize,
-      campusLifeZoneEnforced
-    ).length === 0
+    checkGroupConstraints(members, dateKey, alcoholFreeGroup, expectedSize)
+      .length === 0
   );
 }
 
@@ -943,8 +935,7 @@ export function buildTeamProposals(
   pool: Candidate[],
   dateKey: string,
   alcoholFree: boolean,
-  config: MatchingConfig = CURRENT_MATCHING_CONFIG,
-  campusLifeZoneEnforced: boolean = true
+  config: MatchingConfig = CURRENT_MATCHING_CONFIG
 ): TeamProposal[] {
   const eligible = eligiblePool(pool, dateKey, alcoholFree);
   if (eligible.length < BLIND_MEETING_TEAM_SIZE) return [];
@@ -959,8 +950,7 @@ export function buildTeamProposals(
         effectiveTrio,
         dateKey,
         alcoholFree,
-        BLIND_MEETING_TEAM_SIZE,
-        campusLifeZoneEnforced
+        BLIND_MEETING_TEAM_SIZE
       )
     ) {
       return;
@@ -1024,16 +1014,9 @@ export function bestGroup(
   pool: Candidate[],
   dateKey: string,
   alcoholFree: boolean,
-  config: MatchingConfig = CURRENT_MATCHING_CONFIG,
-  campusLifeZoneEnforced: boolean = true
+  config: MatchingConfig = CURRENT_MATCHING_CONFIG
 ): GroupProposal | null {
-  const teams = buildTeamProposals(
-    pool,
-    dateKey,
-    alcoholFree,
-    config,
-    campusLifeZoneEnforced
-  );
+  const teams = buildTeamProposals(pool, dateKey, alcoholFree, config);
   if (teams.length < 2) return null;
 
   // 두 팀은 반드시 서로 다른 성별이다. 성별별로 상위 팀을 따로 추려서
@@ -1064,10 +1047,7 @@ export function bestGroup(
       const members = [...left.members, ...right.members];
       // 비싼 6인 점수 계산 전에 생활권부터 거른다.
       // (isGroupAllowed 도 같은 조건을 강제하지만 O(36) pair loop보다 싸다)
-      if (
-        campusLifeZoneEnforced &&
-        sharedCampusLifeZones(members).length === 0
-      ) {
+      if (sharedCampusLifeZones(members).length === 0) {
         continue;
       }
       if (
@@ -1075,8 +1055,7 @@ export function bestGroup(
           members,
           dateKey,
           alcoholFree,
-          BLIND_MEETING_GROUP_SIZE,
-          campusLifeZoneEnforced
+          BLIND_MEETING_GROUP_SIZE
         )
       ) {
         continue;
@@ -1149,8 +1128,6 @@ export type ReplacementEvaluation = {
 };
 
 export function evaluateReplacement(params: {
-  /** 생활권 rollout activation (기본 ON). */
-  campusLifeZoneEnforced?: boolean;
   teamA: Candidate[];
   teamB: Candidate[];
   vacantUserId: string;
@@ -1184,8 +1161,7 @@ export function evaluateReplacement(params: {
     members,
     params.dateKey,
     params.alcoholFree,
-    6,
-    params.campusLifeZoneEnforced !== false
+    6
   )) {
     violations.add(v);
   }
@@ -1219,8 +1195,6 @@ export function evaluateReplacement(params: {
 }
 
 export function rankReplacements(params: {
-  /** 생활권 rollout activation (기본 ON). evaluateReplacement 로 그대로 전달된다. */
-  campusLifeZoneEnforced?: boolean;
   teamA: Candidate[];
   teamB: Candidate[];
   vacantUserId: string;

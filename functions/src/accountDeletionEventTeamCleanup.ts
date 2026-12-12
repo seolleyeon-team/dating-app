@@ -104,8 +104,34 @@ export function planEventTeamMemberRemoval(params: {
   };
 }
 
+/** A stored `purgeAfter` in any shape the purge itself accepts, or null. */
+function readPurgeAfter(raw: unknown): Date | null {
+  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? null : raw;
+  if (raw && typeof raw === "object" && typeof (raw as { toDate?: unknown }).toDate === "function") {
+    const date = (raw as { toDate: () => Date }).toDate();
+    return date instanceof Date && !Number.isNaN(date.getTime()) ? date : null;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = new Date(raw);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+/**
+ * `current` is the team document the patch is applied to (read in the same
+ * transaction).
+ *
+ * FND-BLINDX-9: the 30-day period of an emptied team starts ONCE, when the
+ * last member leaves. A later pass over a team that is already empty (another
+ * deletion that still lists the team — a pending invitee, a retried cleanup,
+ * a re-run) used to write a new `purgeAfter`, so the period started again and
+ * the team could outlive its 30 days indefinitely. An existing deadline of an
+ * already-emptied team is kept as it is.
+ */
 export function buildEventTeamCleanupPatch(
-  plan: EventTeamCleanupPlan
+  plan: EventTeamCleanupPlan,
+  current: Record<string, unknown> | null = null
 ): Record<string, unknown> {
   const patch: Record<string, unknown> = {
     acceptedUserIds: plan.acceptedUserIds,
@@ -118,8 +144,16 @@ export function buildEventTeamCleanupPatch(
   };
   if (plan.empty) {
     patch.lifecycleStatus = "purge_pending";
-    patch.purgeAfter = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
-    patch.emptyReason = "account_deletion_last_member";
+    const alreadyEmptied =
+      current != null &&
+      (asString(current.lifecycleStatus) === "purge_pending" ||
+        asString(current.status) === "purge_pending" ||
+        asString(current.status) === "empty") &&
+      readPurgeAfter(current.purgeAfter) != null;
+    if (!alreadyEmptied) {
+      patch.purgeAfter = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+      patch.emptyReason = "account_deletion_last_member";
+    }
   }
   return patch;
 }
@@ -247,7 +281,10 @@ export async function applyEventTeamMemberRemoval(
       inviteIds: inviteIdsToInvalidate,
     });
     freshPlan.invalidateInviteIds = inviteIdsToInvalidate;
-    const patch = buildEventTeamCleanupPatch(freshPlan);
+    const patch = buildEventTeamCleanupPatch(
+      freshPlan,
+      (fresh.data() ?? {}) as Record<string, unknown>
+    );
     // Scrub deleted user snapshot entries if present.
     const membersSnapshot = Array.isArray(fresh.data()?.membersSnapshot)
       ? (fresh.data()?.membersSnapshot as unknown[])

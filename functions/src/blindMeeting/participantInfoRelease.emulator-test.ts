@@ -37,6 +37,7 @@ import {
   tagGenerator,
 } from "./testing/emulatorFixtures";
 import { DELETED_USER_DISPLAY_NAME } from "../accountDeletionConstants";
+import { applySocialCleanupOperation } from "../accountDeletionSocialCleanup";
 import {
   fillBlindMeetingVacancies,
   leaveBlindMeeting,
@@ -203,3 +204,35 @@ test("deleted account: a confirmed member's entry is gone after the cleanup; a m
     assert.equal("avatarSeed" in entry, false);
   }
 });
+
+test("FND-BLINDX-1: a resumed deletion cleanup (the plan applied twice) does not put a participantInfo key back for the released seat", async () => {
+  const dateKey = dateKeyInWindow(9);
+  const { meetingId, males, females } = await matchMeeting(tagOf(), dateKey);
+  const deleted = males[1];
+  const before = await infoOf(meetingId);
+  assert.ok(deleted in before);
+
+  // First pass: detach (placeholder while still a member) -> seat release
+  // (member and entry removed). Second pass: the same detach step again,
+  // now for a uid that is no longer in participantIds.
+  await deleteAccount(deleted, { rerun: true });
+
+  const room = await roomData(meetingId);
+  const after = (room.participantInfo ?? {}) as Info;
+  assert.equal((room.participantIds as string[]).includes(deleted), false);
+  assert.equal(deleted in after, false, "no placeholder key for a uid that is not a member");
+  assert.deepEqual(Object.keys(after).sort(), (room.participantIds as string[]).slice().sort(), "participant state == room membership");
+  for (const uid of [...males, ...females].filter((id) => id !== deleted)) {
+    assert.deepEqual(after[uid], before[uid], `${uid}: entry untouched`);
+  }
+  assertNoDottedKey(room);
+
+  // A third, isolated replay of the step (a stored plan resumed much later).
+  await applySocialCleanupOperation(firestore(), deleted, { kind: "detachGroupChatMember", id: String((await meetingData(meetingId)).groupChatId) });
+  assert.equal(deleted in ((await infoOf(meetingId)) as Info), false);
+  // A room that does not exist is not created by the step.
+  const ghost = `ghost_${meetingId}`;
+  await applySocialCleanupOperation(firestore(), deleted, { kind: "detachGroupChatMember", id: ghost });
+  assert.equal((await firestore().collection("chat_rooms").doc(ghost).get()).exists, false);
+});
+

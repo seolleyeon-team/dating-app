@@ -13,11 +13,19 @@
  *   - every legacy random-id match that already names both users,
  *   - the reverse like (so two simultaneous mutual likes cannot both commit),
  *   - both block directions,
- *   - the direct room `dm_<a>_<b>`.
+ *   - the direct room `dm_<a>_<b>`,
+ *   - both `users/{uid}` documents (by id): the pair must still be two
+ *     unrestricted accounts that share a campus life zone at the moment the
+ *     match is written. The triggers check the same before they call, but
+ *     that read is outside this transaction; a zone change, a withdrawal or
+ *     a sanction in between must not produce a match.
  *
  * Decisions:
  *   - any block in either direction      → no match, no room, nothing written;
  *   - no reverse like                     → nothing written;
+ *   - nothing exists yet and the pair is not eligible (an account is gone or
+ *     restricted, or no shared campus life zone) → nothing written. An
+ *     existing match is never ended here: this decides creation only;
  *   - an existing match that is not active (unmatched / ended) → nothing
  *     written: a closed room is never reopened and rematching is not an
  *     implicit side effect of a repeated like;
@@ -39,6 +47,8 @@ import {
   type Transaction,
 } from "firebase-admin/firestore";
 
+import { isRestrictedAccountData } from "./accountStatePolicy";
+import { usersShareCampusLifeZone } from "./campusLifeZoneEligibility";
 import { buildDeterministicMatchId, buildDirectRoomId } from "./matchIdentity";
 
 export type MutualMatchParticipantInfo = Record<
@@ -68,6 +78,7 @@ export type EnsureMutualMatchParams = {
 export type EnsureMutualMatchOutcome =
   | "blocked"
   | "no_reverse_like"
+  | "pair_ineligible"
   | "existing_inactive"
   | "existing_active"
   | "room_attached"
@@ -194,7 +205,7 @@ export async function ensureMutualMatch(
 
   return db.runTransaction(async (tx) => {
     // ---- reads (all before any write) ---------------------------------
-    const [canonicalSnap, legacySnap, reverseSnap, blocks, roomSnap] =
+    const [canonicalSnap, legacySnap, reverseSnap, blocks, roomSnap, userASnap, userBSnap] =
       await Promise.all([
         tx.get(canonicalRef),
         tx.get(
@@ -205,6 +216,8 @@ export async function ensureMutualMatch(
         ),
         readBlockPair(db, tx, params.userA, params.userB),
         tx.get(roomRef),
+        tx.get(db.collection("users").doc(params.userA)),
+        tx.get(db.collection("users").doc(params.userB)),
       ]);
 
     if (blocks.blocked) {
@@ -244,6 +257,20 @@ export async function ensureMutualMatch(
         return { outcome: "room_attached", matchId: existing.id, roomId, created: false, roomCreated: true };
       }
       return { outcome: "existing_active", matchId: existing.id, roomId: existingRoomId || null, created: false, roomCreated: false };
+    }
+
+    // AUD-26 in the final transaction: a NEW match needs two accounts that
+    // exist, are not restricted and share a campus life zone right now.
+    const userAData = userASnap.exists ? ((userASnap.data() ?? {}) as Record<string, unknown>) : null;
+    const userBData = userBSnap.exists ? ((userBSnap.data() ?? {}) as Record<string, unknown>) : null;
+    if (
+      !userAData ||
+      !userBData ||
+      isRestrictedAccountData(userAData) ||
+      isRestrictedAccountData(userBData) ||
+      !usersShareCampusLifeZone(userAData, userBData)
+    ) {
+      return { outcome: "pair_ineligible", matchId: null, roomId: null, created: false, roomCreated: false };
     }
 
     // ---- writes -------------------------------------------------------

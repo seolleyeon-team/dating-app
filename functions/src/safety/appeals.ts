@@ -360,6 +360,8 @@ export function createSubmitSafetyAppealFunction(db: Firestore, auth: Auth) {
 
 export const SAFETY_APPEAL_TICKET_COLLECTION = "safetyAppealTickets";
 export const SAFETY_APPEAL_TICKET_TTL_MS = 30 * 60 * 1000;
+/** FND-MOD-13: unexpired tickets one subject can hold at a time. */
+export const SAFETY_APPEAL_TICKET_MAX_LIVE = 3;
 const APPEAL_TICKET_PURPOSE = "safety_appeal";
 /** 32 random bytes, base64url. */
 const APPEAL_TICKET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
@@ -507,6 +509,36 @@ export async function issueSafetyAppealTicket(
     break;
   }
   if (!notice) return null;
+
+  // FND-MOD-13: a refused completion can be repeated at will by whoever
+  // controls the mailbox; each one used to add a ticket document. At most
+  // SAFETY_APPEAL_TICKET_MAX_LIVE unexpired tickets exist per subject (the
+  // identity, else the live account): beyond that the refusal is returned
+  // without a new ticket — the tickets already issued stay valid, and one
+  // appeal per subject and day is all they can ever store. Equality query on
+  // one field (no composite index); a concurrent burst can exceed the cap by
+  // its own width at most.
+  const subjectField = identityId ? "identityId" : "uid";
+  const subjectValue = identityId ?? liveUid;
+  if (subjectValue) {
+    const issued = await db
+      .collection(SAFETY_APPEAL_TICKET_COLLECTION)
+      .where(subjectField, "==", subjectValue)
+      .limit(SAFETY_APPEAL_TICKET_MAX_LIVE * 4)
+      .get();
+    const expired = issued.docs.filter((doc) => (toMillis(doc.get("expiresAt")) ?? 0) <= nowMs);
+    if (issued.size - expired.length >= SAFETY_APPEAL_TICKET_MAX_LIVE) {
+      logger.info("safety appeal ticket: issuance limit reached");
+      return null;
+    }
+    if (expired.length > 0) {
+      // Expired tickets of this subject are useless: removed here so they
+      // never crowd the page this check reads (the daily purge removes the rest).
+      const batch = db.batch();
+      for (const doc of expired) batch.delete(doc.ref);
+      await batch.commit();
+    }
+  }
 
   const ticket = randomBytes(32).toString("base64url");
   const expiresAtMs = nowMs + SAFETY_APPEAL_TICKET_TTL_MS;

@@ -116,3 +116,36 @@ test("the gate and the matcher read the same zones", () => {
   }
   assert.ok(built > 0, "the fixture hydrates at least one candidate");
 });
+
+test("F: commit-time zone check of a replacement fill — everybody who will hold a seat shares a valid zone, else refused (no switch)", () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { finalRosterSharesCampusLifeZone } = require("./automaticReplacement") as typeof import("./automaticReplacement");
+  const snap = (id: string, data: Record<string, unknown> | null) => ({ id, exists: data != null, data: () => data ?? undefined });
+  const zoned = (zones: unknown, extra: Record<string, unknown> = {}) => ({ onboarding: { campusLifeZones: zones }, ...extra });
+  const staying = ["a", "b", "c", "d", "e"].map((id) => snap(id, zoned(["sinchon"])));
+  const check = (users: ReturnType<typeof snap>[], vacated: string[] = []) =>
+    finalRosterSharesCampusLifeZone({ users, newcomerIds: new Set(["n"]), vacatedSeatIds: new Set(vacated) });
+
+  assert.equal(check([...staying, snap("n", zoned(["sinchon"]))]), true);
+  assert.equal(check([...staying, snap("n", zoned(["songdo", "sinchon"]))]), true, "one common zone is enough");
+  // Newcomer: another zone, no zone, a non-canonical value, no document, a restricted account.
+  assert.equal(check([...staying, snap("n", zoned(["songdo"]))]), false);
+  assert.equal(check([...staying, snap("n", zoned([]))]), false);
+  assert.equal(check([...staying, snap("n", zoned(["garbage"]))]), false);
+  assert.equal(check([...staying, snap("n", {})]), false);
+  assert.equal(check([...staying, snap("n", null)]), false);
+  assert.equal(check([...staying, snap("n", zoned(["sinchon"], { status: "deleting" }))]), false);
+  // The top-level legacy field is not a zone source for the blind matcher.
+  assert.equal(check([...staying, snap("n", { campusLifeZones: ["sinchon"] })]), false);
+  // A member who stays lost the zone / moved / has no document any more.
+  assert.equal(check([snap("a", zoned(["songdo"])), ...staying.slice(1), snap("n", zoned(["sinchon"]))]), false);
+  assert.equal(check([snap("a", zoned(undefined)), ...staying.slice(1), snap("n", zoned(["sinchon"]))]), false);
+  assert.equal(check([snap("a", null), ...staying.slice(1), snap("n", zoned(["sinchon"]))]), false);
+  // A seat that is still vacated is nobody: its (missing / other-zone) document does not count ...
+  assert.equal(check([snap("gone", null), ...staying.slice(1), snap("n", zoned(["sinchon"]))], ["gone"]), true);
+  assert.equal(check([snap("gone", zoned(["songdo"])), ...staying.slice(1), snap("n", zoned(["sinchon"]))], ["gone"]), true);
+  // ... but a newcomer is always checked, whatever the seat list says.
+  assert.equal(check([...staying, snap("n", zoned(["songdo"]))], ["n"]), false);
+  assert.equal(finalRosterSharesCampusLifeZone({ users: [], newcomerIds: new Set(), vacatedSeatIds: new Set() }), false);
+});
+

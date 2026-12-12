@@ -32,12 +32,22 @@ import { withAppCheck } from "./appCheckPolicy";
 import {
   REPORT_FINDING_CODES,
   UNSPECIFIED_REPORT_FINDING,
-  UNSUBSTANTIATED_REMOVED_FIELDS,
   caseHistoryView,
   moderationConsoleInternals,
   moderationQueueOf,
 } from "./communityModeration";
-import { CONTENT_HIDE_JOB_COLLECTION } from "./communityContentHideJob";
+import { classifyAccountState } from "./accountStatePolicy";
+import {
+  CONTENT_HIDE_ITEM_COLLECTION,
+  CONTENT_HIDE_JOB_COLLECTION,
+  CONTENT_KEEP_HIDDEN_BASIS_CODES,
+  CONTENT_RESTORE_BASIS_CODES,
+  contentHideJobId,
+  contentHideRecordView,
+  restoreCommunityContentHiddenByJob,
+} from "./communityContentHideJob";
+import { liftSanctionIdentityForUser } from "./sanctionIdentityRegistry";
+import { settleClosedReport, settleClosedReportSafely } from "./safety/reportClosure";
 import {
   decideSafetyAppeal,
   listSafetyAppeals,
@@ -55,7 +65,6 @@ import {
   PERMANENT_BAN_REVIEW_YEARS,
   RetentionReviewError,
   addYearsMs,
-  unsubstantiatedRetention,
   type SanctionLiftDisposition,
 } from "./safety/retentionPolicy";
 import {
@@ -63,7 +72,6 @@ import {
   liftSafetySanction,
   listIdentityCaseHistory,
   resolveSafetyIdentityForUid,
-  retentionFields,
   setIdentityLegalHold,
 } from "./safety/store";
 
@@ -153,11 +161,111 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
     return true;
   };
 
+  /**
+   * FND-MOD-4 — lifting a sanction never un-hides content. When a sanction is
+   * OVERTURNED (the decision was wrong) the content its decision hid has lost
+   * its basis: the hide record is marked for an explicit operator decision
+   * (`decideCommunityHiddenContent`: restore, or keep hidden on a basis of its
+   * own). Clemency and an ended suspension leave the record alone. Returns the
+   * records that now wait for that decision.
+   */
+  const openHiddenContentReview = async (sanctionIds: string[]): Promise<string[]> => {
+    const pending: string[] = [];
+    for (const sanctionId of sanctionIds.filter((id) => SAFE_ID.test(id))) {
+      const jobRef = firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(contentHideJobId(sanctionId));
+      const opened = await firestore.runTransaction(async (transaction) => {
+        const job = await transaction.get(jobRef);
+        if (!job.exists || job.get("contentRestoredAt") != null) return false;
+        const review = text(job.get("contentReview"), 20);
+        if (review === "pending") return true;
+        if (review) return false;
+        transaction.update(jobRef, { contentReview: "pending", contentReviewOpenedAt: FieldValue.serverTimestamp() });
+        return true;
+      });
+      if (opened) pending.push(jobRef.id);
+    }
+    return pending;
+  };
+
+  /** The reports the given sanctions came from are re-evaluated (an appeal ended, a sanction was lifted). */
+  const settleSourceReports = async (sanctionIds: string[]): Promise<void> => {
+    const ids = [...new Set(sanctionIds.filter((id) => SAFE_ID.test(id)))];
+    if (ids.length === 0) return;
+    const sanctions = await firestore.getAll(...ids.map((id) => firestore.collection(SAFETY_SANCTION_COLLECTION).doc(id)));
+    const reportIds = new Set(sanctions.map((doc) => text(doc.get("sourceReportId"), 128)).filter((id) => SAFE_ID.test(id)));
+    // A cleared investigation restriction is purged while an appeal against it
+    // can still be open (reportSanctionIdsOf): the held report is then found
+    // by the decision ids it stores (single-field lookups; kept on every stub).
+    for (const id of ids) {
+      for (const field of ["investigationRestrictionId", "violationRecordId", "reporterSanctionId"]) {
+        const held = await firestore.collection("reports").where(field, "==", id).limit(5).select().get();
+        for (const doc of held.docs) reportIds.add(doc.id);
+      }
+    }
+    for (const reportId of reportIds) await settleClosedReportSafely(firestore, reportId);
+  };
+
+  /**
+   * FND-MOD-7 — an accepted appeal against a sanction the safety store does
+   * not hold (decided before the store existed, written only on the users
+   * document). The store's lift finds nothing to lift; this lifts the
+   * document-borne restriction of the appeal's own account, and only that:
+   *   - the account is restricted NOW and its restriction is not a store
+   *     record (those were lifted by the store a moment ago);
+   *   - the appeal names it (`moderationSanctionId`), or — a sanction older
+   *     than that field — it was applied before the appeal was filed;
+   *   - nothing else would keep the account restricted (deletion lock,
+   *     another flag): then nothing is written.
+   * Returns true when the account document was restored.
+   */
+  const liftDocBorneSanction = async (
+    uid: string, appeal: Record<string, unknown>, auditRef: DocumentReference,
+  ): Promise<boolean> => {
+    if (!SAFE_ID.test(uid)) return false;
+    const userRef = firestore.collection("users").doc(uid);
+    const before = await userRef.get();
+    const storedId = text(before.get("moderationSanctionId"), 128);
+    const storeRef = SAFE_ID.test(storedId) ? firestore.collection(SAFETY_SANCTION_COLLECTION).doc(storedId) : null;
+    const named = Array.isArray(appeal.sanctionIds) ? appeal.sanctionIds : [];
+    const appealAt = timestampMs(appeal.createdAt);
+    return firestore.runTransaction(async (transaction) => {
+      const [user, stored] = await transaction.getAll(userRef, ...(storeRef ? [storeRef] : []));
+      if (!user.exists) return false;
+      const data = record(user.data());
+      const state = classifyAccountState(data);
+      if (state !== "suspended" && state !== "banned") return false;
+      const currentId = text(data.moderationSanctionId, 128);
+      if (currentId !== storedId || stored?.exists === true) return false;
+      const actionedAt = timestampMs(data.moderationActionedAt);
+      const appealed = currentId
+        ? named.includes(currentId)
+        : actionedAt !== null && appealAt !== null && actionedAt <= appealAt;
+      if (!appealed) return false;
+      const restored = { status: "active", loginDisabled: false, isActive: true };
+      if (classifyAccountState({ ...data, ...restored }) !== "active") return false;
+      transaction.set(userRef, {
+        ...restored,
+        moderationRestoredAt: FieldValue.serverTimestamp(), moderationRestoreId: auditRef.id,
+        moderationSanctionId: FieldValue.delete(), moderationActionReason: FieldValue.delete(),
+        moderationRestoreReason: FieldValue.delete(), moderationCategoryCode: FieldValue.delete(),
+        moderationAppealChannel: FieldValue.delete(), suspensionEndsAt: FieldValue.delete(),
+        moderationActionedBy: FieldValue.delete(), moderationRestoredBy: FieldValue.delete(),
+        updatedAt: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      return true;
+    });
+  };
+
   // M4 — the findings of the reports one account filed. A finding is what an
   // operator recorded when closing a report without a violation; it is never
   // a sanction and nothing here adds one up into a decision. Reports that
   // were upheld are counted too, so a reporter is not judged on dismissals
   // alone.
+  //
+  // 2026-12-12: a closed report is destroyed with its material, so this lists
+  // only what still exists — open reports and reports held for an open
+  // follow-up. A dismissal leaves no history; a reporter SANCTION does (it is
+  // a record of the safety store and shows in the reporter's case history).
   const listCommunityReporterFindings = onCall(withAppCheck(), async (request) => {
     await requireOperations(firestore, request.auth);
     const input = requestData(request);
@@ -249,7 +357,12 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
     const lift = await liftSafetySanction(firestore, { sanctionId, disposition });
     const enabled = await finishAuthEnable(
       auditRef, lift.enforcement === "enable_sign_in" && lift.restoredUid ? [lift.restoredUid] : []);
+    // FND-MOD-4: an overturned sanction leaves its hidden content for an
+    // explicit decision; nothing is un-hidden here.
+    const reviewPending = disposition === "overturned" ? await openHiddenContentReview([sanctionId]) : [];
+    await settleSourceReports([sanctionId]);
     return {
+      ...(reviewPending.length > 0 ? { hiddenContentReviewPending: reviewPending } : {}),
       ok: true, kind,
       // false: it had been lifted before; this call only repeated the follow-up.
       lifted: lift.lifted,
@@ -363,16 +476,52 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
       ? await firestore.getAll(...result.lifts.map((lift) => firestore.collection(SAFETY_SANCTION_COLLECTION).doc(lift.sanctionId)))
       : [];
     const notInStore = stored.filter((snapshot) => !snapshot.exists).map((snapshot) => snapshot.id);
+    // FND-MOD-7: the restriction of the appeal's own account that only its
+    // users document carries is lifted here as well (see liftDocBorneSanction).
+    let legacyRestored = false;
+    let legacyEnabled = false;
+    const appealUid = text(data.uid, 128);
+    if (decision === "accepted" && SAFE_ID.test(appealUid)) {
+      legacyRestored = await liftDocBorneSanction(appealUid, data, auditRef);
+      if (legacyRestored) {
+        legacyEnabled = await finishAuthEnable(auditRef, [appealUid]);
+        try {
+          // The pre-store registry entry of this mailbox (re-registration guard).
+          await liftSanctionIdentityForUser(firestore, appealUid);
+        } catch (error) {
+          logger.error("communityModeration.appeal: legacy registry entry not lifted", {
+            errorType: error instanceof Error ? error.name : typeof error,
+          });
+          throw new HttpsError("unavailable", "제재는 해제됐지만 재가입 제한 해제를 완료하지 못했어요. 같은 처리를 다시 시도해주세요.");
+        }
+      }
+    }
+    const namedSanctionIds = Array.isArray(data.sanctionIds)
+      ? data.sanctionIds.filter((id): id is string => typeof id === "string" && SAFE_ID.test(id))
+      : [];
+    // FND-MOD-4: content hidden by an overturned sanction waits for an
+    // explicit operator decision.
+    const reviewPending = decision === "accepted" && liftDisposition === "overturned"
+      ? await openHiddenContentReview(result.lifts.map((lift) => lift.sanctionId))
+      : [];
+    // The appeal is decided: a report that was kept only for it is destroyed.
+    await settleSourceReports(namedSanctionIds);
+    // Still unlifted: sanctions the appeal names that neither the store nor
+    // the account document holds (a deleted account's pre-store entry).
+    const unresolved = legacyRestored ? [] : notInStore;
     return {
+      ...(legacyRestored ? { legacySanctionLifted: true } : {}),
+      ...(legacyEnabled ? { signInRestored: true } : {}),
+      ...(reviewPending.length > 0 ? { hiddenContentReviewPending: reviewPending } : {}),
       ok: true, decision,
       // false: decided before; this call only repeated unfinished steps.
       decided: result.decided,
       liftedSanctionIds: result.lifts.filter((lift) => lift.lifted).map((lift) => lift.sanctionId),
       accountsRestored: result.lifts.filter((lift) => lift.restoredUid !== null).length,
       ...(enabled ? { signInRestored: true } : {}),
-      // Plain statement: these must be lifted with restoreCommunityAccount /
-      // liftDeletedAccountSanction (pre-store sanctions).
-      ...(notInStore.length > 0 ? { sanctionsNotInStore: notInStore } : {}),
+      // Plain statement: nothing was lifted for these (a pre-store sanction
+      // of an account that no longer exists: liftDeletedAccountSanction).
+      ...(decision === "accepted" && unresolved.length > 0 ? { sanctionsNotInStore: unresolved } : {}),
     };
   });
 
@@ -494,13 +643,20 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
       throw new HttpsError("failed-precondition", "안전 식별 정보가 없는 이의 신청에는 보존 조치를 걸 수 없어요.", { detail: "target_unbindable" });
     }
     if (subject.reportRef) {
-      await subject.reportRef.set({
-        caseLegalHold: {
-          basisCode, ownerRole, reviewAt: Timestamp.fromMillis(reviewAt),
-          setAt: FieldValue.serverTimestamp(), setBy: operatorId,
-        },
-        legalHold: true, updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
+      try {
+        // update, not set: a report that was destroyed in the meantime is not
+        // re-created by a hold.
+        await subject.reportRef.update({
+          caseLegalHold: {
+            basisCode, ownerRole, reviewAt: Timestamp.fromMillis(reviewAt),
+            setAt: FieldValue.serverTimestamp(), setBy: operatorId,
+          },
+          legalHold: true, updatedAt: FieldValue.serverTimestamp(),
+        });
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code !== 5) throw error;
+        throw new HttpsError("not-found", "신고를 찾을 수 없어요. 종결된 신고는 자료가 파기되어 보존 조치를 걸 수 없어요.", { detail: "report_not_found_or_destroyed" });
+      }
       const hideJobId = text(subject.reportData?.hideJobId, 160);
       if (hideJobId) {
         await firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(hideJobId).set({ legalHold: true }, { merge: true });
@@ -538,24 +694,18 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
         if (!current.exists || !record(data.caseLegalHold).basisCode) {
           return { caseReleased: false, materialDestroyed: false };
         }
-        // The destruction the hold deferred: a case that was closed without a
-        // confirmed violation loses its unneeded material now.
-        const status = text(data.status, 40);
-        const destroy = (status === "dismissed" || status === "closed") && data.materialDestroyedAt == null;
-        const nowMs = Date.now();
-        transaction.set(ref, {
+        transaction.update(ref, {
           caseLegalHold: FieldValue.delete(), legalHold: false, materialDestructionDeferred: FieldValue.delete(),
-          ...(destroy
-            ? {
-                ...Object.fromEntries(UNSUBSTANTIATED_REMOVED_FIELDS.map((field) => [field, FieldValue.delete()])),
-                materialDestroyedAt: Timestamp.fromMillis(nowMs),
-                ...retentionFields(unsubstantiatedRetention(nowMs)),
-              }
-            : {}),
           updatedAt: FieldValue.serverTimestamp(),
-        }, { merge: true });
-        return { caseReleased: true, materialDestroyed: destroy };
+        });
+        return { caseReleased: true, materialDestroyed: false };
       }));
+      if (caseReleased) {
+        // The destruction the hold deferred: a closed report is destroyed now
+        // (or reduced to what another open purpose still needs). Not caught:
+        // the operator sees a failure and repeats; the daily run does too.
+        materialDestroyed = (await settleClosedReport(firestore, ref.id)).state === "destroyed";
+      }
       const hideJobId = text(subject.reportData?.hideJobId, 160);
       if (hideJobId) {
         const job = firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(hideJobId);
@@ -565,7 +715,9 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
     const identityReleased = subject.identityId ? await clearIdentityLegalHold(firestore, subject.identityId) : false;
     if (caseReleased || identityReleased) {
       await audits().doc().create({
-        type: "legal_hold_cleared", [subject.kind === "report" ? "reportId" : "appealId"]: subject.id,
+        type: "legal_hold_cleared",
+        // No pointer to a report that has just been destroyed.
+        ...(subject.kind !== "report" ? { appealId: subject.id } : materialDestroyed ? {} : { reportId: subject.id }),
         reason, actorId: operatorId, identityReleased, materialDestroyed,
         dataPartition: subject.dataPartition, createdAt: FieldValue.serverTimestamp(),
       });
@@ -573,7 +725,152 @@ export function createCommunitySafetyConsoleCallables(deps: Dependencies) {
     return { ok: true, caseReleased, identityReleased, materialDestroyed };
   });
 
+  // -------------------------------------------------------------------------
+  // FND-MOD-3 / FND-MOD-4 — hidden content: the records and the decision.
+  // -------------------------------------------------------------------------
+
+  // What was hidden, on which basis, and what was decided about it since.
+  // By author (`userId`), by record (`hideJobId`, with the hidden documents
+  // and the decision trail) or everything that waits for a decision
+  // (`pendingReview: true`). Operator console only: the author of anonymous
+  // content is never part of a user-facing response.
+  const listCommunityHiddenContent = onCall(withAppCheck(), async (request) => {
+    await requireOperations(firestore, request.auth);
+    const input = requestData(request);
+    const jobs = firestore.collection(CONTENT_HIDE_JOB_COLLECTION);
+    if (input.hideJobId != null) {
+      const hideJobId = safeUid(input.hideJobId, "hideJobId");
+      const job = await jobs.doc(hideJobId).get();
+      if (!job.exists) throw new HttpsError("not-found", "숨김 기록을 찾을 수 없어요.");
+      const [items, trail] = await Promise.all([
+        job.ref.collection(CONTENT_HIDE_ITEM_COLLECTION).limit(200).get(),
+        audits().where("hideJobId", "==", hideJobId).limit(20).get(),
+      ]);
+      return {
+        serverNow: Date.now(),
+        record: contentHideRecordView(job.id, record(job.data())),
+        items: items.docs.map((item) => ({
+          path: text(item.get("path"), 400), kind: text(item.get("kind"), 20),
+          hiddenAt: timestampMs(item.get("hiddenAt")), restoredAt: timestampMs(item.get("restoredAt")),
+          // Hidden by another record first / still hidden on another basis.
+          alreadyHidden: item.get("alreadyHidden") === true,
+          releasedToOtherBasis: item.get("releasedToOtherBasis") === true,
+          // FND-MOD-1: a comment under a post of the same record; not rewritten.
+          underHeldPost: item.get("underHeldPost") === true,
+        })),
+        itemsTruncated: items.size >= 200,
+        history: trail.docs.map((doc) => ({
+          auditId: doc.id, type: text(doc.get("type"), 60), actorId: text(doc.get("actorId"), 128) || null,
+          reason: text(doc.get("reason"), MAX_ACTION_REASON_LENGTH) || null,
+          basisCode: text(doc.get("contentBasisCode"), 60) || text(doc.get("basisCode"), 60) || null,
+          createdAt: timestampMs(doc.get("createdAt")),
+        })).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)),
+      };
+    }
+    const found = input.pendingReview === true
+      ? await jobs.where("contentReview", "==", "pending").limit(100).get()
+      : await jobs.where("userId", "==", safeUid(input.userId, "userId")).limit(100).get();
+    const requested = input.dataPartition == null ? null : partition(input.dataPartition);
+    return {
+      serverNow: Date.now(),
+      records: found.docs
+        .map((doc) => contentHideRecordView(doc.id, record(doc.data())))
+        .filter((item) => requested === null || item.dataPartition === requested)
+        .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)),
+      truncated: found.size >= 100,
+    };
+  });
+
+  // The decision about hidden content. Never implied by a lift:
+  //   restore      the documents this record hid become readable again
+  //                (those their author had deleted stay deleted; one that
+  //                another record still holds stays hidden). Basis
+  //                "sanction_overturned" requires the record's sanction to
+  //                be lifted as overturned; the other bases stand alone.
+  //   keep_hidden  only for a record whose sanction was overturned: the
+  //                content stays hidden on a basis of its own, and the record
+  //                no longer follows the (overturned) sanction's retention.
+  // One audit record per decision (operator, basis code, reason).
+  const decideCommunityHiddenContent = onCall(withAppCheck(), async (request) => {
+    const operatorId = await requireOperations(firestore, request.auth);
+    const input = requestData(request);
+    const hideJobId = safeUid(input.hideJobId, "hideJobId");
+    const decision = oneOf(["restore", "keep_hidden"] as const, input.decision);
+    if (!decision) throw new HttpsError("invalid-argument", "decision is invalid.");
+    const basisCode = decision === "restore"
+      ? oneOf(CONTENT_RESTORE_BASIS_CODES, input.basisCode)
+      : oneOf(CONTENT_KEEP_HIDDEN_BASIS_CODES, input.basisCode);
+    if (!basisCode) throw new HttpsError("invalid-argument", "basisCode is invalid.");
+    const reason = requiredReason(input.reason);
+    const jobRef = firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(hideJobId);
+    const job = await jobRef.get();
+    if (!job.exists) throw new HttpsError("not-found", "숨김 기록을 찾을 수 없어요.");
+    if (job.get("status") !== "done") {
+      throw new HttpsError("failed-precondition", "숨김 처리가 아직 끝나지 않았어요. 잠시 후 다시 시도해주세요.", { detail: "hide_job_not_finished" });
+    }
+    const sanctionId = text(job.get("sanctionId"), 128);
+    const sanction = SAFE_ID.test(sanctionId)
+      ? await firestore.collection(SAFETY_SANCTION_COLLECTION).doc(sanctionId).get()
+      : null;
+    const overturned = sanction?.exists === true && sanction.get("liftedAt") != null &&
+      sanction.get("liftDisposition") === "overturned";
+    // A review is only ever opened for an overturned sanction (see
+    // openHiddenContentReview); its mark outlives the sanction record, which
+    // the retention run purges as soon as it is overturned.
+    const reviewOpened = job.get("contentReviewOpenedAt") != null;
+    if ((decision === "keep_hidden" || basisCode === "sanction_overturned") && !overturned && !reviewOpened) {
+      throw new HttpsError("failed-precondition", "제재가 번복(overturned)된 숨김 기록에만 할 수 있는 결정이에요.", { detail: "sanction_not_overturned" });
+    }
+    const auditRef = audits().doc(`hc_${decision === "restore" ? "restore" : "keep"}_${hideJobId}`.slice(0, 128));
+    // The record first (no restore without one); created once per record and decision.
+    try {
+      await auditRef.create({
+        type: decision === "restore" ? "hidden_content_restored" : "hidden_content_kept",
+        hideJobId, sanctionId: sanctionId || null, basisCode, reason, actorId: operatorId,
+        dataPartition: partition(job.get("dataPartition")), createdAt: FieldValue.serverTimestamp(),
+      });
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== 6 && code !== "already-exists") throw error;
+    }
+    if (decision === "keep_hidden") {
+      const kept = await firestore.runTransaction(async (transaction) => {
+        const current = await transaction.get(jobRef);
+        if (!current.exists) return false;
+        if (current.get("contentRestoredAt") != null || current.get("contentReview") === "restoring") return false;
+        transaction.update(jobRef, {
+          contentReview: "kept", contentReviewBasisCode: basisCode, contentReviewedAt: FieldValue.serverTimestamp(),
+          // An independent record from now on (its sanction is overturned).
+          retentionFollowsSanction: false,
+        });
+        return true;
+      });
+      if (!kept) throw new HttpsError("failed-precondition", "이미 복구된 숨김 기록이에요.", { detail: "already_restored" });
+      return { ok: true, decision, hideJobId };
+    }
+    await jobRef.update({ contentReview: "restoring", contentReviewBasisCode: basisCode });
+    let restored;
+    try {
+      restored = await restoreCommunityContentHiddenByJob(firestore, hideJobId);
+    } catch (error) {
+      logger.error("communityModeration.hiddenContent: restore failed", {
+        errorType: error instanceof Error ? error.name : typeof error,
+      });
+      throw new HttpsError("unavailable", "콘텐츠 복구를 완료하지 못했어요. 같은 처리를 다시 시도해주세요.");
+    }
+    if (restored.complete) {
+      await jobRef.update({ contentReview: "restored", contentReviewedAt: FieldValue.serverTimestamp() });
+    }
+    return {
+      ok: true, decision, hideJobId,
+      restored: restored.restored, stillHiddenOnOtherBasis: restored.stillHeldByOtherBasis,
+      // false: the time budget ran out; repeat the same decision to continue.
+      complete: restored.complete,
+    };
+  });
+
   return {
+    listCommunityHiddenContent, decideCommunityHiddenContent,
     listCommunityReporterFindings, liftCommunitySanction,
     listCommunityAppeals, getCommunityAppeal, decideCommunityAppeal,
     listCommunityRetentionReviews, decideCommunityRetentionReview,

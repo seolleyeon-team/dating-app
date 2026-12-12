@@ -296,17 +296,48 @@ test("moderation: suspending a mapped owner hides their redacted content via the
   const ops = { uid: OPS, token: { operations: true } };
   const { postId } = await call<{ postId: string }>(createCommunityPost, A, { content: "글", category: "고민", tags: [] });
   const { commentId } = await call<{ commentId: string }>(createCommunityComment, A, { postId, content: "A 댓글" });
+  // A also commented under someone else's post.
+  const { postId: foreignPostId } = await call<{ postId: string }>(createCommunityPost, B, { content: "B 글", category: "고민", tags: [] });
+  const { commentId: foreignCommentId } = await call<{ commentId: string }>(createCommunityComment, A, { postId: foreignPostId, content: "A 가 남의 글에 단 댓글" });
   // no authorId anywhere on public docs
   assert.ok(!("authorId" in ((await db.collection("bamboo_posts").doc(postId).get()).data() ?? {})));
   await call(reportBambooContent, B, { contentType: "bamboo_post", postId, reason: "스팸·광고" });
   const report = (await db.collection("reports").where("reporterId", "==", B).get()).docs[0];
-  await (decideCommunityReport as unknown as Runnable).run({
-    data: { reportId: report.id, decision: "suspend", reason: "테스트" }, auth: ops, rawRequest: {},
+  // The closed report is read below: a report outlives its decision only under a legal hold
+  // (report-closure contract of 2026-12-12; the destroyed case is the dismissal at the end).
+  await report.ref.update({
+    legalHold: true,
+    caseLegalHold: {
+      basisCode: "serious_incident_evidence", ownerRole: "safety_lead",
+      reviewAt: Timestamp.fromMillis(Date.now() + 90 * 24 * 3600_000), setAt: Timestamp.now(), setBy: "op_seed",
+    },
   });
+  // FND-MOD-3: a suspension alone no longer hides everything the account wrote. Hiding ALL of it is an
+  // explicit content action with a recorded safety need; it still finds the content through the private
+  // ownership mappings only (the public documents carry no author).
+  const decided = await (decideCommunityReport as unknown as Runnable).run({
+    data: { reportId: report.id, decision: "suspend", reason: "테스트", contentAction: "hide_all", safetyNeedCode: "spam_flood" },
+    auth: ops, rawRequest: {},
+  }) as Record<string, unknown>;
+  assert.equal(decided.contentAction, "hide_all");
+  assert.equal(decided.contentHideComplete, true);
   const post = (await db.collection("bamboo_posts").doc(postId).get()).data() ?? {};
-  const comment = (await db.collection("bamboo_posts").doc(postId).collection("comments").doc(commentId).get()).data() ?? {};
+  const foreignComment = (await db.collection("bamboo_posts").doc(foreignPostId).collection("comments").doc(foreignCommentId).get()).data() ?? {};
   assert.deepEqual([post.isDeleted, post.moderationHidden], [true, true]);
-  assert.deepEqual([comment.isDeleted, comment.moderationHidden], [true, true]);
+  assert.deepEqual([foreignComment.isDeleted, foreignComment.moderationHidden], [true, true]);
+  for (const hiddenDoc of [post, foreignComment]) {
+    for (const field of BAMBOO_PUBLIC_IDENTITY_FIELDS) assert.ok(!(field in hiddenDoc), `hidden content keeps no ${field}`);
+  }
+  // FND-MOD-1: A's comment under A's OWN hidden post is not rewritten (a comment stream that was open
+  // before the hide must not see exactly the post author's comments leave the thread). It is unreadable
+  // through its hidden post and recorded on the hide job, which names no account on the public side.
+  const comment = (await db.collection("bamboo_posts").doc(postId).collection("comments").doc(commentId).get()).data() ?? {};
+  assert.deepEqual([comment.isDeleted, comment.moderationHidden], [false, undefined]);
+  const held = await db.collection("moderation_content_hide_jobs").doc(String(decided.hideJobId)).collection("items")
+    .where("underHeldPost", "==", true).get();
+  assert.deepEqual(held.docs.map((item) => item.get("path")), [`bamboo_posts/${postId}/comments/${commentId}`]);
+  // another account's content is untouched
+  assert.equal(((await db.collection("bamboo_posts").doc(foreignPostId).get()).data() ?? {}).isDeleted, false);
   assert.equal((await db.collection("users").doc(A).get()).data()?.status, "suspended");
   assert.equal((await report.ref.get()).data()?.status, "actioned");
 
@@ -321,8 +352,14 @@ test("moderation: suspending a mapped owner hides their redacted content via the
   await expectCode((decideCommunityReport as unknown as Runnable).run({
     data: { reportId: unresolved.id, decision: "suspend", reason: "x" }, auth: ops, rawRequest: {},
   }), "invalid-argument");
-  await (decideCommunityReport as unknown as Runnable).run({
+  const dismissed = await (decideCommunityReport as unknown as Runnable).run({
     data: { reportId: unresolved.id, decision: "dismiss", reason: "작성자 미확정" }, auth: ops, rawRequest: {},
-  });
-  assert.equal((await unresolved.ref.get()).data()?.status, "dismissed");
+  }) as Record<string, unknown>;
+  // Report-closure contract of 2026-12-12: a dismissed report that nothing holds is destroyed with its
+  // material (the kept-and-readable `status: "dismissed"` is pinned on a legal-held report in
+  // communityModeration.emulator-test.ts M5).
+  assert.equal(dismissed.decision, "dismiss");
+  assert.equal(dismissed.materialDestroyed, true);
+  assert.equal((await unresolved.ref.get()).exists, false);
+  assert.equal(((await db.collection("bamboo_posts").doc(legacy).get()).data() ?? {}).isDeleted, false, "a dismissal hides nothing");
 });

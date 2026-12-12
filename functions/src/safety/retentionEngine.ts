@@ -61,6 +61,17 @@ import {
   validateReviewExtension,
 } from "./retentionPolicy";
 import {
+  MODERATION_ALERT_COLLECTION,
+  MODERATION_AUDIT_COLLECTION,
+  REPORTER_REVIEW_ALERT_AFTER_MS,
+  REPORT_COLLECTION,
+  isClosedReportStatus,
+  isReporterReviewOpen,
+  purgeReportReferences,
+  reporterReviewAlertId,
+  settleClosedReport,
+} from "./reportClosure";
+import {
   findIdentityRefsByUid,
   findOpenReportIdsAgainst,
   identityRetention,
@@ -79,7 +90,16 @@ export const SAFETY_RETENTION_CHECKPOINTS = {
   appeals: "safetyRetentionAppeals",
   reviews: "safetyRetentionReviews",
   hideJobs: "safetyRetentionContentHideJobs",
+  reports: "safetyRetentionReports",
+  moderationAlerts: "safetyRetentionModerationAlerts",
+  moderationAudits: "safetyRetentionModerationAudits",
 } as const;
+
+/** The audit records that belong to one sanction record and go with it. */
+function sanctionAuditRefs(db: Firestore, sanctionId: string): DocumentReference[] {
+  const audits = db.collection(MODERATION_AUDIT_COLLECTION);
+  return [audits.doc(sanctionId), audits.doc(`lift_${sanctionId}`.slice(0, 128))];
+}
 
 /**
  * `moderation_content_hide_jobs` (communityContentHideJob.ts; the name is
@@ -324,6 +344,9 @@ async function handleIdentity(
         if (!sanctionIsDue(summary, nowMs)) continue;
         delete state.sanctions[sanctionId];
         transaction.delete(db.collection(SAFETY_SANCTION_COLLECTION).doc(sanctionId));
+        // The sanction's audit record (operator, reason, the sanctioned uid)
+        // is part of the sanction record: it does not outlive it.
+        for (const auditRef of sanctionAuditRefs(db, sanctionId)) transaction.delete(auditRef);
         local.sanctionsDeleted += 1;
       }
     }
@@ -435,6 +458,15 @@ export type SafetyRetentionSummary = IdentityCounters & {
   hideJobs: ScanSummary;
   hideJobsDeleted: number;
   appealTicketsDeleted: number;
+  /** Report closure (safety/reportClosure.ts). */
+  reports: ScanSummary;
+  closedReportsDestroyed: number;
+  closedReportsHeld: number;
+  reporterReviewAlerts: number;
+  moderationAlerts: ScanSummary;
+  moderationAudits: ScanSummary;
+  /** Reports that were already gone and whose leftover references were removed. */
+  orphanReportReferencesPurged: number;
 };
 
 export async function runSafetyRetention(
@@ -466,6 +498,84 @@ export async function runSafetyRetention(
     limits
   );
 
+  // ---- report closure ----------------------------------------------------
+  // A closed report is destroyed with its material unless a purpose holds it
+  // (legal hold, unfinished follow-up, open reporter review, pending appeal);
+  // the request that closed it normally did this already. Here: every closed
+  // report that still exists is re-evaluated (a hold ended, a request died),
+  // and references to a report that is gone are removed (a cleanup that did
+  // not finish). An OPEN report is not touched, whatever its age and whether
+  // or not its target has withdrawn: it keeps the target's identity as an
+  // open case until an operator closes it.
+  const goneChecked = new Map<string, boolean>();
+  let orphanReportReferencesPurged = 0;
+  const purgeIfReportGone = async (reportId: string): Promise<boolean> => {
+    const known = goneChecked.get(reportId);
+    if (known !== undefined) return known;
+    const gone = !(await db.collection(REPORT_COLLECTION).doc(reportId).get()).exists;
+    goneChecked.set(reportId, gone);
+    if (gone) {
+      await purgeReportReferences(db, reportId, { nowMs });
+      orphanReportReferencesPurged += 1;
+    }
+    return gone;
+  };
+  let closedReportsDestroyed = 0;
+  let closedReportsHeld = 0;
+  let reporterReviewAlerts = 0;
+  const reports = await scanCollection(
+    db,
+    REPORT_COLLECTION,
+    SAFETY_RETENTION_CHECKPOINTS.reports,
+    async (ref) => {
+      const snapshot = await ref.get();
+      if (!snapshot.exists) return;
+      const data = (snapshot.data() ?? {}) as Record<string, unknown>;
+      if (!isClosedReportStatus(data.status)) return;
+      const outcome = await settleClosedReport(db, ref.id, { nowMs });
+      if (outcome.state === "destroyed") {
+        closedReportsDestroyed += 1;
+        goneChecked.set(ref.id, true);
+        return;
+      }
+      if (outcome.state !== "held") return;
+      closedReportsHeld += 1;
+      // The follow-up about the reporter has no automatic end (no period is
+      // decided): an operator is reminded once when it is open past the SLA.
+      const openedAtMs = toMillis((data.reporterReview as { openedAt?: unknown } | undefined)?.openedAt);
+      if (
+        isReporterReviewOpen(data) && openedAtMs !== null &&
+        nowMs - openedAtMs >= REPORTER_REVIEW_ALERT_AFTER_MS
+      ) {
+        try {
+          await db.collection(MODERATION_ALERT_COLLECTION).doc(reporterReviewAlertId(ref.id)).create({
+            reportId: ref.id, level: "reporter_review",
+            // Same split as the console (communityModeration.moderationQueueOf):
+            // an account report carries a `source` too ("profile", "chat").
+            queue: [data.contentType, data.source].some((v) => typeof v === "string" && v.trim().startsWith("bamboo")) ||
+              data.reportKind === "community" ? "bamboo" : "account",
+            dataPartition: data.dataPartition === "play_review" ? "play_review" : "production",
+            createdAt: Timestamp.fromMillis(nowMs), unread: true,
+          });
+          reporterReviewAlerts += 1;
+        } catch (error) {
+          if ((error as { code?: unknown } | null)?.code !== 6) throw error;
+        }
+      }
+    },
+    limits
+  );
+  const referenceScan = (collection: string, checkpoint: string) => scanCollection(
+    db, collection, checkpoint,
+    async (ref) => {
+      const reportId: unknown = (await ref.get()).get("reportId");
+      if (typeof reportId === "string" && SAFE_ID.test(reportId)) await purgeIfReportGone(reportId);
+    },
+    limits
+  );
+  const moderationAlerts = await referenceScan(MODERATION_ALERT_COLLECTION, SAFETY_RETENTION_CHECKPOINTS.moderationAlerts);
+  const moderationAudits = await referenceScan(MODERATION_AUDIT_COLLECTION, SAFETY_RETENTION_CHECKPOINTS.moderationAudits);
+
   // Sanctions that no identity owns: an account without a verified mailbox,
   // or an identity that is gone. Their own retention decides.
   let orphanSanctionsDeleted = 0;
@@ -478,10 +588,16 @@ export async function runSafetyRetention(
       if (!snapshot.exists) return;
       const data = (snapshot.data() ?? {}) as Record<string, unknown>;
       if (data.legalHold === true) return;
+      // A pointer to a report that was destroyed (its cleanup did not finish).
+      const sourceReportId = data.sourceReportId;
+      if (typeof sourceReportId === "string" && SAFE_ID.test(sourceReportId)) await purgeIfReportGone(sourceReportId);
       if (await identityExists(db, data.identityId)) return;
       const expiresAtMs = toMillis(data.expiresAt);
       if (expiresAtMs === null || nowMs < expiresAtMs) return;
       await ref.delete();
+      const batch = db.batch();
+      for (const auditRef of sanctionAuditRefs(db, ref.id)) batch.delete(auditRef);
+      await batch.commit();
       orphanSanctionsDeleted += 1;
     },
     limits
@@ -552,7 +668,12 @@ export async function runSafetyRetention(
       const snapshot = await ref.get();
       if (!snapshot.exists) return;
       const data = (snapshot.data() ?? {}) as Record<string, unknown>;
+      const jobReportId = data.reportId;
+      if (typeof jobReportId === "string" && SAFE_ID.test(jobReportId)) await purgeIfReportGone(jobReportId);
       if (data.legalHold === true || data.status !== "done") return;
+      // FND-MOD-4: the content of an overturned sanction waits for an
+      // operator decision (restore / keep hidden); the record is needed for it.
+      if (data.contentReview === "pending" || data.contentReview === "restoring") return;
       const sanctionId =
         typeof data.sanctionId === "string" && SAFE_ID.test(data.sanctionId)
           ? data.sanctionId
@@ -573,6 +694,12 @@ export async function runSafetyRetention(
         }
       }
       await db.recursiveDelete(ref);
+      // The decisions about this record go with it.
+      const batch = db.batch();
+      for (const kind of ["restore", "keep"]) {
+        batch.delete(db.collection(MODERATION_AUDIT_COLLECTION).doc(`hc_${kind}_${ref.id}`.slice(0, 128)));
+      }
+      await batch.commit();
       hideJobsDeleted += 1;
     },
     limits
@@ -593,6 +720,13 @@ export async function runSafetyRetention(
     hideJobs,
     hideJobsDeleted,
     appealTicketsDeleted,
+    reports,
+    closedReportsDestroyed,
+    closedReportsHeld,
+    reporterReviewAlerts,
+    moderationAlerts,
+    moderationAudits,
+    orphanReportReferencesPurged,
   };
   logger.info("safety retention run", summary);
   return summary;

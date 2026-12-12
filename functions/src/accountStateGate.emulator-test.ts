@@ -18,13 +18,16 @@ import { getFirestore } from "firebase-admin/firestore";
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error("FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec`.");
 }
+// FND-AUTHX-4: the contact-sync callable stores keyed ids only and answers
+// `unavailable` without its key (covered by contactBlocks.emulator-test C14).
+process.env.PHONE_HASH_HMAC_KEY = "emulator-test-authz-gate-phone-hash-key-0123456789abcdef";
 
 // index.ts performs initializeApp(); only import here.
+import * as indexModule from "./index";
 import {
   getCommunityModerationAccess,
   getPlayReviewFeed,
   recordTermsAcceptance,
-  sendStudentVerificationEmail,
   spendHearts,
   syncContactBlocks,
   syncKakaoTalkFriendBlocks,
@@ -75,7 +78,7 @@ async function outcome(promise: Promise<unknown>): Promise<{ code: string; detai
 
 const session = (uid: string, claims: Record<string, unknown> = {}): Auth => ({ uid, token: claims });
 const TERMS = {
-  version: "2026-05-16",
+  version: "2026-12-12",
   acceptedDocumentIds: ["termsOfService", "privacyPolicy", "kakaoNamePhone", "ageOver20"],
 };
 
@@ -151,19 +154,25 @@ test("G4 contact sync: needs the caller's own active account document", async ()
   }
 });
 
-test("G5 legacy verification mail: unverified active account reaches the mail step, restricted account does not", async () => {
-  const data = { email: "someone@yonsei.ac.kr", requestId: "request_id_0123456789" };
-  const unverified = fresh("legacy");
-  await seedUser(unverified, { isStudentVerified: false, studentEmail: null });
-  const reached = await outcome(call(sendStudentVerificationEmail, session(unverified), data));
-  // No mail sender is configured under test: the refusal comes from AFTER the gate.
-  assert.equal(reached.code, "failed-precondition");
-  assert.equal(reached.detail, null);
+test("G5 the legacy verification mail callable is gone (FND-SAFE-4): index exports no Kakao-session issuance or completion", async () => {
+  const index = indexModule as Record<string, unknown>;
+  assert.equal("sendStudentVerificationEmail" in index, false);
+  assert.equal("completeStudentEmailLink" in index, false);
+});
 
-  const suspended = fresh("legacy_suspended");
-  await seedUser(suspended, { isStudentVerified: false, studentEmail: null, ...RESTRICTED.suspended });
-  const refused = await outcome(call(sendStudentVerificationEmail, session(suspended), data));
-  assert.deepEqual([refused.code, refused.detail], ["permission-denied", "account_suspended"]);
+test("G5b re-consent with the previous terms version is refused with the terms error shape, nothing recorded", async () => {
+  const uid = fresh("oldterms");
+  await seedUser(uid, { termsAcceptance: { schemaVersion: 1, version: "2026-05-16" } });
+  const refused = await outcome(call(recordTermsAcceptance, session(uid), { ...TERMS, version: "2026-05-16" }));
+  assert.deepEqual([refused.code, refused.detail], ["failed-precondition", "terms_version_outdated"]);
+  assert.equal(
+    (await db.collection("users").doc(uid).get()).get("termsAcceptance.version"),
+    "2026-05-16",
+    "the stored acceptance is never rewritten by a refused call"
+  );
+  // The same account re-accepts the current version through the same call.
+  assert.equal((await call(recordTermsAcceptance, session(uid), TERMS)).recorded, true);
+  assert.equal((await db.collection("users").doc(uid).get()).get("termsAcceptance.version"), "2026-12-12");
 });
 
 test("G6 legacy Kakao friend sync (real callable, mocked Kakao): wrong-app token and restricted account are refused", async () => {

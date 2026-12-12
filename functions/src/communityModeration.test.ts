@@ -301,9 +301,11 @@ test("NEW-25: every console callable is App Check enforced and passes the operat
     assert.match(handler.trimStart().split("\n")[0], /await requireOperations\(firestore, request\.auth\);$/);
   }
   // The second console file (M4 / M5): same wrapper, same first statement.
-  assert.equal(safetyConsoleSource.split("onCall(").length - 1, 9);
+  // 11 = the nine of M4 / M5 + listCommunityHiddenContent and
+  // decideCommunityHiddenContent (FND-MOD-3 / FND-MOD-4), both operator-only.
+  assert.equal(safetyConsoleSource.split("onCall(").length - 1, 11);
   const safetyHandlers = safetyConsoleSource.split(/onCall\(withAppCheck\(\), async \(request\) => \{/).slice(1);
-  assert.equal(safetyHandlers.length, 9);
+  assert.equal(safetyHandlers.length, 11);
   for (const handler of safetyHandlers) {
     assert.match(handler.trimStart().split("\n")[0], /await requireOperations\(firestore, request\.auth\);$/);
   }

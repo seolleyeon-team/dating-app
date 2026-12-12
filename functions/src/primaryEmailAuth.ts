@@ -56,8 +56,18 @@ const PRIMARY_AUTH_REQUEST_TTL_MS = 31 * 24 * 60 * 60 * 1000;
 const PRIMARY_AUTH_LEGACY_RESEND_COOLDOWN_MS = 60 * 1000;
 // Terms gate (terms-gate-contract §2/§3). One repo-wide version covers all four
 // required documents — there are no per-document versions.
-export const CURRENT_TERMS_VERSION = "2026-05-16";
-export const SUPPORTED_TERMS_VERSIONS: readonly string[] = ["2026-05-16"];
+//
+// 2026-12-12: the revised notice. There is no old-client compatibility, so the
+// previous version ("2026-05-16") is NOT supported any more: a send, a
+// completion of a NEW account or a recordTermsAcceptance call that carries it
+// is refused with `terms_version_outdated`. A stored acceptance of an older
+// version is never rewritten by the server on its own — the account keeps
+// signing in (existing accounts are not terms-gated server-side), the
+// completion reports the stored version and the client routes the user to the
+// terms screen, whose re-acceptance arrives as a payload of the current
+// version.
+export const CURRENT_TERMS_VERSION = "2026-12-12";
+export const SUPPORTED_TERMS_VERSIONS: readonly string[] = ["2026-12-12"];
 // `ageOver18` is NOT a UI item and MUST NOT be fabricated in any record.
 export const REQUIRED_TERMS_DOCUMENT_IDS: readonly string[] = [
   "termsOfService",
@@ -326,7 +336,7 @@ export function evaluatePrimaryEmailLinkToken(params: {
   const createdAt = toDate(tokenData.createdAt);
   const expiresAt = toDate(tokenData.expiresAt);
   const nowMs = params.now.getTime();
-  // Same expiry + clock-skew policy as the legacy completion: a missing or
+  // Expiry + clock-skew policy: a missing or
   // malformed timestamp is expired, and a createdAt more than 5 minutes in
   // the future is a planted/clock-skewed document.
   if (
@@ -618,6 +628,25 @@ function accountError(reason: PrimaryEmailAccountRejection): HttpsError {
         "이미 다른 연세 이메일로 인증된 계정이에요."
       );
   }
+}
+
+/**
+ * FND-AUTHX-12: completions of ONE mailbox all write the same binding
+ * document, so the engine serialises them (no query is involved). When more
+ * of them arrive at once than the transaction's own retries absorb, the engine
+ * gives up with ABORTED (gRPC code 10) and nothing has been written. That
+ * must reach the caller as a typed, retryable refusal - not as the anonymous
+ * `internal` a raw engine error becomes - because the same link works on the
+ * next attempt.
+ */
+export function completionContentionError(error: unknown): HttpsError | null {
+  if (error instanceof HttpsError) return null;
+  if ((error as { code?: unknown } | null)?.code !== 10) return null;
+  return new HttpsError(
+    "aborted",
+    "요청이 몰리고 있어요. 잠시 후 다시 시도해주세요.",
+    { detail: "completion_contended" }
+  );
 }
 
 // =============================================================================
@@ -930,8 +959,9 @@ export function createSendPrimaryStudentEmailLinkFunction(
           { merge: true }
         );
         logger.info("primary auth email accepted by provider", {
+          // FND-AUTHX-8: no mailbox hash (or fragment of one) in a log line.
+          // The request id is a client-generated random value, not identity.
           requestIdHash: sha256Hex(clientRequestId).slice(0, 12),
-          emailHashPrefix: emailHash.slice(0, 12),
           sendGeneration: reservation.sendGeneration,
         });
         return { accepted: true, duplicate: false };
@@ -1073,10 +1103,11 @@ export function createCompletePrimaryStudentEmailAuthFunction(
       const storedBindingData = bindingSnapshot.exists
         ? ((bindingSnapshot.data() ?? {}) as Record<string, unknown>)
         : null;
-      // P0-1: a `pending` reservation only records that some account ASKED
-      // for a legacy verification mail. It is not ownership and must never
-      // resolve this Firebase-verified mailbox into that account, so it is
-      // treated as absent (and overwritten below when this login confirms).
+      // P0-1: a `pending` reservation is a leftover of the removed legacy
+      // issuance (some account once ASKED for a verification mail). It is not
+      // ownership and must never resolve this Firebase-verified mailbox into
+      // that account, so it is treated as absent (and overwritten below when
+      // this login confirms).
       const bindingData = isConfirmedStudentEmailBinding(storedBindingData)
         ? storedBindingData
         : null;
@@ -1101,11 +1132,10 @@ export function createCompletePrimaryStudentEmailAuthFunction(
         data: Record<string, unknown>;
       }> = [];
       let authUidUserData: Record<string, unknown> | null = null;
-      // The account a binding of ANY status names is read by id. It is the
-      // only account the hosted verification page (Rules) can stamp this
-      // mailbox onto — Rules honour that write only for the account the
-      // binding names — so a concurrent hosted write serialises on this read
-      // exactly as it did on the range lock of the former query.
+      // The account a binding of ANY status names is read by id: under a
+      // leftover reservation it may be a legacy holder the hosted page once
+      // stamped without confirming the binding. (No client can write
+      // `studentEmail` any more, so nothing races this read.)
       const namedAppUserId = asNonEmptyString(storedBindingData?.appUserId);
       if (namedAppUserId && !userSnapshotById.has(namedAppUserId)) {
         userSnapshotById.set(
@@ -1235,7 +1265,6 @@ export function createCompletePrimaryStudentEmailAuthFunction(
           buildStudentEmailBindingDoc({
             appUserId: decision.appUserId,
             emailHash,
-            status: "confirmed",
             resetCreatedAt: true,
           }),
           { merge: true }
@@ -1267,7 +1296,9 @@ export function createCompletePrimaryStudentEmailAuthFunction(
           ? terms.version
           : readStoredTermsVersion(decision.userData),
       };
-    }));
+    })).catch((error: unknown) => {
+      throw completionContentionError(error) ?? error;
+    });
 
     // Safety lifecycle: the block edges of the mailbox's previous account
     // are re-created for this uid BEFORE a session is minted (idempotent; a
