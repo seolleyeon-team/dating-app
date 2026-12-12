@@ -37,6 +37,7 @@
     "WRITE_LEGACY_ONBOARDING_PHOTO_URLS"
   ],
   "secret_parameter_names": [
+    "PHONE_HASH_HMAC_KEY",
     "PLAY_REVIEW_ENABLED",
     "PLAY_REVIEW_FIREBASE_UID",
     "PLAY_REVIEW_LOGIN_ID",
