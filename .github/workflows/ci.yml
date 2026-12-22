@@ -1173,7 +1173,9 @@ jobs:
           # then checked explicitly so a silent install failure is visible.
           if [ -f recsys/requirements.txt ]; then pip install -r recsys/requirements.txt || true; fi
           pip install "httpx>=0.27.0,<1.0.0" "Flask>=3.0.0,<4.0.0"
-          python -c "import numpy, pandas, scipy, implicit, PIL, sklearn, httpx, flask; print('python-full dependencies ok')"
+          python -c "import numpy, pandas, PIL, sklearn, httpx, flask; print('python-full dependencies ok')"
+          # The recommender scale suite (tests/test_recsys_scale_synthetic.py) must run, not skip.
+          python -c "import scipy, implicit; print('recommender scale-suite dependencies ok')"
       - run: pytest -q tests --junitxml=python-full-results.xml
         env:
           PYTHONPATH: .
