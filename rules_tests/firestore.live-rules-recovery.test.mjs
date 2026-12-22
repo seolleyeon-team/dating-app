@@ -52,6 +52,9 @@ async function seedChatRoom(uid, accountFields = {}, { seedUser = true } = {}) {
       await setDoc(doc(db, "users", uid), {
         kakaoUserId: uid,
         nickname: "chat user",
+        // OWNER-Q-07: the cases below vary the account STATE of a verified
+        // account; the verification gate has its own tests (directwrites).
+        isStudentVerified: true,
         ...accountFields,
       });
     }

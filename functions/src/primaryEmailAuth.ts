@@ -18,6 +18,11 @@ import {
 } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
 import {
+  OPTIONAL_CONSENT_EVENTS_FIELD,
+  appendOptionalConsentEvents,
+  type OptionalConsentKey,
+} from "./optionalConsentLog";
+import {
   SAFETY_IDENTITY_HMAC_KEY as SANCTION_IDENTITY_HMAC_KEY,
   identityCandidatesForMailbox,
 } from "./safety/identity";
@@ -249,6 +254,49 @@ export function buildTermsAcceptanceRecord(params: {
     source: params.source,
     optionalConsents: normalizeOptionalConsents(params.optionalConsents),
     optionalUpdatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+/**
+ * The write of a terms acceptance on an EXISTING account (the re-consent
+ * callable and the sign-in of a returning user), inside the caller's
+ * transaction. `userData` is the document that transaction read.
+ *
+ * - The stored record already is of this version: nothing is written. The
+ *   acceptance time of a version is the time it was first accepted; a second
+ *   submission of the same version neither re-stamps it nor touches the
+ *   optional consents (their authority after sign-up is the consent
+ *   callables, so a stale device copy of the terms screen cannot bring a
+ *   withdrawn consent back).
+ * - A different (new) version: the fresh record is written with the optional
+ *   consents the person chose on that screen, and every optional consent
+ *   whose value changes gets a log entry.
+ *
+ * Returns the merge patch for `users/{uid}`, or null when nothing is written.
+ */
+export function termsAcceptancePatchForExistingAccount(
+  userData: Record<string, unknown> | null | undefined,
+  accepted: {
+    version: string;
+    optionalConsents: TermsOptionalConsents;
+    source: TermsAcceptanceSource;
+  },
+  nowMs: number
+): Record<string, unknown> | null {
+  if (readStoredTermsVersion(userData) === accepted.version) return null;
+  const next: Record<OptionalConsentKey, boolean> = {
+    marketing: accepted.optionalConsents.marketing === true,
+    push: accepted.optionalConsents.push === true,
+    email: accepted.optionalConsents.email === true,
+  };
+  const appended = appendOptionalConsentEvents(userData, next, {
+    source: "reconsent",
+    termsVersion: accepted.version,
+    nowMs,
+  });
+  return {
+    termsAcceptance: buildTermsAcceptanceRecord(accepted),
+    ...(appended ? { [OPTIONAL_CONSENT_EVENTS_FIELD]: appended.events } : {}),
   };
 }
 
@@ -1245,14 +1293,19 @@ export function createCompletePrimaryStudentEmailAuthFunction(
             lastLoginAt: FieldValue.serverTimestamp(),
             // A returning user who re-accepted a bumped version at login gets
             // the fresh record; without a proof the stored one is untouched.
+            // OWNER-Q-04: a sign-in that carries the version already stored
+            // changes nothing — neither the acceptance time nor the optional
+            // consents (see termsAcceptancePatchForExistingAccount).
             ...(terms.ok
-              ? {
-                  termsAcceptance: buildTermsAcceptanceRecord({
+              ? termsAcceptancePatchForExistingAccount(
+                  storedUserData.get(decision.appUserId) ?? decision.userData,
+                  {
                     version: terms.version,
                     optionalConsents: terms.optionalConsents,
                     source: "primary_auth_token",
-                  }),
-                }
+                  },
+                  nowMs
+                ) ?? {}
               : {}),
           },
           { merge: true }

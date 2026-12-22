@@ -42,10 +42,10 @@ import {
   refundsOf,
   seedApplicant,
   tagGenerator,
+  vacateSeat,
 } from "./testing/emulatorFixtures";
 import {
   fillBlindMeetingVacancies,
-  leaveBlindMeeting,
 } from "./automaticReplacement";
 import { cancelMeeting, runMatchingForDate } from "./orchestrator";
 import { cancelBlindMeetingParty, ensureBlindMeetingParty } from "./party";
@@ -299,8 +299,8 @@ test("deletion racing the replacement fill: a remaining member is either seated 
     const tag = tagOf();
     const { meetingId, males } = await matchMeeting(tag, dateKey);
     // Two male seats open; nobody is waiting, so the search stays open.
-    await leaveBlindMeeting({ meetingId, userId: males[0] });
-    await leaveBlindMeeting({ meetingId, userId: males[1] });
+    await vacateSeat({ meetingId, userId: males[0] });
+    await vacateSeat({ meetingId, userId: males[1] });
     assert.equal((await meetingData(meetingId)).replacementSearchActive, true);
     const members = [1, 2].map((i) => `${tag}_p${i}`);
     const partyId = await formParty(members, "male", "ready", [dateKey]);

@@ -40,6 +40,7 @@ import {
   readBlindMeetingGender,
   validateBlindThreeVsThreeParticipants,
 } from "./genderBalance";
+import { finalRosterSharesCampusLifeZone } from "./automaticReplacement";
 import { openGroupChatForConfirmedMeeting } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
 import {
@@ -214,6 +215,20 @@ export async function inspectLegacyMatch(meeting: MeetingDoc): Promise<string[]>
     const singleGenderTeams =
       teamGenders.every((genders) => genders.size === 1 && !genders.has(null)) &&
       [...teamGenders[0]][0] !== [...teamGenders[1]][0];
+    // T03 / FND-ZONE: the campus-life-zone gate of the canonical match
+    // (every member has a valid zone and all six share one). Only for a
+    // meeting this path is about to confirm; the commit-time check is the
+    // gate of the transition in confirmLegacyAwaitingAcceptanceMeeting.
+    if (
+      meeting.status === "awaiting_acceptance" &&
+      !finalRosterSharesCampusLifeZone({
+        users: userSnaps,
+        newcomerIds: new Set(),
+        vacatedSeatIds: new Set(),
+      })
+    ) {
+      reasons.push("campus_life_zone");
+    }
     if (!singleGenderTeams) {
       reasons.push("team_gender_split");
     }
@@ -284,10 +299,40 @@ export async function confirmLegacyAwaitingAcceptanceMeeting(
   const wasAwaiting = meeting.status === "awaiting_acceptance";
   if (wasAwaiting) {
     // FSM 전이를 먼저 통과시킨다. 동시 실행이면 최신 상태를 재확인한다.
-    const confirmed = await transitionMeetingStatus(meetingId, "confirmed", {
-      confirmedAt: FieldValue.serverTimestamp(),
-      legacyAcceptanceNormalizedAt: FieldValue.serverTimestamp(),
-    });
+    // T03: the campus-life-zone gate of the canonical match is re-checked in
+    // the SAME transaction as the transition, on the six users documents read
+    // by id (what createMeetingFromProposal and the replacement fill check at
+    // commit time). A missing document, a missing / non-canonical zone or an
+    // empty intersection refuses the confirmation and writes nothing.
+    let zoneRefused = false;
+    const confirmed = await transitionMeetingStatus(
+      meetingId,
+      "confirmed",
+      {
+        confirmedAt: FieldValue.serverTimestamp(),
+        legacyAcceptanceNormalizedAt: FieldValue.serverTimestamp(),
+      },
+      {
+        refs: meeting.participantIds.map((userId) =>
+          db().collection("users").doc(userId)
+        ),
+        allows: (users) => {
+          zoneRefused = !finalRosterSharesCampusLifeZone({
+            users,
+            newcomerIds: new Set(),
+            vacatedSeatIds: new Set(),
+          });
+          return !zoneRefused;
+        },
+      }
+    );
+    if (zoneRefused) {
+      logger.warn("blindMeeting legacy confirm skipped: match not intact", {
+        meetingId,
+        reasons: ["campus_life_zone"],
+      });
+      return false;
+    }
     if (!confirmed) {
       const latest = await loadMeeting(meetingId);
       if (latest.status !== "confirmed" && latest.status !== "chat_open") {

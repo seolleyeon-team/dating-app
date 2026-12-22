@@ -299,3 +299,39 @@ export async function requireActiveAccount(
   await normaliseEndedTimedSuspension(firestore, uid, data);
   return data;
 }
+
+/**
+ * OWNER-Q-07: ordinary participation needs a verified school mailbox. The
+ * same test resolveAuthedAppUser (index.ts) applies: the server-written
+ * `isStudentVerified` flag and the server-written mailbox of the school
+ * domain. Both fields are written only by the sign-in completion that binds
+ * the mailbox; no client allow-list of firestore.rules names them.
+ */
+export function hasVerifiedSchoolMailbox(
+  data: Record<string, unknown> | null | undefined
+): boolean {
+  const mailbox =
+    typeof data?.studentEmail === "string" ? data.studentEmail.trim().toLowerCase() : "";
+  return data?.isStudentVerified === true && mailbox.endsWith("@yonsei.ac.kr");
+}
+
+/**
+ * requireActiveAccount plus the verified mailbox: the gate of a callable that
+ * is ordinary participation (a meeting action, a stamp) but does not go
+ * through resolveAuthedAppUser. The Play Review accounts have no mailbox and
+ * are served by resolvePlayReviewUser, never by this gate.
+ */
+export async function requireVerifiedActiveAccount(
+  firestore: Firestore,
+  uid: string
+): Promise<Record<string, unknown>> {
+  const data = await requireActiveAccount(firestore, uid);
+  if (!hasVerifiedSchoolMailbox(data)) {
+    throw new HttpsError(
+      "failed-precondition",
+      "학생 인증이 완료된 계정으로 다시 로그인해주세요.",
+      { detail: "student_verification_required" }
+    );
+  }
+  return data;
+}

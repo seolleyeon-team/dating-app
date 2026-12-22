@@ -35,16 +35,15 @@ import {
   loadPolicy,
   startPaidBlindMeetingDna,
 } from "./store";
-import { fillBlindMeetingVacancies, leaveBlindMeeting } from "./automaticReplacement";
+import { fillBlindMeetingVacancies } from "./automaticReplacement";
 import { bestGroup, type Candidate } from "./matching";
 import {
   createMeetingFromProposal,
-  requestCancellation,
   resolveMutualMatches,
   respondReplacementOffer,
   runMatchingForDate,
 } from "./orchestrator";
-import { isolate, matchMeeting, meetingData, seedApplicant } from "./testing/emulatorFixtures";
+import { isolate, matchMeeting, meetingData, openReplacementOffers, seedApplicant, vacateSeat } from "./testing/emulatorFixtures";
 import { FieldValue } from "firebase-admin/firestore";
 
 const tagOf = tagGenerator("zg");
@@ -220,7 +219,7 @@ test("F: a replacement is seated only when everybody who will hold a seat shares
   const dateKey = dateKeyInWindow(6);
   const tag = tagOf();
   const { meetingId, males, females } = await matchMeeting(tag, dateKey);
-  await leaveBlindMeeting({ meetingId, userId: males[0] });
+  await vacateSeat({ meetingId, userId: males[0] });
   const newcomer = `${tag}_x`;
   await seedApplicant(newcomer, "male", [dateKey]);
 
@@ -258,7 +257,7 @@ test("F: an offered replacement joins only when the joiner and everybody who kee
   const newcomer = `${tag}_y`;
   await seedApplicant(newcomer, "male", [dateKey]);
   // The offer is made while all seven share the zone.
-  await requestCancellation({ meetingId, userId: males[0], reason: "schedule", emergency: false });
+  await openReplacementOffers({ meetingId, userId: males[0] });
   const offers = await firestore()
     .collection("blindMeetingReplacementOffers")
     .where("meetingId", "==", meetingId)

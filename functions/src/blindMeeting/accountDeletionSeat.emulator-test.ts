@@ -42,9 +42,11 @@ import {
 } from "../avatarCleanup";
 import {
   fillBlindMeetingVacancies,
-  leaveBlindMeeting,
   processBlindMeetingReplacementSearches,
 } from "./automaticReplacement";
+// D-G: no user request vacates a seat any more; the vacancy these tests start
+// from is produced by the shared seat-release transition (fixture).
+import { recordPaidSeat, vacateSeat } from "./testing/emulatorFixtures";
 import { runMatchingForDate } from "./orchestrator";
 
 let db: Firestore;
@@ -280,6 +282,9 @@ test("delete before the meeting starts (schedule confirmed): seat released; when
   }, { merge: true });
   const deleted = males[2];
   const others = [...males, ...females].filter((uid) => uid !== deleted);
+  // D-I (AUD-10): the refund is the seat's actual deduction, so the remaining
+  // seats of this fixture are seats that were paid for (30 each).
+  for (const uid of others) await recordPaidSeat(uid);
 
   await deleteAccount(deleted);
   await assertSeatReleased(meetingId, deleted, others);
@@ -297,9 +302,16 @@ test("delete before the meeting starts (schedule confirmed): seat released; when
   assert.equal(meeting.replacementSearchActive, false);
   for (const uid of others) {
     assert.equal(await heartBalanceOf(uid), 30, `${uid}: refunded exactly once`);
+    // D-I (AUD-10). This asserted "one ledger entry" for a seat with no
+    // deduction at all — a refund of a fixed 30 for a free seat, which is
+    // forbidden now (asserted as refused in refundByDeduction). The seat has
+    // its deduction; what is asserted is the deduction plus exactly ONE
+    // refund of it.
     const ledger = await heartTransactionsOf(uid);
-    assert.equal(ledger.length, 1, `${uid}: one ledger entry`);
-    assert.deepEqual([ledger[0].type, ledger[0].amount, ledger[0].resourceId], ["meeting_cancel_refund", 30, meetingId]);
+    assert.equal(ledger.length, 2, `${uid}: the deduction and one refund`);
+    const refunds = ledger.filter((entry) => entry.type === "meeting_cancel_refund");
+    assert.equal(refunds.length, 1, `${uid}: one refund entry`);
+    assert.deepEqual([refunds[0].type, refunds[0].amount, refunds[0].resourceId], ["meeting_cancel_refund", 30, meetingId]);
   }
   assert.deepEqual(await heartTransactionsOf(deleted), [], "the deleted account is not refunded");
   assert.equal((await db.collection("users").doc(deleted).get()).exists, false, "no users document is recreated for the deleted account");
@@ -310,7 +322,7 @@ test("delete while a replacement search is active: the second seat joins the ope
   const dateKey = dateKeyInWindow(7);
   const { meetingId, males, females } = await matchMeeting(dateKey);
   const leaver = males[0];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const deadlineBefore = (await meetingData(meetingId)).replacementSearchDeadlineAt as Timestamp;
   assert.ok(deadlineBefore instanceof Timestamp);
   const deleted = females[0];
@@ -355,7 +367,7 @@ test("a member who left and then deleted the account: the open seat stays fillab
   const dateKey = dateKeyInWindow(8);
   const { meetingId, males, females } = await matchMeeting(dateKey);
   const leaver = males[1];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const before = await meetingData(meetingId);
 
   await deleteAccount(leaver);
@@ -378,7 +390,7 @@ test("deletion racing a replacement confirmation: a fill that commits after the 
   const dateKey = dateKeyInWindow(9);
   const { meetingId, males, females } = await matchMeeting(dateKey);
   const leaver = males[0];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const candidate = `${tagOf()}_m_cand`;
   await seedApplicant(candidate, "male", [dateKey]);
 
@@ -419,7 +431,7 @@ test("concurrent deletion and replacement confirmation never leave a deleted acc
   const dateKey = dateKeyInWindow(11);
   const { meetingId, males, females } = await matchMeeting(dateKey);
   const leaver = females[0];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const candidate = `${tagOf()}_f_cand`;
   await seedApplicant(candidate, "female", [dateKey]);
 

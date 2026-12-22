@@ -63,7 +63,7 @@ import { FieldValue, getFirestore, Timestamp } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
-import { requireActiveAccount } from "./accountStatePolicy";
+import { requireParticipationAccount } from "./participationGate";
 import { withAppCheck } from "./appCheckPolicy";
 import { BLIND_MEETING_COLLECTIONS } from "./blindMeeting/types";
 import { isSingleDocumentId } from "./shared/docId";
@@ -444,7 +444,8 @@ export const prepareSafetyStampProximity = onCall(
   async (request): Promise<SafetyStampProximityPreparation> => {
     const uid = (request.auth?.uid ?? "").trim();
     if (uid.length === 0) throw new HttpsError("unauthenticated", "로그인이 필요해요.");
-    await requireActiveAccount(db(), uid);
+    // OWNER-Q-07: active account with a verified school mailbox (or the store-review session).
+    await requireParticipationAccount(db(), request.auth);
 
     const data = isRecord(request.data) ? request.data : {};
     const roomId = typeof data.roomId === "string" ? data.roomId.trim() : "";

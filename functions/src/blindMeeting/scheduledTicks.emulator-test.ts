@@ -203,7 +203,11 @@ test("settleCancellation for the same no-show, twice in a row and twice at once:
 
   for (const [meetingId, uid] of [[`${tag}_seq`, sequential.memberIds[0]], [`${tag}_con`, concurrent.memberIds[0]]]) {
     assert.equal((await statsOf(uid)).noShowCount, 1, `${meetingId}: counted exactly once`);
-    assert.equal(await noShowRecords(uid), 1);
+    // D-G (owner decision 2026-12-22): this asserted one
+    // blindMeetingStats/{uid}/noShows record — the input of the automatic
+    // no-show sanction. Neither exists any more; its absence is asserted.
+    assert.equal(await noShowRecords(uid), 0);
+    assert.equal((await firestore().doc(`blindMeetingRestrictions/${uid}`).get()).exists, false, "no automatic restriction");
     const seat = await participantOf(meetingId, uid);
     assert.equal(seat.serverStatus, "no_show");
     assert.equal(seat.settlementStatsCounter, "noShowCount");
@@ -318,8 +322,20 @@ test("lifecycle tick over 56 meetings (measured): every due no-show is settled o
   assert.ok(first.ms >= 0 && third.ms >= 0);
   for (const { absent } of due) assert.equal((await statsOf(absent)).noShowCount, 1, "overlapping runs do not count a no-show again");
   // 30 stuck meetings x (document + six participants), read by two steps,
-  // is what the old shape paid on every run; the bounded one does not.
-  assert.ok(second.reads < 220, `steady-state reads ${second.reads} (the stuck meetings are outside every step's window)`);
+  // is what the old shape paid on every run (420 reads on top of the rest);
+  // the bounded one does not.
+  //
+  // D-G (owner decision 2026-12-22): the bound was 220 while the twelve due
+  // meetings stayed `checkin_open` for ever. They are now started with the
+  // members who came (`in_progress`), so the existing check-out reminder
+  // step reads them like any started meeting (12 x (document + six
+  // participants) more per run; measured 306). The bound follows that; what
+  // it guards — no step reads the stuck meetings — is also asserted directly
+  // in the next test (`touched`).
+  assert.ok(second.reads < 340, `steady-state reads ${second.reads} (the stuck meetings are outside every step's window)`);
+  for (const { meetingId } of due) {
+    assert.equal((await firestore().doc(`blindMeetings/${meetingId}`).get()).data()?.serverStatus, "in_progress", `${meetingId}: not left in checkin_open`);
+  }
   assert.ok(second.writes <= 2, `steady-state writes ${second.writes} (no rewrite of settled or read-only meetings)`);
 });
 

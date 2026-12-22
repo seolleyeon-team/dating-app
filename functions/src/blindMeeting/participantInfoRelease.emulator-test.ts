@@ -35,12 +35,12 @@ import {
   roomData,
   seedApplicant,
   tagGenerator,
+  vacateSeat,
 } from "./testing/emulatorFixtures";
 import { DELETED_USER_DISPLAY_NAME } from "../accountDeletionConstants";
 import { applySocialCleanupOperation } from "../accountDeletionSocialCleanup";
 import {
   fillBlindMeetingVacancies,
-  leaveBlindMeeting,
 } from "./automaticReplacement";
 
 const tagOf = tagGenerator("pi");
@@ -77,7 +77,7 @@ test("leave: the leaver's entry is removed, the other five entries are untouched
   assert.equal(typeof before[leaver].nickname, "string");
   const messageId = await sendMessage(meetingId, leaver, "안녕하세요");
 
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
 
   const room = await roomData(meetingId);
   const after = (room.participantInfo ?? {}) as Info;
@@ -110,7 +110,7 @@ test("replacement: the departed entry is gone, the replacement's entry is added,
   const leaver = females[0];
   const others = [...males, ...females].filter((uid) => uid !== leaver);
   const before = await infoOf(meetingId);
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const replacement = `${tag}_f9`;
   await seedApplicant(replacement, "female", [dateKey]);
 
@@ -132,7 +132,7 @@ test("replacement into a room written before the fix: an entry the old leave lef
   const { meetingId, males } = await matchMeeting(tag, dateKey);
   const leaver = males[2];
   const before = await infoOf(meetingId);
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   // The pre-fix state: the leaver's snapshot is still in the room document.
   await firestore().collection("chat_rooms").doc(`blind_${meetingId}`).set(
     { participantInfo: { [leaver]: before[leaver] } },
@@ -154,8 +154,8 @@ test("two seats filled by concurrent fills: exactly the six current members have
   const dateKey = dateKeyInWindow(7);
   const tag = tagOf();
   const { meetingId, males, females } = await matchMeeting(tag, dateKey);
-  await leaveBlindMeeting({ meetingId, userId: males[0] });
-  await leaveBlindMeeting({ meetingId, userId: females[0] });
+  await vacateSeat({ meetingId, userId: males[0] });
+  await vacateSeat({ meetingId, userId: females[0] });
   await seedApplicant(`${tag}_m9`, "male", [dateKey]);
   await seedApplicant(`${tag}_f9`, "female", [dateKey]);
 
@@ -195,7 +195,7 @@ test("deleted account: a confirmed member's entry is gone after the cleanup; a m
 
   // A member who left first and deletes the account afterwards.
   const leaver = males[0];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   await deleteAccount(leaver);
   const entry = (await infoOf(meetingId))[leaver];
   // Either no entry, or the deletion tombstone (no personal data) — never the snapshot.

@@ -20,7 +20,6 @@ import {
   loadSelectableTargets,
   markSafetyStamp,
   requestCancellation,
-  respondReplacementOffer,
   runMatchingForDate,
   submitFeedback,
   submitFollowUpChoice,
@@ -28,6 +27,7 @@ import {
   voteSchedule,
 } from "./orchestrator";
 import { leaveBlindMeeting } from "./automaticReplacement";
+import { reportNoShow } from "./noShowClosure";
 import { prepareBlindMeetingStampProximity } from "./stampProximity";
 import { isSingleDocumentId } from "../shared/docId";
 import { BLIND_MEETING_CALLABLE_OPTIONS } from "./runtime";
@@ -47,6 +47,7 @@ import {
   cancelOpenApplication,
   updateApplicationForDnaEdit,
   createPaidBlindMeetingApplication,
+  resolveMatchedPartyBinding,
   startPaidBlindMeetingDna,
   saveBlindMeetingDnaDraft,
 } from "./store";
@@ -239,7 +240,17 @@ async function submitBlindMeetingApplicationHandler(request: BlindMeetingRequest
     waitlistOptIn: dnaRaw.waitlistOptIn !== false,
   };
 
-  const party = await loadActivePartyForUser(user.userId);
+  let party = await loadActivePartyForUser(user.userId);
+  // D-H (AUD-03): a party matched to a meeting that is over no longer binds
+  // its members; it is released and this application is a solo one. A caller
+  // who still holds a seat in a running meeting keeps the party and is
+  // refused by the paying transaction before any charge.
+  if (
+    party?.status === "matched" &&
+    (await resolveMatchedPartyBinding(user.userId)) === "free"
+  ) {
+    party = null;
+  }
   if (party?.status === "forming") {
     throw new HttpsError(
       "failed-precondition",
@@ -486,20 +497,6 @@ async function confirmBlindMeetingAttendanceHandler(request: BlindMeetingRequest
   return { ok: true };
 }
 
-async function respondBlindMeetingReplacementOfferHandler(request: BlindMeetingRequest) {
-  const user = await requireVerifiedUser(request);
-  const data = getData(request);
-  const offerId = asTrimmedOrNull(data.offerId);
-  if (!offerId) {
-    throw new HttpsError("invalid-argument", "offerId가 필요해요.");
-  }
-  return respondReplacementOffer({
-    offerId,
-    userId: user.userId,
-    accept: data.accept === true,
-  });
-}
-
 async function voteBlindMeetingFivePersonExceptionHandler(request: BlindMeetingRequest) {
   const user = await requireVerifiedUser(request);
   const data = getData(request);
@@ -512,6 +509,10 @@ async function voteBlindMeetingFivePersonExceptionHandler(request: BlindMeetingR
   return { ok: true };
 }
 
+// D-G (owner decision 2026-12-22): the two exit actions below stay in the
+// dispatcher so that an installed app gets the ONE stable refusal
+// (CANNOT_CANCEL_ALREADY_MATCHED, exitPolicy.ts) instead of "unsupported
+// request". Neither writes anything.
 async function requestBlindMeetingCancellationHandler(request: BlindMeetingRequest) {
   const user = await requireVerifiedUser(request);
   const data = getData(request);
@@ -529,6 +530,27 @@ async function leaveBlindMeetingHandler(request: BlindMeetingRequest) {
   const user = await requireVerifiedUser(request);
   const meetingId = requireMeetingId(getData(request));
   await leaveBlindMeeting({ meetingId, userId: user.userId });
+  return { ok: true };
+}
+
+/**
+ * D-G (AUD-04): a participant reports that another seat did not show up. The
+ * report is one INPUT of the no-show procedure (noShowClosure.ts): it is
+ * recorded, nothing is decided, and the response says nothing about the seat.
+ */
+async function reportBlindMeetingNoShowHandler(request: BlindMeetingRequest) {
+  const user = await requireVerifiedUser(request);
+  const data = getData(request);
+  const meetingId = requireMeetingId(data);
+  const targetUserId = asTrimmedOrNull(data.targetUserId);
+  if (!targetUserId || !isSingleDocumentId(targetUserId)) {
+    throw new HttpsError("invalid-argument", "신고할 참가자를 확인해주세요.");
+  }
+  await reportNoShow({
+    meetingId,
+    reporterUserId: user.userId,
+    seatUserId: targetUserId,
+  });
   return { ok: true };
 }
 
@@ -657,12 +679,14 @@ const HANDLERS: Record<string, BlindMeetingHandler> = {
   relaxBlindMeetingConditions: relaxBlindMeetingConditionsHandler,
   voteBlindMeetingSchedule: voteBlindMeetingScheduleHandler,
   confirmBlindMeetingAttendance: confirmBlindMeetingAttendanceHandler,
-  respondBlindMeetingReplacementOffer:
-    respondBlindMeetingReplacementOfferHandler,
+  // `respondBlindMeetingReplacementOffer` (the candidate's side of the legacy
+  // replacement-OFFER flow) is not an action any more (AUD-02): no user
+  // request can create an offer, and no client could answer one.
   voteBlindMeetingFivePersonException:
     voteBlindMeetingFivePersonExceptionHandler,
   requestBlindMeetingCancellation: requestBlindMeetingCancellationHandler,
   leaveBlindMeeting: leaveBlindMeetingHandler,
+  reportBlindMeetingNoShow: reportBlindMeetingNoShowHandler,
   markBlindMeetingSafetyStamp: markBlindMeetingSafetyStampHandler,
   prepareBlindMeetingSafetyStampProximity:
     prepareBlindMeetingSafetyStampProximityHandler,

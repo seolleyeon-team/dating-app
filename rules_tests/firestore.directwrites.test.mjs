@@ -23,6 +23,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  anon,
   appSession,
   assertFails,
   assertSucceeds,
@@ -316,12 +317,6 @@ const CASES = {
   "users/{kakaoUserId}/notifications/{notificationId} update": ["allowed", {
     "mark own notification read": (db) => updateDoc(doc(db, "users", ALICE, "notifications", "n1"), { isRead: true, readAt: new Date() }),
   }],
-  "app_issue_reports/{reportId} create": ["allowed", {
-    "support / appeal": (db) => setDoc(doc(db, "app_issue_reports", "r_new"), supportReport("reporterId")),
-  }],
-  "app_inquiries/{inquiryId} create": ["allowed", {
-    "support / appeal": (db) => setDoc(doc(db, "app_inquiries", "i_new"), supportReport("inquirerId")),
-  }],
 };
 
 /** The personal-data keys of the `partly` row: open in every state that still has a document. */
@@ -366,6 +361,41 @@ for (const [key, [expectation, writes]] of Object.entries(CASES)) {
     }
   });
 }
+
+test("AUD-13 / OWNER-Q-08 support intake has no direct create: refused for every session kind and account state", async () => {
+  // The compatibility create of older builds is gone: a case is stored by the
+  // server only (one request id = one receipt, bounded per account).
+  const attempts = (db, uid) => [
+    setDoc(doc(db, "app_issue_reports", "r_new"), { ...supportReport("reporterId"), reporterId: uid }),
+    setDoc(doc(db, "app_inquiries", "i_new"), { ...supportReport("inquirerId"), inquirerId: uid }),
+    // A client-chosen receipt id, and the shape the server writes.
+    setDoc(doc(db, "app_inquiries", "inq_0123456789abcdef01234567"), {
+      ...supportReport("inquirerId"), inquirerId: uid, caseId: "inq_0123456789abcdef01234567", channel: "app",
+    }),
+  ];
+  for (const [stateName, state] of Object.entries({ active: {}, ...RESTRICTED, "no users document": null })) {
+    await withClearedDb((db) => seedWorld(db, state));
+    const alice = await kakaoSession(ALICE);
+    for (const attempt of attempts(alice, ALICE)) await assertFails(attempt, stateName);
+    for (const attempt of attempts(await appSession(ALICE), ALICE)) await assertFails(attempt, `${stateName} (app session)`);
+  }
+  await withClearedDb((db) => seedWorld(db, {}));
+  const env = await getTestEnv();
+  const operator = env.authenticatedContext(ALICE, { admin: true, operations: true, appSession: true }).firestore();
+  for (const attempt of attempts(operator, ALICE)) await assertFails(attempt, "operator claim");
+  for (const attempt of attempts(await anon(), ALICE)) await assertFails(attempt, "unauthenticated");
+  // Nothing of a stored case is readable or changeable either.
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), "app_inquiries", "stored"), { ...supportReport("inquirerId"), inquirerId: ALICE });
+    await setDoc(doc(ctx.firestore(), "app_issue_reports", "stored"), { ...supportReport("reporterId"), reporterId: ALICE });
+  });
+  const alice = await kakaoSession(ALICE);
+  for (const name of ["app_inquiries", "app_issue_reports"]) {
+    await assertFails(getDoc(doc(alice, name, "stored")));
+    await assertFails(updateDoc(doc(alice, name, "stored"), { status: "resolved" }));
+    await assertFails(deleteDoc(doc(alice, name, "stored")));
+  }
+});
 
 test("chat uses the one account-state predicate: every signal the former chat-only list missed is refused", async () => {
   const roomUpdate = (db) => updateDoc(doc(db, "chat_rooms", ROOM), { lastMessage: "약속 요청", lastMessageAt: new Date(), updatedAt: new Date() });
@@ -446,6 +476,132 @@ test("FND-HIDE-3 users/{uid} has no client create: a live token of a deleted acc
   const alice = sessions.kakao;
   assert.equal((await assertSucceeds(getDoc(doc(alice, "users", ALICE)))).exists(), true);
   await assertSucceeds(updateDoc(doc(alice, "users", ALICE), { nickname: "앨리스", lastLoginAt: new Date() }));
+});
+
+// ---------------------------------------------------------------------------
+// OWNER-Q-07 — no ordinary participation without a verified school mailbox
+// ---------------------------------------------------------------------------
+
+/** How "not verified" can look on a users document. Only the boolean true verifies. */
+const UNVERIFIED = {
+  "flag false": { isStudentVerified: false },
+  "flag null": { isStudentVerified: null },
+  "flag is the string 'true'": { isStudentVerified: "true" },
+  "flag is 1": { isStudentVerified: 1 },
+  "a mailbox string without the flag": { isStudentVerified: false, studentEmail: "someone@yonsei.ac.kr", email: "someone@yonsei.ac.kr" },
+  "a verification timestamp without the flag": { isStudentVerified: false, studentVerifiedAt: Timestamp.now() },
+  // Looks like a developer / review account by its fields, without the review session.
+  "review-looking fields, ordinary session": {
+    isStudentVerified: false, accountType: "play_review", dataPartition: "production", reviewAccess: true, reviewProfileReady: true,
+  },
+};
+
+/** The flag is absent altogether (the document predates verification). */
+async function runWithoutFlag(write, session = kakaoSession) {
+  await withClearedDb(async (db) => {
+    await seedWorld(db, {});
+    const { kakaoUserId, isActive, loginDisabled, status, adultVerified, realNameVerified } = (await getDoc(doc(db, "users", ALICE))).data();
+    await setDoc(doc(db, "users", ALICE), { kakaoUserId, isActive, loginDisabled, status, adultVerified, realNameVerified, nickname: "앨리스" });
+  });
+  return write(await session(ALICE));
+}
+
+for (const [key, [expectation, writes]] of Object.entries(CASES)) {
+  test(`OWNER-Q-07 ${key}: an account without a verified mailbox is ${expectation === "allowed" ? "still allowed (personal-data path)" : "refused"}; a verified one is unaffected`, async () => {
+    for (const [name, write] of Object.entries(writes)) {
+      await assertSucceeds(run({}, write), `verified: ${name}`);
+      const attempts = [
+        ...Object.entries(UNVERIFIED).map(([label, state]) => [label, () => run(state, write)]),
+        ["flag absent", () => runWithoutFlag(write)],
+        ["flag absent, canonical app session", () => runWithoutFlag(write, appSession)],
+      ];
+      for (const [label, attempt] of attempts) {
+        if (expectation === "allowed") await assertSucceeds(attempt(), `${label}: ${name}`);
+        else await assertFails(attempt(), `${label}: ${name}`);
+      }
+    }
+  });
+}
+
+test("OWNER-Q-07 users/{uid}: an unverified account cannot finish onboarding or verify itself; it keeps its personal-data choices", async () => {
+  const finish = {
+    "setup complete flags": { initialSetupComplete: true, initialSetupCompletedAt: new Date(), onboardingCompletedAt: new Date() },
+    "onboarding data": { onboarding: { nickname: "앨리스", gender: "female" }, onboardingUpdatedAt: new Date() },
+    "profile image mode": { profileImageMode: "avatar" },
+    "preference vector": { preferenceVector: [0.1, 0.2] },
+    "last login": { lastLoginAt: new Date() },
+  };
+  const selfVerify = [
+    { isStudentVerified: true },
+    { isStudentVerified: true, studentVerifiedAt: new Date() },
+    { studentEmail: "alice@yonsei.ac.kr" },
+    { studentEmail: "alice@yonsei.ac.kr", isStudentVerified: true, nickname: "앨리스" },
+    { studentVerifiedAt: new Date() },
+    { adultVerified: true, adultVerifiedAt: new Date() },
+    { accountType: "operations" },
+    { reviewAccess: true, reviewFixtureEnabled: true },
+    { dataPartition: "play_review" },
+  ];
+  for (const [label, state] of [...Object.entries(UNVERIFIED), ["flag absent", null]]) {
+    const attempt = (write) => (state === null ? runWithoutFlag(write) : run(state, write));
+    for (const [name, patch] of Object.entries(finish)) {
+      await assertFails(attempt((db) => updateDoc(doc(db, "users", ALICE), patch)), `${label}: ${name}`);
+    }
+    for (const patch of selfVerify) {
+      await assertFails(attempt((db) => updateDoc(doc(db, "users", ALICE), patch)), `${label}: ${JSON.stringify(Object.keys(patch))}`);
+    }
+    for (const [name, write] of Object.entries(OPEN_OWN_DOC_UPDATES)) {
+      await assertSucceeds(attempt(write), `${label}: ${name}`);
+    }
+    // An open key cannot carry a closed one along.
+    await assertFails(attempt((db) => updateDoc(doc(db, "users", ALICE), { legalConsents: { version: "x" }, initialSetupComplete: true })), label);
+    // Reading the own document (the client needs it to route to verification) stays possible.
+    await assertSucceeds(attempt((db) => getDoc(doc(db, "users", ALICE))), `${label}: own read`);
+  }
+  // A verified account finishes onboarding exactly as before — and cannot un-verify itself either.
+  for (const [name, patch] of Object.entries(finish)) {
+    await assertSucceeds(run({}, (db) => updateDoc(doc(db, "users", ALICE), patch)), `verified: ${name}`);
+  }
+  for (const patch of [{ isStudentVerified: false }, { studentEmail: "other@yonsei.ac.kr" }, { studentVerifiedAt: new Date() }]) {
+    await assertFails(run({}, (db) => updateDoc(doc(db, "users", ALICE), patch)));
+  }
+});
+
+test("OWNER-Q-01 / 04 / AUD-13: the server-owned consent, intake and ticket state is not client-writable or readable", async () => {
+  await withClearedDb((db) => seedWorld(db, {}));
+  const env = await getTestEnv();
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), "safetyRightsTickets", "h1"), { purpose: "consent_read", uid: ALICE, usedAt: null });
+    await setDoc(doc(ctx.firestore(), "safetyAppealTickets", "h1"), { purpose: "safety_appeal", uid: ALICE, usedAt: null });
+  });
+  const sessions = {
+    kakao: await kakaoSession(ALICE),
+    app: await appSession(ALICE),
+    operator: env.authenticatedContext(ALICE, { admin: true, operations: true, appSession: true }).firestore(),
+    anon: await anon(),
+  };
+  for (const [who, db] of Object.entries(sessions)) {
+    for (const name of ["safetyRightsTickets", "safetyAppealTickets"]) {
+      await assertFails(getDoc(doc(db, name, "h1")), `${who} get ${name}`);
+      await assertFails(setDoc(doc(db, name, "h_new"), { purpose: "account_withdrawal", uid: ALICE, usedAt: null }), `${who} create ${name}`);
+      await assertFails(updateDoc(doc(db, name, "h1"), { usedAt: null, uid: BOB }), `${who} update ${name}`);
+      await assertFails(deleteDoc(doc(db, name, "h1")), `${who} delete ${name}`);
+    }
+  }
+  // The consent record, its log and the intake counter live on users/{uid}: server-written only.
+  const owner = sessions.kakao;
+  for (const patch of [
+    { termsAcceptance: { version: "2099-01-01", optionalConsents: { marketing: true } } },
+    { "termsAcceptance.optionalConsents.marketing": true },
+    { "termsAcceptance.version": "2099-01-01" },
+    { optionalConsentEvents: [] },
+    { optionalConsentEvents: [{ seq: 1, key: "marketing", granted: true }] },
+    { supportIntake: { dayKey: "20200101", count: 0 } },
+    { "supportIntake.count": 0 },
+  ]) {
+    await assertFails(updateDoc(doc(owner, "users", ALICE), patch), JSON.stringify(Object.keys(patch)));
+    await assertFails(updateDoc(doc(owner, "users", ALICE), { ...patch, nickname: "묻어가기" }));
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -531,4 +687,44 @@ test("Play Review: an ordinary sanctioned account gains nothing from the review 
   // An active review session keeps the chat write it had.
   const reviewer = await reviewSession(REVIEWER);
   await assertSucceeds(updateDoc(doc(reviewer, "chat_rooms", "review_room"), { lastMessage: "hello", lastMessageAt: new Date(), updatedAt: new Date() }));
+});
+
+test("OWNER-Q-07 Play Review: the review accounts have no mailbox and keep exactly their scope; nothing but the fixed review session gets it", async () => {
+  await withClearedDb(async (db) => {
+    await seedReview(db, { isStudentVerified: false });
+    await seedActiveUser(db, ALICE, { isStudentVerified: false, accountType: "play_review", dataPartition: "play_review", reviewAccess: true });
+    await setDoc(doc(db, "chat_rooms", "alice_room"), {
+      roomId: "alice_room", type: "one_to_one", status: "active", participantIds: [ALICE, REVIEWER],
+      dataPartition: "play_review", lastMessage: "hi", updatedAt: new Date(),
+    });
+  });
+  // The reviewer (flag false) and the fixture (flag absent) write what they wrote before.
+  const reviewer = await reviewSession(REVIEWER);
+  await assertSucceeds(updateDoc(doc(reviewer, "chat_rooms", "review_room"), { lastMessage: "hello", lastMessageAt: new Date(), updatedAt: new Date() }));
+  await assertSucceeds(updateDoc(doc(reviewer, "users", REVIEWER), { nickname: "심사", initialSetupComplete: true, updatedAt: new Date() }));
+  await assertSucceeds(setDoc(doc(reviewer, "users", REVIEWER, "deviceTokens", "tok_r"), { userId: REVIEWER, token: "tok_r" }));
+  const fixture = await reviewSession(FIXTURE);
+  await assertSucceeds(updateDoc(doc(fixture, "users", FIXTURE), { nickname: "픽스처", updatedAt: new Date() }));
+  // …and gain nothing: the review session still cannot verify itself or leave its partition.
+  for (const patch of [{ isStudentVerified: true }, { studentEmail: "reviewer@yonsei.ac.kr" }, { dataPartition: "production" }, { accountType: "operations" }]) {
+    await assertFails(updateDoc(doc(reviewer, "users", REVIEWER), patch));
+  }
+  await assertFails(setDoc(doc(reviewer, "recEvents", REVIEWER), { lastEventAt: "x" }, { merge: true }));
+
+  // The exemption is the session (fixed uid + claims), never a field or a claim alone.
+  const env = await getTestEnv();
+  const pretenders = {
+    "review-looking document, ordinary session": await kakaoSession(ALICE),
+    "review-looking document, canonical session": await appSession(ALICE),
+    "review claims on another uid": env.authenticatedContext(ALICE, { appSession: true, playReviewer: true, dataPartition: "play_review" }).firestore(),
+  };
+  for (const [who, db] of Object.entries(pretenders)) {
+    await assertFails(updateDoc(doc(db, "chat_rooms", "alice_room"), { lastMessage: "x", lastMessageAt: new Date(), updatedAt: new Date() }), who);
+    await assertFails(updateDoc(doc(db, "users", ALICE), { nickname: "우회", initialSetupComplete: true }), who);
+    await assertFails(setDoc(doc(db, "users", ALICE, "deviceTokens", "tok_p"), { userId: ALICE, token: "tok_p" }), who);
+  }
+  // The fixed review uid without the review claims is an ordinary session too.
+  const bare = env.authenticatedContext(REVIEWER, { appSession: true }).firestore();
+  await assertFails(updateDoc(doc(bare, "chat_rooms", "review_room"), { lastMessage: "x", lastMessageAt: new Date(), updatedAt: new Date() }));
+  await assertFails(updateDoc(doc(bare, "users", REVIEWER), { nickname: "우회" }));
 });

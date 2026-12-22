@@ -365,31 +365,86 @@ test("a participant cannot claim authorship without the honest editor swap", asy
   );
 });
 
-test("the recipient CAN edit the promise, which swaps requestedBy/requestedTo", async () => {
+// AUD-07 (replaces "the recipient CAN edit the promise, which swaps
+// requestedBy/requestedTo"): the swap is gone. requestedBy / requestedTo never
+// change through a client, on a requested promise or on a confirmed one.
+const swapByRecipient = () => ({
+  requestedBy: B,
+  requestedTo: A,
+  dateTime: EDITED_MEETING_TIME,
+  place: "홍대",
+  placeCategory: "restaurant",
+  status: "requested",
+  acceptedAt: null,
+  isEdited: true,
+  editedAt: new Date(),
+  updatedAt: new Date(),
+});
+
+test("the recipient's swap write is REFUSED (requested and confirmed promise)", async () => {
   await withClearedDb(seedRooms);
   const b = await kakaoSession(B);
-  // chat_service.dart:updatePromise 의 정직한 경로.
-  await assertSucceeds(
-    updateDoc(doc(b, "chat_rooms", ROOM, "promises", PROMISE), {
-      requestedBy: B,
-      requestedTo: A,
-      dateTime: EDITED_MEETING_TIME,
-      place: "홍대",
-      placeCategory: "restaurant",
-      status: "requested",
-      acceptedAt: null,
-      isEdited: true,
-      editedAt: new Date(),
-      updatedAt: new Date(),
-    })
-  );
+  await assertFails(updateDoc(doc(b, "chat_rooms", ROOM, "promises", PROMISE), swapByRecipient()));
+  // The swap alone, without any other change.
+  await assertFails(updateDoc(doc(b, "chat_rooms", ROOM, "promises", PROMISE), { requestedBy: B, requestedTo: A, updatedAt: new Date() }));
+  await seedConfirmedPromise();
+  const again = await kakaoSession(B);
+  await assertFails(updateDoc(doc(again, "chat_rooms", ROOM, "promises", PROMISE), swapByRecipient()));
+  await assertFails(updateDoc(doc(again, "chat_rooms", ROOM, "promises", PROMISE), { requestedBy: B, requestedTo: A, updatedAt: new Date() }));
+  const stored = (await getDoc(doc(again, "chat_rooms", ROOM, "promises", PROMISE))).data();
+  assert.equal(stored.requestedBy, A);
+  assert.equal(stored.requestedTo, B);
+  assert.equal(stored.status, "confirmed");
+});
+
+test("AUD-07 a CONFIRMED promise cannot be taken back to 'requested' by either party (a new time is proposed through the server)", async () => {
+  const reRequest = () => ({
+    dateTime: EDITED_MEETING_TIME, place: "홍대", placeCategory: "restaurant", status: "requested",
+    acceptedAt: null, isEdited: true, editedAt: new Date(), updatedAt: new Date(),
+  });
+  for (const uid of [A, B]) {
+    await seedConfirmedPromise();
+    const session = await kakaoSession(uid);
+    const ref = doc(session, "chat_rooms", ROOM, "promises", PROMISE);
+    await assertFails(updateDoc(ref, reRequest()), `${uid}: re-request with a new time`);
+    await assertFails(updateDoc(ref, { status: "requested", updatedAt: new Date() }), `${uid}: bare un-confirm`);
+    await assertFails(updateDoc(ref, { status: "requested", acceptedAt: null, updatedAt: new Date() }), `${uid}: un-confirm, same schedule`);
+    // Nor can the confirmed schedule be moved while it stays confirmed.
+    await assertFails(updateDoc(ref, { dateTime: EDITED_MEETING_TIME, updatedAt: new Date() }), `${uid}: move the confirmed time`);
+    const stored = (await getDoc(ref)).data();
+    assert.equal(stored.status, "confirmed");
+    assert.equal(stored.place, "신촌");
+  }
+});
+
+test("AUD-07 unchanged: a 'requested' promise is edited in place by its proposer, accepted by its recipient; a confirmed one is cancelled by either party", async () => {
+  await withClearedDb(seedRooms);
+  const a = await kakaoSession(A);
+  await assertSucceeds(updateDoc(doc(a, "chat_rooms", ROOM, "promises", PROMISE), {
+    dateTime: EDITED_MEETING_TIME, place: "홍대", placeCategory: "restaurant", status: "requested",
+    isEdited: true, editedAt: new Date(), updatedAt: new Date(),
+  }));
+  // An edit must still put the time in the server's future.
+  await assertFails(updateDoc(doc(a, "chat_rooms", ROOM, "promises", PROMISE), {
+    dateTime: new Date(Date.now() - 60_000), status: "requested", updatedAt: new Date(),
+  }));
+  const b = await kakaoSession(B);
+  await assertSucceeds(updateDoc(doc(b, "chat_rooms", ROOM, "promises", PROMISE), {
+    status: "confirmed", acceptedAt: new Date(), updatedAt: new Date(),
+  }));
+  for (const uid of [A, B]) {
+    await seedConfirmedPromise();
+    const session = await kakaoSession(uid);
+    await assertSucceeds(updateDoc(doc(session, "chat_rooms", ROOM, "promises", PROMISE), {
+      status: "cancelled", cancelledAt: new Date(), updatedAt: new Date(),
+    }), `${uid} cancels a confirmed promise`);
+  }
 });
 
 // chat_service.dart:updatePromise 는 약속 문서와 카드 메시지를 한 트랜잭션으로
-// 고친다. 약속 문서 쪽은 수신자의 수정(제안자 swap)을 허용하지만 카드 메시지의
-// senderId 는 바꿀 수 없다. 즉 수신자의 "약속 수정" 전체 트랜잭션은 현재 규칙에서
-// 성립하지 않는다 — 클라이언트는 그 버튼을 제안자에게만 활성화한다
-// (chat_room_screen.dart). 수신자 수정을 열려면 이 규칙과 그 버튼을 함께 바꿔야 한다.
+// 고친다. AUD-07: the promise rule no longer accepts the recipient's swap
+// either, so both halves of the recipient's "edit" are refused; a change of a
+// confirmed schedule is proposed and accepted through the server.
 function promiseEditBatch(db, editor, counterpart) {
   const batch = writeBatch(db);
   batch.update(doc(db, "chat_rooms", ROOM, "promises", PROMISE), {
@@ -440,12 +495,15 @@ test("the proposer's edit transaction (promise + its card message) is accepted",
   await assertSucceeds(promiseEditBatch(a, A, B));
 });
 
-test("the recipient's edit transaction is refused as a whole: the card's senderId cannot change", async () => {
+test("the recipient's edit transaction is refused as a whole: neither the swap of requestedBy/requestedTo nor the card's senderId change is allowed", async () => {
   await withClearedDb(seedPromiseCard);
   const b = await kakaoSession(B);
   await assertFails(promiseEditBatch(b, B, A));
   const card = await getDoc(doc(b, "chat_rooms", ROOM, "messages", "msg_1"));
   assert.equal(card.data().senderId, A);
+  // Each half is refused on its own as well.
+  await assertFails(updateDoc(doc(b, "chat_rooms", ROOM, "promises", PROMISE), swapByRecipient()));
+  await assertFails(updateDoc(doc(b, "chat_rooms", ROOM, "messages", "msg_1"), { senderId: B, updatedAt: new Date() }));
 });
 
 // ---------------------------------------------------------------------------

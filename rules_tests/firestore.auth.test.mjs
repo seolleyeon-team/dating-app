@@ -236,7 +236,18 @@ test("FND-HIDE-3: a Kakao session cannot create its own shell doc; it updates th
   await assertFails(setDoc(doc(db, "users", ATTACKER), shell));
   await assertFails(setDoc(doc(db, "users", ATTACKER), shell, { merge: true }));
 
+  // OWNER-Q-07: the only server path that creates the document is the one that
+  // binds the school mailbox, so it carries the verification flag. A document
+  // without it (the shell of the removed Kakao-only sign-up) is no longer
+  // updatable with profile fields: that request is REFUSED.
   await withClearedDb((admin) => setDoc(doc(admin, "users", ATTACKER), { kakaoUserId: ATTACKER, createdAt: Timestamp.now() }));
+  await assertFails(
+    setDoc(doc(db, "users", ATTACKER), { kakaoUserId: ATTACKER, nickname: "새 사용자", lastLoginAt: Timestamp.now() }, { merge: true })
+  );
+  await assertFails(updateDoc(doc(db, "users", ATTACKER), { isStudentVerified: true }));
+  await withClearedDb((admin) => setDoc(doc(admin, "users", ATTACKER), {
+    kakaoUserId: ATTACKER, createdAt: Timestamp.now(), isStudentVerified: true, studentEmail: "attacker@yonsei.ac.kr",
+  }));
   await assertSucceeds(
     setDoc(doc(db, "users", ATTACKER), { kakaoUserId: ATTACKER, nickname: "새 사용자", lastLoginAt: Timestamp.now() }, { merge: true })
   );

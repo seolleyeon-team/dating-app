@@ -35,6 +35,7 @@ import {
   updateParticipant,
   cancelOpenApplication,
   startPaidBlindMeetingDna,
+  transitionMeetingStatus,
 } from "./store";
 import {
   cancelMeeting,
@@ -121,7 +122,9 @@ async function seedGenderedUsers(uids: string[]): Promise<void> {
         {
           isStudentVerified: true, adultVerified: true, realNameVerified: true,
           nickname: uid,
-          onboarding: { gender: index < 3 ? "male" : "female" },
+          // T03: the legacy confirmation applies the canonical
+          // campus-life-zone gate, so an intact legacy match has zones.
+          onboarding: { gender: index < 3 ? "male" : "female", campusLifeZones: ["sinchon"] },
         },
         { merge: true }
       );
@@ -834,6 +837,83 @@ test("legacy awaiting_acceptance with a vacated seat is never confirmed by the d
   assert.equal(roomSnap.exists, false);
 });
 
+// -----------------------------------------------------------------------------
+// T03: the legacy confirmation applies the campus-life-zone gate of the
+// canonical match. A legacy match whose six members do not (all) share a
+// valid zone is never confirmed and never gets a room.
+// -----------------------------------------------------------------------------
+
+async function assertLegacyMatchNotConfirmed(meetingId: string, uids: string[]): Promise<void> {
+  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
+  assert.equal(meetingSnap.data()?.serverStatus, "awaiting_acceptance");
+  assert.equal(meetingSnap.data()?.confirmedAt, undefined);
+  assert.equal(meetingSnap.data()?.groupChatId, undefined);
+  assert.equal((await db.collection("chat_rooms").doc(`blind_${meetingId}`).get()).exists, false, "no room");
+  for (const uid of uids) {
+    assert.equal(await participantStatus(meetingId, uid), "invited", "no seat is promoted");
+    assert.equal((await applicationStatus(uid))?.serverStatus, "invited");
+  }
+}
+
+for (const [label, breakZone] of [
+  ["one member lives in another zone", (uid: string) => db.collection("users").doc(uid).set({ onboarding: { campusLifeZones: ["songdo"] } }, { merge: true })],
+  ["one member has no zone", (uid: string) => db.collection("users").doc(uid).set({ onboarding: { campusLifeZones: [] } }, { merge: true })],
+  ["one member's zone is not a zone", (uid: string) => db.collection("users").doc(uid).set({ onboarding: { campusLifeZones: ["mars"] } }, { merge: true })],
+  ["one member's users document is gone", (uid: string) => db.collection("users").doc(uid).delete()],
+] as const) {
+  test(`T03 legacy zone gate: ${label} → not confirmed by the direct path, no room`, async () => {
+    const { meetingId, uids } = await seedInvitedMeeting();
+    await breakZone(uids[4]);
+    assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), false);
+    await assertLegacyMatchNotConfirmed(meetingId, uids);
+    // Repeated: still refused, still nothing written.
+    assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), false);
+    await assertLegacyMatchNotConfirmed(meetingId, uids);
+  });
+}
+
+test("T03 legacy zone gate: the scheduler sweep marks a zone-mismatched legacy match for repair once and confirms the intact one", async () => {
+  const intact = await seedInvitedMeeting();
+  const mismatched = await seedInvitedMeeting();
+  await db.collection("users").doc(mismatched.uids[0]).set({ onboarding: { campusLifeZones: ["songdo"] } }, { merge: true });
+
+  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
+  const byId = new Map(outcomes.map((o) => [o.meetingId, o.outcome]));
+  assert.equal(byId.get(intact.meetingId), "confirmed");
+  assert.equal(byId.get(mismatched.meetingId), "repair_required");
+  await assertLegacyMatchNotConfirmed(mismatched.meetingId, mismatched.uids);
+  const marked = (await db.collection("blindMeetings").doc(mismatched.meetingId).get()).data() ?? {};
+  assert.equal(marked.legacyRepairRequired, true);
+  assert.ok((marked.legacyRepairReasons as string[]).includes("campus_life_zone"));
+  assert.equal(
+    (await db.collection("blindMeetings").doc(intact.meetingId).get()).data()?.serverStatus,
+    "chat_open"
+  );
+  // The next sweep leaves the marked meeting alone.
+  const again = await repairLegacyAwaitingAcceptanceMeetings();
+  assert.notEqual(new Map(again.map((o) => [o.meetingId, o.outcome])).get(mismatched.meetingId), "confirmed");
+  await assertLegacyMatchNotConfirmed(mismatched.meetingId, mismatched.uids);
+});
+
+test("T03 legacy zone gate: the commit-time gate of the status transition refuses without writing (zone lost between the inspection and the commit)", async () => {
+  const { meetingId, uids } = await seedInvitedMeeting();
+  const refs = uids.map((uid) => db.collection("users").doc(uid));
+  let seen = 0;
+  const moved = await transitionMeetingStatus(meetingId, "confirmed", { confirmedAt: FieldValue.serverTimestamp() }, {
+    refs,
+    allows: (snaps) => {
+      seen = snaps.length;
+      return false;
+    },
+  });
+  assert.equal(moved, false);
+  assert.equal(seen, 6, "the gate is given the six users documents read in the transaction");
+  await assertLegacyMatchNotConfirmed(meetingId, uids);
+  // And with a gate that allows, the same call moves it.
+  assert.equal(await transitionMeetingStatus(meetingId, "confirmed", {}, { refs, allows: () => true }), true);
+  assert.equal((await db.collection("blindMeetings").doc(meetingId).get()).data()?.serverStatus, "confirmed");
+});
+
 test("scheduler sweep confirms intact legacy meetings and skips vacated ones", async () => {
   const intact = await seedInvitedMeeting();
   const vacated = await seedInvitedMeeting();
@@ -1267,7 +1347,12 @@ test("cancelMeeting settles every seat and reopens applications without a paymen
   await assertNoDepositLedger(meetingId);
 });
 
-test("no_show settlement revokes chat membership and restricts without any refund dependency", async () => {
+// D-G (owner decision 2026-12-22). This test used to assert that the no-show
+// settlement applied a restriction automatically ("no_show is restricted").
+// That is forbidden now: the assertion is replaced by its opposite (no
+// restriction, no no-show record a sanction is computed from). Everything
+// else the settlement does is asserted as before.
+test("no_show settlement revokes chat membership and applies NO restriction, without any refund dependency", async () => {
   const { meetingId, uids } = await seedConfirmedMeetingWithRoom();
   await db.collection("blindMeetings").doc(meetingId).set(
     { status: MEETING_STATUS_TO_APP.checkin_open, serverStatus: "checkin_open" },
@@ -1295,7 +1380,11 @@ test("no_show settlement revokes chat membership and restricts without any refun
     .collection("blindMeetingRestrictions")
     .doc(noShowUid)
     .get();
-  assert.equal(restriction.exists, true, "no_show is restricted");
+  assert.equal(restriction.exists, false, "a no-show is not restricted automatically");
+  const noShowRecords = await db
+    .collection("blindMeetingStats").doc(noShowUid).collection("noShows")
+    .get();
+  assert.equal(noShowRecords.size, 0, "no record a sanction is computed from");
   const participantSnap = await db
     .collection("blindMeetings").doc(meetingId)
     .collection("participants").doc(noShowUid)

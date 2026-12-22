@@ -39,15 +39,16 @@ import {
   isolate,
   matchMeeting,
   meetingData,
+  recordPaidSeat,
   roomData,
   seedApplicant,
   seedUser,
   tagGenerator,
+  vacateSeat,
 } from "./testing/emulatorFixtures";
 import { DELETED_USER_DISPLAY_NAME } from "../accountDeletionConstants";
 import {
   fillBlindMeetingVacancies,
-  leaveBlindMeeting,
   processBlindMeetingReplacementSearches,
 } from "./automaticReplacement";
 import { cancelMeeting, settleCancellation } from "./orchestrator";
@@ -105,7 +106,7 @@ test("leave: the leaver's publicProfiles snapshot is deleted with the seat; the 
   assert.equal(Object.keys(before.profiles).length, 6);
   const messageId = await sendMessage(meetingId, leaver, "먼저 갈게요");
 
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
 
   assert.equal(leaver in (await profilesOf(meetingId)), false, "no profile snapshot of the member who left");
   assert.equal(leaver in (await infoOf(meetingId)), false);
@@ -120,7 +121,7 @@ test("replacement fill: the departed snapshot is gone, the replacement's is adde
   const leaver = females[1];
   const others = [...males, ...females].filter((uid) => uid !== leaver);
   const before = { info: await infoOf(meetingId), profiles: await profilesOf(meetingId) };
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   // What a pre-fix release left behind: the snapshot is still there.
   await firestore().collection("blindMeetings").doc(meetingId).collection("publicProfiles").doc(leaver).set(before.profiles[leaver]);
   const replacement = `${tag}_f9`;
@@ -210,7 +211,7 @@ test("account deletion of a seated member: no stub snapshot comes back under the
 
   // Leave -> replaced -> account deletion: the loader finds meetings by
   // participantIds, which no longer names this member.
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const replacementF = `${tag}_f9`;
   const replacementM = `${tag}_m9`;
   await seedApplicant(replacementF, "female", [dateKey]);
@@ -258,7 +259,7 @@ test("FND-BLINDX-3: ensureGroupChat repair while a seat is vacated does not put 
   const roster = [...males, ...females];
   const leaver = females[1];
   const staying = roster.filter((uid) => uid !== leaver);
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   // The meeting's roster still names the open seat (it waits for a replacement).
   assert.ok(((await meetingData(meetingId)).participantIds as string[]).includes(leaver));
   const room = firestore().collection("chat_rooms").doc(`blind_${meetingId}`);
@@ -296,7 +297,7 @@ test("FND-BLINDX-7: a cancelled meeting keeps no publicProfiles snapshot (cancel
   assert.deepEqual(await profilesOf(other.meetingId), otherBefore, "the other meeting is untouched");
 
   // The replacement search that found nobody: cancelled by the deadline.
-  await leaveBlindMeeting({ meetingId: other.meetingId, userId: other.males[0] });
+  await vacateSeat({ meetingId: other.meetingId, userId: other.males[0] });
   assert.equal(Object.keys(await profilesOf(other.meetingId)).length, 5);
   await firestore().collection("blindMeetings").doc(other.meetingId).set(
     { replacementSearchDeadlineAt: new Date(Date.now() - 1_000) },
@@ -358,7 +359,7 @@ test("E: seat status and room membership agree after every step (leave, repair, 
 
   // A member leaves: the seat is vacated, the meeting's roster still names it.
   const leaver = males[0];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   let current = roster.filter((uid) => uid !== leaver);
   await assertRoomAgreesWithSeats(meetingId, current, [leaver], "after the leave");
   await repair();
@@ -390,6 +391,9 @@ test("E: seat status and room membership agree after every step (leave, repair, 
   }
 
   // Nobody is found for the open seat: the deadline cancels the meeting and refunds the five once.
+  // D-I (AUD-10): the refund is the seat's actual deduction, so the seats of
+  // this fixture are seats that were paid for (30 each).
+  for (const uid of current) await recordPaidSeat(uid);
   const balances = await Promise.all(current.map((uid) => heartBalanceOf(uid)));
   const leaverBalance = await heartBalanceOf(leaver);
   await firestore().collection("blindMeetings").doc(meetingId).set({ replacementSearchDeadlineAt: new Date(Date.now() - 1_000) }, { merge: true });

@@ -21,28 +21,27 @@ import {
   SEASON_DEPOSIT_CURRENCY,
   SEASON_DEPOSIT_INTENTS,
   SEASON_MATCHES,
+  SEASON_NO_SHOW_INPUTS,
   SEASON_NO_SHOW_REPORTS,
   assertSamePartition,
   decideNoShowReport,
-  deriveCancelWindow,
   listSeasonDepositIntentIds,
-  readCapturedDeposit,
   readSeasonMeetingContext,
   readSeasonDepositIntentsInTx,
   readSeasonPhase,
   requireClientKey,
   requireSafeId,
-  requireTeamLeader,
   resolveSeasonParticipants,
   scopedDocId,
   seasonDepositIntentIndexRef,
 } from "./seasonMeetingAuthority";
+import { meetingRoomExitForbiddenError } from "./meetingRoomExitPolicy";
 import {
   claimSeasonReplacementSeat,
-  evaluateCancelRefund,
   type SeasonDepositIntent,
   type SeasonRefundDecision,
 } from "./seasonMeetingLifecycle";
+import { buildNoShowReportInput, noShowReportInputId } from "./seasonMeetingAttendance";
 import type { ReplacementSeatClaim } from "./seasonMeetingConcurrency";
 import {
   canTransitionSeasonMeeting,
@@ -202,6 +201,22 @@ export function createSeasonMeetingDepositIntentFunction(
   );
 }
 
+/**
+ * AUD-02 / AUD-04 (owner decision, 2026-12-22): once the meeting chat room is
+ * open nobody cancels the meeting from the app. A season meeting's room
+ * (`season_<matchId>`) is created in the transaction that creates the match,
+ * and `readSeasonMeetingContext` refuses a match without its room, so every
+ * request that reaches the decision is "after the room opened" and gets the
+ * one stable refusal. Nothing is written: no phase change, no audit record,
+ * no refund decision, no heart movement.
+ *
+ * The team leader's whole-meeting cancellation that lived here (cancel
+ * window, deposit evidence, `seasonMeetingCancelAudit`) is gone with it; the
+ * pure helpers it used stay in seasonMeetingAuthority / seasonMeetingLifecycle
+ * for the records that already exist. Operator action, account withdrawal and
+ * the attendance-deadline closure (seasonMeetingAttendance.ts) do not go
+ * through this callable.
+ */
 export function createSeasonMeetingCancelFunction(
   firestore: Firestore,
   resolveUser: ResolveUser,
@@ -212,59 +227,14 @@ export function createSeasonMeetingCancelFunction(
       const user = await resolveUser(request.auth);
       const data = requestData(request);
       const meetingId = requireSafeId(data.meetingId, "meetingId");
-      const auditRef = firestore.collection(SEASON_CANCEL_AUDIT).doc(meetingId);
-      const knownIntentIds = await listSeasonDepositIntentIds(firestore, { meetingId });
 
       return firestore.runTransaction(async (tx) => {
+        // Read-only: who is asking, and that the meeting (with its room) exists.
         const ctx = await readSeasonMeetingContext(tx, firestore, meetingId);
         if (!ctx.participants.has(user.userId)) {
           throw new HttpsError("permission-denied", "not_meeting_participant");
         }
-        const audit = await tx.get(auditRef);
-        if (ctx.phase === "cancelled") {
-          // One decision per meeting. The same actor's retry gets it back;
-          // nobody can replace it.
-          if (audit.exists && audit.get("actorUid") === user.userId) {
-            return { ok: true, refund: audit.get("refund") as SeasonRefundDecision, duplicate: true };
-          }
-          throw new HttpsError("failed-precondition", "season_meeting_already_cancelled");
-        }
-        const side = await requireTeamLeader(tx, firestore, ctx, user.userId);
-        const nowMs = Date.now();
-        const window = deriveCancelWindow({ phase: ctx.phase, schedule: ctx.schedule, nowMs });
-        if (window == null) {
-          throw new HttpsError("failed-precondition", "season_schedule_pending_server_observation");
-        }
-        const depositCaptured = await readCapturedDeposit(tx, firestore, {
-          meetingId,
-          participantUids: [...ctx.participants],
-          knownIntentIds,
-        });
-        if (audit.exists) {
-          throw new HttpsError("failed-precondition", "season_cancel_audit_conflict");
-        }
-        const refund = evaluateCancelRefund({ window, depositCaptured });
-        // FSM first; the transition and its evidence commit together or not at all.
-        transitionMatchSeasonPhase(tx, ctx.matchRef, ctx.phase, "cancelled", {
-          cancelledByUserId: user.userId,
-          cancelledAt: FieldValue.serverTimestamp(),
-        });
-        tx.create(auditRef, {
-          meetingId,
-          actorUid: user.userId,
-          actorRole: "team_leader",
-          actorSide: side,
-          fromPhase: ctx.phase,
-          window,
-          depositCaptured,
-          refund,
-          // Settlement is a separate, provider-gated step that reads this
-          // decision; nothing external happens inside this transaction.
-          refundRequired: refund.action !== "none",
-          evaluatedAtMs: nowMs,
-          createdAt: FieldValue.serverTimestamp(),
-        });
-        return { ok: true, refund };
+        throw meetingRoomExitForbiddenError();
       });
     },
   );
@@ -314,6 +284,20 @@ export function createSeasonMeetingReportNoShowFunction(
           evaluatedAtMs: nowMs,
           createdAt: FieldValue.serverTimestamp(),
         });
+        // AUD-04: the report is one INPUT of the no-show procedure, stored
+        // with its reason code and the server time, independent of the stamp
+        // input the attendance deadline records (seasonMeetingAttendance.ts).
+        tx.set(
+          ctx.matchRef.collection(SEASON_NO_SHOW_INPUTS).doc(noShowReportInputId(meetingId, reportRef.id)),
+          buildNoShowReportInput({
+            meetingId,
+            reportId: reportRef.id,
+            reporterUid: user.userId,
+            accusedUid,
+            scheduleStartAtMs: decision.meetupStartAtMs,
+            nowMs,
+          }),
+        );
         const opened = transitionMatchSeasonPhase(tx, ctx.matchRef, ctx.phase, "noshow_review", {
           noShowReviewOpenedAt: FieldValue.serverTimestamp(),
           noShowReportCount: FieldValue.increment(1),

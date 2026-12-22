@@ -58,6 +58,59 @@ import {
 
 /** Product policy: a no-show can be reported 15 minutes after the start. */
 export const SEASON_NO_SHOW_GRACE_MS = 15 * 60 * 1000;
+/**
+ * AUD-04: the attendance deadline of a season meeting is the last instant the
+ * server accepts an arrival stamp for its schedule (safetyStamp.ts: 1 hour
+ * after the start plus the 5-minute clock-skew grace). It is not a new
+ * policy value; seasonMeetingAttendance.test.ts pins it to those constants.
+ */
+export const SEASON_ATTENDANCE_DEADLINE_AFTER_START_MS = 65 * 60 * 1000;
+/**
+ * The attendance record is written this long after the deadline, so a stamp
+ * transaction that started inside the window has committed (or failed).
+ */
+export const SEASON_ATTENDANCE_SETTLE_MS = 5 * 60 * 1000;
+export const SEASON_NO_SHOW_INPUTS = "noShowInputs";
+/** Match-document fields written by the attendance closure (server-only). */
+export const SEASON_ATTENDANCE_FIELD = "attendance";
+export const SEASON_ATTENDANCE_DUE_FIELD = "attendanceDueAtMs";
+
+/** When the attendance of a schedule starting at `startMs` is recorded. */
+export function seasonAttendanceDueAtMs(startMs: number): number {
+  return startMs + SEASON_ATTENDANCE_DEADLINE_AFTER_START_MS + SEASON_ATTENDANCE_SETTLE_MS;
+}
+
+/** The schedule start the stored attendance record was written for, if any. */
+export function closedAttendanceStartMs(match: Record<string, unknown> | null | undefined): number | null {
+  const attendance = match?.[SEASON_ATTENDANCE_FIELD];
+  if (typeof attendance !== "object" || attendance === null || Array.isArray(attendance)) return null;
+  const record = attendance as Record<string, unknown>;
+  if (record.closedAt == null) return null;
+  return typeof record.scheduleStartAtMs === "number" && Number.isFinite(record.scheduleStartAtMs)
+    ? record.scheduleStartAtMs
+    : null;
+}
+
+/**
+ * The attendance deadline of this meeting has been processed (for any
+ * schedule). Such a meeting no longer occupies its teams.
+ */
+export function isSeasonAttendanceClosed(match: Record<string, unknown> | null | undefined): boolean {
+  return closedAttendanceStartMs(match) != null;
+}
+
+/**
+ * The value `attendanceDueAtMs` must have while `startMs` is the active
+ * schedule: the due time, or null once that schedule's attendance is recorded.
+ */
+export function expectedAttendanceDueAtMs(
+  match: Record<string, unknown> | null | undefined,
+  startMs: number | null,
+): number | null {
+  if (startMs == null) return null;
+  return closedAttendanceStartMs(match) === startMs ? null : seasonAttendanceDueAtMs(startMs);
+}
+
 /** Product policy: the season deposit (seasonMeetingLifecycle contract). */
 export const SEASON_DEPOSIT_AMOUNT_KRW = 5000;
 export const SEASON_DEPOSIT_CURRENCY = "KRW";

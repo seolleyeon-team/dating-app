@@ -44,6 +44,9 @@ import {
   voteSchedule,
 } from "./orchestrator";
 import { repairConfirmedMeetingGroupChat } from "./meetingConfirmation";
+// D-G: a participant request no longer opens a replacement offer; the offer
+// tests below enter the flow through the operator path (fixture).
+import { openReplacementOffers } from "./testing/emulatorFixtures";
 import {
   BLIND_MEETING_HEART_COST,
   blindMeetingHeartSpendId,
@@ -53,6 +56,7 @@ import {
 import { readBlindMeetingGender } from "./genderBalance";
 import { opposingBeaconFor, stampClockOf } from "./testing/emulatorFixtures";
 import { LEGACY_DEPOSIT_LEDGER_COLLECTION } from "./legacyDepositStatus";
+import { CANCEL_ALREADY_MATCHED_CODE } from "./types";
 
 let db: Firestore;
 before(() => {
@@ -437,33 +441,41 @@ test("matching is idempotent: a second run for the same date creates no second m
   assert.equal(roomsAfter.size, 1);
 });
 
-test("participant cancellation after confirmation settles without a payment subsystem", async () => {
+// D-G (owner decision 2026-12-22). This test used to assert that a participant's
+// cancellation after confirmation vacated the seat (cancel_requested →
+// cancelled / replacement_pending, five-person vote opened). That behaviour is
+// now forbidden; the test asserts that the same request is refused and changes
+// nothing. The no-refund and no-deposit assertions are kept as they were.
+test("participant cancellation after confirmation is refused: the seat, the room and the hearts stay as they are, without a payment subsystem", async () => {
   const { meetingId, uids } = await matchAndConfirm();
   const leaver = uids[0];
 
-  await requestCancellation({
-    meetingId,
-    userId: leaver,
-    reason: "일정 변경",
-    emergency: false,
-  });
+  await assert.rejects(
+    requestCancellation({
+      meetingId,
+      userId: leaver,
+      reason: "일정 변경",
+      emergency: false,
+    }),
+    (error: unknown) => {
+      const e = error as { code?: string; details?: { code?: string } };
+      return e.code === "failed-precondition" && e.details?.code === CANCEL_ALREADY_MATCHED_CODE;
+    }
+  );
 
   const leaverDoc = await participantData(meetingId, leaver);
-  // 대체 후보가 없으므로 현재 FSM 정책대로 취소 확정 (cancel_requested 를 거쳐).
-  assert.ok(
-    ["cancelled", "replacement_pending"].includes(String(leaverDoc.serverStatus)),
-    `unexpected leaver status ${leaverDoc.serverStatus}`
+  assert.equal(leaverDoc.serverStatus, "confirmed", "the seat is kept");
+  assert.equal("cancelRequestedAt" in leaverDoc, false, "no cancellation request is recorded");
+  const room = await db.collection("chat_rooms").doc(`blind_${meetingId}`).get();
+  assert.equal(
+    (room.data()?.participantIds as string[]).includes(leaver),
+    true,
+    "the participant stays in the room"
   );
-  if (leaverDoc.serverStatus === "cancelled") {
-    const room = await db.collection("chat_rooms").doc(`blind_${meetingId}`).get();
-    assert.equal(
-      (room.data()?.participantIds as string[]).includes(leaver),
-      false,
-      "cancelled participant leaves the room"
-    );
-    const meeting = await meetingData(meetingId);
-    assert.equal(meeting.fivePersonVoteOpen, true);
-  }
+  const meeting = await meetingData(meetingId);
+  assert.notEqual(meeting.fivePersonVoteOpen, true, "no five-person vote is opened");
+  const offers = await db.collection("blindMeetingReplacementOffers").where("meetingId", "==", meetingId).get();
+  assert.equal(offers.size, 0, "no replacement offer is created");
   // 매칭 후 취소는 신청 취소가 아니다: 하트 환불이 발생하지 않는다.
   const refunds = await db
     .collection("heartTransactions")
@@ -482,7 +494,7 @@ test("replacement joins a confirmed meeting as confirmed and keeps 3M+3F (own-me
   const leaver = uids.find((uid) => uid.endsWith("_m1"))!;
   const stayers = uids.filter((uid) => uid !== leaver);
 
-  await requestCancellation({ meetingId, userId: leaver, reason: "일정 변경", emergency: false });
+  await openReplacementOffers({ meetingId, userId: leaver });
 
   const offers = await db
     .collection("blindMeetingReplacementOffers")
@@ -782,7 +794,7 @@ test("replacement candidate is not excluded by a match that never met: F4 replac
   const f3 = uids.find((uid) => uid.endsWith("_f3"))!;
   const stayers = uids.filter((uid) => uid !== f3);
 
-  await requestCancellation({ meetingId, userId: f3, reason: "일정 변경", emergency: false });
+  await openReplacementOffers({ meetingId, userId: f3 });
 
   const offers = await db
     .collection("blindMeetingReplacementOffers")
@@ -815,7 +827,7 @@ test("a candidate who actually met a seat holder before stays excluded (recently
   await db.collection("blindMeetingHistory").doc(m1).collection("metUsers").doc(f5.userId)
     .set({ meetingId: "another_meeting", metAt: now });
 
-  await requestCancellation({ meetingId, userId: f3, reason: "일정 변경", emergency: false });
+  await openReplacementOffers({ meetingId, userId: f3 });
 
   const offers = await db
     .collection("blindMeetingReplacementOffers")
@@ -848,7 +860,7 @@ test("review P2-2: a replacement joiner gets a match-time gender snapshot, so re
   assert.ok(f3 != null, "a female seat to vacate");
   const stayers = uids.filter((uid) => uid !== f3);
 
-  await requestCancellation({ meetingId, userId: f3, reason: "일정 변경", emergency: false });
+  await openReplacementOffers({ meetingId, userId: f3 });
   const offers = await db
     .collection("blindMeetingReplacementOffers")
     .where("meetingId", "==", meetingId)

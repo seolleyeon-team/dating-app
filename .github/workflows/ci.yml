@@ -593,6 +593,97 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-blindx-reminders
           "node --test scripts/promise_reminder_backfill.emulator-test.mjs"
+      # ---- Release-readiness round (ledger 11) -------------------------------
+      # AUD-02 / AUD-04: once a meeting chat room is open no client path cancels,
+      # leaves or releases a seat; one stable refusal, nothing written.
+      - name: Meeting room exit lock, season / team (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-meetb-exit
+          "node --test functions/.ci-emulator-lib/meetingRoomExit.emulator-test.js"
+      # AUD-04: after the deadline "no valid stamp" and "no-show report" are
+      # separate inputs; no sanction, hearts movement or compensation is created
+      # and the overdue meeting stops binding its teams.
+      - name: Season meeting attendance deadline and no-show inputs (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-meetb-attendance
+          "node --test functions/.ci-emulator-lib/seasonMeetingAttendance.emulator-test.js"
+      # AUD-07: either side proposes, the other accepts; until then the confirmed
+      # time, the stamp window and the reminders stay as they were.
+      - name: Promise schedule-change proposal (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-meetb-schedchange
+          "node --test functions/.ci-emulator-lib/promiseScheduleChange.emulator-test.js"
+      - name: Season roulette block re-read at commit (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-meetb-rouletteblock
+          "node --test functions/.ci-emulator-lib/seasonRouletteBlock.emulator-test.js"
+      # AUD-13 / T05 / T06, OWNER-Q-08 / T02, OWNER-Q-07. One session, one file at
+      # a time (the gate test imports the whole index).
+      - name: Inquiry intake, account-state authority, verified-mailbox gate (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-rights-support
+          "node --test --test-concurrency=1 functions/.ci-emulator-lib/supportIntake.emulator-test.js functions/.ci-emulator-lib/accountStateAuthority.emulator-test.js functions/.ci-emulator-lib/verifiedMailboxGate.emulator-test.js"
+      # OWNER-Q-01 / OWNER-Q-04: a sanctioned account without a session reaches
+      # its rights through one-time purpose-bound tickets; withdrawal runs the
+      # real deletion pipeline.
+      - name: Rights tickets and consent settings (Firestore + Auth + Storage emulators)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth,storage
+          --project demo-rights-access
+          "node --test --test-concurrency=1 functions/.ci-emulator-lib/rightsAccess.emulator-test.js"
+      - name: Blind meeting exit after the room opens (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-exit
+          "node --test functions/.ci-emulator-lib/blindMeeting/exitAfterRoomOpen.emulator-test.js"
+      - name: Blind meeting no-show closure (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-noshow
+          "node --test functions/.ci-emulator-lib/blindMeeting/noShowClosure.emulator-test.js"
+      - name: Blind meeting party release and re-application (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-party-release
+          "node --test functions/.ci-emulator-lib/blindMeeting/partyRelease.emulator-test.js"
+      # AUD-10: refund = max(0, actual deduction - refunds already made for it).
+      - name: Blind meeting refund by actual deduction (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-refund
+          "node --test functions/.ci-emulator-lib/blindMeeting/refundByDeduction.emulator-test.js"
+      - name: Blind meeting reporter protection (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-reporter
+          "node --test functions/.ci-emulator-lib/blindMeeting/reporterProtection.emulator-test.js"
+      - name: FND-BLINDX-2 fill / cancel transaction reads (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-txreads
+          "node --test functions/.ci-emulator-lib/blindMeeting/fillCancelTransactionReads.emulator-test.js"
+      - name: Test meeting clean-up script (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-blind-test-cleanup
+          "node --test scripts/blind_test_meeting_cleanup.emulator-test.mjs"
+      # AUD-15: a store test purchase is granted only to a server-designated
+      # account, on the separate test ledger. Its own session (fixed review uid).
+      - name: Test purchase separation and settlement (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-money-iap
+          "node --test --test-concurrency=1 functions/.ci-emulator-lib/iapTestPurchaseSettlement.emulator-test.js"
+      - name: Test purchase designation script (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-money-designation
+          "node --test scripts/iap_test_purchase_designation.emulator-test.mjs"
 
   rules-attack-suite:
     # The second rules suite (test/firestore_rules, 208 tests: account-takeover

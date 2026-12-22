@@ -855,18 +855,31 @@ export function assertParticipant(meeting: MeetingDoc, userId: string): void {
   }
 }
 
-/** 미팅 상태를 검증된 전환만 허용해 변경한다. */
+/**
+ * 미팅 상태를 검증된 전환만 허용해 변경한다.
+ *
+ * `gate` (optional): documents read by id in the SAME transaction and a
+ * verdict on them; `allows() === false` refuses the transition and nothing is
+ * written. The legacy confirmation uses it for the campus-life-zone gate
+ * (T03), so the check and the transition cannot be separated by a concurrent
+ * profile change.
+ */
 export async function transitionMeetingStatus(
   meetingId: string,
   to: BlindMeetingStatus,
-  extra: Record<string, unknown> = {}
+  extra: Record<string, unknown> = {},
+  gate?: {
+    refs: FirebaseFirestore.DocumentReference[];
+    allows: (snaps: FirebaseFirestore.DocumentSnapshot[]) => boolean;
+  }
 ): Promise<boolean> {
   const ref = db().collection(BLIND_MEETING_COLLECTIONS.meetings).doc(meetingId);
   return db().runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
+    const [snap, ...gateSnaps] = await tx.getAll(ref, ...(gate?.refs ?? []));
     const meeting = readMeetingDoc(meetingId, snap.data());
     if (meeting == null) return false;
     if (meeting.status === to) return false;
+    if (gate != null && !gate.allows(gateSnaps)) return false;
     if (!canTransitionMeeting(meeting.status, to)) {
       logger.warn("blindMeeting illegal transition blocked", {
         meetingId,
@@ -1272,27 +1285,319 @@ async function assertBlindMeetingZonesInTx(
   if (refusal != null) throw new HttpsError("failed-precondition", refusal);
 }
 
-/**
- * Accepted members of the caller's active friend party, read inside the
- * paying transaction (empty when the caller is not in one).
- */
-async function readActivePartyMemberIdsInTx(
+// -----------------------------------------------------------------------------
+// D-H (AUD-03): the caller's friend-party binding, decided before any charge
+//
+// A party stays `matched` (and its memberships active) for as long as its
+// meeting lives. The end of the meeting releases it
+// (releasePartiesOfEndedMeeting). The paying transactions do not rely on that
+// having happened: they read the binding themselves and
+//  - a party matched to a meeting that is over (or gone) is released in the
+//    same transaction, and the caller applies alone;
+//  - a caller whose own seat in a still-running meeting was vacated is
+//    detached from that party (the others keep it until the meeting ends);
+//  - a caller who still holds a seat in a running meeting is refused BEFORE
+//    the charge, with a stable code.
+// -----------------------------------------------------------------------------
+
+export const REAPPLICATION_BLOCKED_ACTIVE_MEETING_CODE =
+  "BLIND_REAPPLICATION_BLOCKED_ACTIVE_MEETING";
+
+export type PartyBindingPlan = {
+  /** The caller's live (forming / locked / ready) party; null = applies alone. */
+  partyId: string | null;
+  /** Accepted members of that party (empty when the caller applies alone). */
+  memberIds: string[];
+  /**
+   * A `matched` party that no longer binds the caller: released as a whole
+   * (its meeting is over) or left by the caller alone (seat vacated).
+   */
+  staleMatchedPartyId: string | null;
+  /** Write step. Call it after the last read of the transaction. */
+  write: () => void;
+};
+
+/** The write of "this matched party is over": party, memberships, matching doc. */
+function releaseMatchedPartyInTx(
   tx: FirebaseFirestore.Transaction,
-  userId: string
-): Promise<string[]> {
-  const firestore = db();
-  const membershipSnap = await tx.get(
-    firestore.collection(BLIND_MEETING_COLLECTIONS.partyMemberships).doc(userId)
+  firestore: FirebaseFirestore.Firestore,
+  params: {
+    partyId: string;
+    meetingId: string | null;
+    reason: string;
+    membershipSnaps: readonly FirebaseFirestore.DocumentSnapshot[];
+  }
+): void {
+  tx.set(
+    firestore.collection(BLIND_MEETING_COLLECTIONS.parties).doc(params.partyId),
+    {
+      status: "cancelled",
+      meetingId: null,
+      releasedFromMeetingId: params.meetingId,
+      cancelReason: params.reason,
+      cancelledAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
   );
+  for (const snap of params.membershipSnaps) {
+    // Only a membership that exists and still points at this party: a deleted
+    // account's membership document must not come back.
+    if (!snap.exists || snap.data()?.partyId !== params.partyId) continue;
+    tx.set(
+      snap.ref,
+      { active: false, updatedAt: FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+  }
+  tx.delete(
+    firestore
+      .collection(BLIND_MEETING_COLLECTIONS.partyMatching)
+      .doc(params.partyId)
+  );
+}
+
+/**
+ * Transaction read step. Every document is read by id; nothing is written
+ * until the caller invokes `write()`.
+ */
+export async function planPartyBindingInTx(
+  tx: FirebaseFirestore.Transaction,
+  userId: string,
+  firestore: FirebaseFirestore.Firestore = db()
+): Promise<PartyBindingPlan> {
+  const none: PartyBindingPlan = {
+    partyId: null,
+    memberIds: [],
+    staleMatchedPartyId: null,
+    write: () => undefined,
+  };
+  const membershipRef = firestore
+    .collection(BLIND_MEETING_COLLECTIONS.partyMemberships)
+    .doc(userId);
+  const membershipSnap = await tx.get(membershipRef);
   const partyId = asTrimmedOrNull(membershipSnap.data()?.partyId);
-  if (!partyId || membershipSnap.data()?.active !== true) return [];
+  if (!partyId || membershipSnap.data()?.active !== true) return none;
   const partySnap = await tx.get(
     firestore.collection(BLIND_MEETING_COLLECTIONS.parties).doc(partyId)
   );
   const party = partySnap.data() ?? {};
-  if (!partySnap.exists || party.status === "cancelled") return [];
+  if (!partySnap.exists || party.status === "cancelled") return none;
   const accepted = asStrArray(party.acceptedUserIds);
-  return accepted.includes(userId) ? accepted : [];
+  if (!accepted.includes(userId)) return none;
+  if (party.status !== "matched") {
+    return { ...none, partyId, memberIds: accepted };
+  }
+
+  const meetingId = asTrimmedOrNull(party.meetingId);
+  const meetingRef =
+    meetingId == null
+      ? null
+      : firestore.collection(BLIND_MEETING_COLLECTIONS.meetings).doc(meetingId);
+  const membershipRefs = accepted.map((id) =>
+    firestore.collection(BLIND_MEETING_COLLECTIONS.partyMemberships).doc(id)
+  );
+  const snaps = await tx.getAll(
+    ...(meetingRef == null
+      ? []
+      : [
+          meetingRef,
+          meetingRef
+            .collection(BLIND_MEETING_COLLECTIONS.participants)
+            .doc(userId),
+        ]),
+    ...membershipRefs
+  );
+  const meetingSnap = meetingRef == null ? null : snaps[0];
+  const seatSnap = meetingRef == null ? null : snaps[1];
+  const membershipSnaps = snaps.slice(meetingRef == null ? 0 : 2);
+  const meeting =
+    meetingId != null && meetingSnap?.exists
+      ? readMeetingDoc(meetingId, meetingSnap.data())
+      : null;
+
+  if (meeting == null || isMeetingSettled(meeting.status)) {
+    return {
+      ...none,
+      staleMatchedPartyId: partyId,
+      write: () =>
+        releaseMatchedPartyInTx(tx, firestore, {
+          partyId,
+          meetingId,
+          reason: "meeting_ended",
+          membershipSnaps,
+        }),
+    };
+  }
+  if (
+    seatSnap == null ||
+    !seatSnap.exists ||
+    isVacatedSeatServerStatus(seatSnap.data()?.serverStatus)
+  ) {
+    return {
+      ...none,
+      staleMatchedPartyId: partyId,
+      write: () => {
+        tx.set(
+          membershipRef,
+          { active: false, updatedAt: FieldValue.serverTimestamp() },
+          { merge: true }
+        );
+      },
+    };
+  }
+  throw new HttpsError(
+    "failed-precondition",
+    "이미 진행 중인 미팅이 있어 새로 신청할 수 없어요. " +
+      `(${REAPPLICATION_BLOCKED_ACTIVE_MEETING_CODE})`,
+    { code: REAPPLICATION_BLOCKED_ACTIVE_MEETING_CODE, meetingId }
+  );
+}
+
+/**
+ * The caller's binding to a `matched` party, resolved outside a paying
+ * transaction (party entry points, the submit handler): "free" when the
+ * caller has no such binding any more (a party of an ended meeting was
+ * released, or the caller's vacated seat was detached), "live" when the
+ * caller still holds a seat in a running meeting. Nothing is charged here.
+ */
+export async function resolveMatchedPartyBinding(
+  userId: string
+): Promise<"free" | "live"> {
+  const firestore = db();
+  try {
+    await firestore.runTransaction(async (tx) => {
+      const plan = await planPartyBindingInTx(tx, userId, firestore);
+      plan.write();
+    });
+    return "free";
+  } catch (error) {
+    const details = (error as { details?: { code?: string } }).details;
+    if (details?.code === REAPPLICATION_BLOCKED_ACTIVE_MEETING_CODE) return "live";
+    throw error;
+  }
+}
+
+/**
+ * D-H (AUD-03): after a meeting ended — normal completion, the system's
+ * cancellation, the closure after the attendance deadline — no friend party
+ * matched to it stays in the active set. Each party is released in its own
+ * transaction (found by a query OUTSIDE it, re-read by id inside); a party
+ * that is not `matched` to this meeting any more is left alone. No
+ * application is touched and no heart moves. Idempotent.
+ */
+export async function releasePartiesOfEndedMeeting(
+  meetingId: string,
+  reason: string
+): Promise<number> {
+  const firestore = db();
+  const bound = await firestore
+    .collection(BLIND_MEETING_COLLECTIONS.parties)
+    .where("meetingId", "==", meetingId)
+    .where("status", "==", "matched")
+    .get();
+  let released = 0;
+  for (const doc of bound.docs) {
+    const done = await firestore.runTransaction(async (tx) => {
+      const partySnap = await tx.get(doc.ref);
+      const party = partySnap.data() ?? {};
+      if (
+        !partySnap.exists ||
+        party.status !== "matched" ||
+        asTrimmedOrNull(party.meetingId) !== meetingId
+      ) {
+        return false;
+      }
+      const memberIds = asStrArray(party.acceptedUserIds);
+      const membershipSnaps =
+        memberIds.length > 0
+          ? await tx.getAll(
+              ...memberIds.map((id) =>
+                firestore
+                  .collection(BLIND_MEETING_COLLECTIONS.partyMemberships)
+                  .doc(id)
+              )
+            )
+          : [];
+      releaseMatchedPartyInTx(tx, firestore, {
+        partyId: doc.id,
+        meetingId,
+        reason,
+        membershipSnaps,
+      });
+      return true;
+    });
+    if (done) released += 1;
+  }
+  return released;
+}
+
+/**
+ * D-H (AUD-03): the part of the re-application eligibility that looks at the
+ * meeting an application is still linked to. One check for both paying
+ * transactions — the DNA start (where the hearts are deducted) and the
+ * submit — so a member who still holds a seat is refused BEFORE the charge
+ * and never after it. Reads by id only; writes nothing.
+ */
+async function assertNoMeetingLinkedApplicationInTx(
+  tx: FirebaseFirestore.Transaction,
+  firestore: FirebaseFirestore.Firestore,
+  previous: ParticipantStatus,
+  existingMeetingId: string | null
+): Promise<void> {
+  if (!ACTIVE_APPLICATION_STATUSES.includes(previous)) return;
+  if (existingMeetingId == null) {
+    if (MEETING_BOUND_APPLICATION_STATUSES.includes(previous)) {
+      logger.error(
+        "blindMeeting submit blocked: active application without meeting link",
+        { status: previous }
+      );
+      throw new HttpsError(
+        "failed-precondition",
+        `blind_application_active_without_meeting:${previous}`
+      );
+    }
+    return;
+  }
+  const meetingSnap = await tx.get(
+    firestore
+      .collection(BLIND_MEETING_COLLECTIONS.meetings)
+      .doc(existingMeetingId)
+  );
+  const meeting = readMeetingDoc(existingMeetingId, meetingSnap.data());
+  if (meeting == null) {
+    logger.error("blindMeeting submit blocked: linked meeting missing", {
+      status: previous,
+    });
+    throw new HttpsError(
+      "failed-precondition",
+      `blind_application_meeting_link_missing:${previous}`
+    );
+  }
+  if (!isMeetingSettled(meeting.status)) {
+    // 진행 중 미팅(확정 포함)에 귀속된 신청서는 덮어쓰지 않는다. D-G: the
+    // text no longer points at a cancel request (there is none once the room
+    // is open).
+    throw new HttpsError(
+      "failed-precondition",
+      "이미 진행 중인 미팅이 있어 새로 신청할 수 없어요. " +
+        `(blind_reapplication_blocked_active_meeting:${previous})`,
+      {
+        code: REAPPLICATION_BLOCKED_ACTIVE_MEETING_CODE,
+        meetingId: existingMeetingId,
+      }
+    );
+  }
+  // settle 된 미팅인데 신청서가 active 로 남은 불일치 — 자동 수선하지 않고
+  // 차단 + 로그로 드러낸다.
+  logger.error(
+    "blindMeeting submit blocked: active application on settled meeting",
+    { applicationStatus: previous, meetingStatus: meeting.status }
+  );
+  throw new HttpsError(
+    "failed-precondition",
+    `blind_application_stale_meeting_link:${previous}->${meeting.status}`
+  );
 }
 
 function heartBalanceFromSnapshot(snapshot: DocumentSnapshot): number {
@@ -1349,12 +1654,16 @@ export async function startPaidBlindMeetingDna(userId: string): Promise<{
         "프로필의 음주·흡연 정보를 먼저 등록해주세요."
       );
     }
+    // D-H (AUD-03): the friend-party binding is decided before the charge. A
+    // caller who still holds a seat in a running meeting is refused here; a
+    // party of an ended meeting is released by this transaction.
+    const partyBinding = await planPartyBindingInTx(tx, userId, firestore);
     // FND-ZONE-4: a zone-less applicant (or party) is never matched; refuse
     // before the 30H charge below.
     await assertBlindMeetingZonesInTx(tx, {
       userId,
       userData,
-      partyMemberIds: await readActivePartyMemberIdsInTx(tx, userId),
+      partyMemberIds: partyBinding.memberIds,
     });
 
     const existingApplication =
@@ -1400,11 +1709,23 @@ export async function startPaidBlindMeetingDna(userId: string): Promise<{
         "이미 진행 중인 블라인드 미팅 신청이 있어요."
       );
     }
+    // D-H (AUD-03): eligibility before the deduction. An application that is
+    // still linked to a meeting is refused here with the submit's own check;
+    // it used to be charged for the DNA start and refused at the submit.
+    if (applicationSnap.exists && existingApplicationStatus != null) {
+      await assertNoMeetingLinkedApplicationInTx(
+        tx,
+        firestore,
+        existingApplicationStatus,
+        applicationMeetingId
+      );
+    }
     if (
       draftSnap.exists &&
       existingDraftStatus === "in_progress" &&
       existingDraftChargeCount > 0
     ) {
+      partyBinding.write();
       return {
         charged: false,
         heartBalance: heartBalanceFromSnapshot(userSnap),
@@ -1443,6 +1764,8 @@ export async function startPaidBlindMeetingDna(userId: string): Promise<{
       );
     }
     heartBalance -= BLIND_MEETING_HEART_COST;
+    // Every read of the transaction is done.
+    partyBinding.write();
     tx.set(
       userRef,
       {
@@ -1550,12 +1873,25 @@ export async function createPaidBlindMeetingApplication(params: {
     if (!userSnap.exists) {
       throw new HttpsError("not-found", "사용자 정보를 찾을 수 없어요.");
     }
+    // D-H (AUD-03): eligibility before any deduction. The handler read the
+    // caller's party outside this transaction; a party that was matched to a
+    // meeting that is over is released here and the application is a solo
+    // one, and a caller who still holds a seat in a running meeting is
+    // refused before the charge.
+    const partyBinding = await planPartyBindingInTx(tx, params.userId, firestore);
+    const partyIsStale =
+      params.partyId != null &&
+      params.partyId === partyBinding.staleMatchedPartyId;
+    const partyId = partyIsStale ? null : params.partyId ?? null;
+    const declaredMemberIds = partyIsStale
+      ? [params.userId]
+      : params.partyMemberIds ?? [];
     // FND-ZONE-4: refuse before the charge and before the application is
     // written. The party roster is the one the application records.
     await assertBlindMeetingZonesInTx(tx, {
       userId: params.userId,
       userData: userSnap.data(),
-      partyMemberIds: params.partyId ? params.partyMemberIds ?? [] : [],
+      partyMemberIds: partyId ? declaredMemberIds : [],
     });
 
     const existing = (applicationSnap.data() ?? {}) as Record<string, unknown>;
@@ -1566,9 +1902,9 @@ export async function createPaidBlindMeetingApplication(params: {
       applicationSnap.exists &&
       existing.open !== true &&
       !existingMeetingId &&
-      typeof params.partyId === "string" &&
-      params.partyId.length > 0 &&
-      existing.partyId === params.partyId &&
+      typeof partyId === "string" &&
+      partyId.length > 0 &&
+      existing.partyId === partyId &&
       (existing.stage === "waitingForPartyMembers" ||
         existing.stage === "waitingForCommonDates");
     if (applicationSnap.exists && !isOpenRetry && !isSamePartyWaitingRetry) {
@@ -1585,53 +1921,12 @@ export async function createPaidBlindMeetingApplication(params: {
       // edge 를 타면 active invitation/meeting 에 귀속된 신청이 덮어써져
       // 미팅과 신청 lifecycle 이 분리된다. 신청서와 연결 미팅을 같은
       // 트랜잭션에서 읽어 business invariant 를 먼저 fail-closed 로 검증한다.
-      if (ACTIVE_APPLICATION_STATUSES.includes(previous)) {
-        if (existingMeetingId == null) {
-          if (MEETING_BOUND_APPLICATION_STATUSES.includes(previous)) {
-            logger.error(
-              "blindMeeting submit blocked: active application without meeting link",
-              { status: previous }
-            );
-            throw new HttpsError(
-              "failed-precondition",
-              `blind_application_active_without_meeting:${previous}`
-            );
-          }
-          // applied/waitlisted open pool — 아래 FSM 검증으로 진행.
-        } else {
-          const meetingSnap = await tx.get(
-            firestore
-              .collection(BLIND_MEETING_COLLECTIONS.meetings)
-              .doc(existingMeetingId)
-          );
-          const meeting = readMeetingDoc(existingMeetingId, meetingSnap.data());
-          if (meeting == null) {
-            logger.error("blindMeeting submit blocked: linked meeting missing", {
-              status: previous,
-            });
-            throw new HttpsError(
-              "failed-precondition",
-              `blind_application_meeting_link_missing:${previous}`
-            );
-          }
-          if (!isMeetingSettled(meeting.status)) {
-            throw new HttpsError(
-              "failed-precondition",
-              "이미 진행 중인 미팅이 있어 새로 신청할 수 없어요. " +
-                "미팅 화면에서 거절 또는 취소 요청을 이용해주세요. " +
-                `(blind_reapplication_blocked_active_meeting:${previous})`
-            );
-          }
-          logger.error(
-            "blindMeeting submit blocked: active application on settled meeting",
-            { applicationStatus: previous, meetingStatus: meeting.status }
-          );
-          throw new HttpsError(
-            "failed-precondition",
-            `blind_application_stale_meeting_link:${previous}->${meeting.status}`
-          );
-        }
-      }
+      await assertNoMeetingLinkedApplicationInTx(
+        tx,
+        firestore,
+        previous,
+        existingMeetingId
+      );
       if (!canTransitionApplication(previous, "applied")) {
         throw new HttpsError(
           "failed-precondition",
@@ -1655,6 +1950,8 @@ export async function createPaidBlindMeetingApplication(params: {
       asStr(draft.status, "") === "in_progress" &&
       draftChargeCount > 0;
     chargeCount = Math.max(chargeCount, draftChargeCount);
+    // Every read of the transaction is done.
+    partyBinding.write();
     if (!isOpenRetry && !isSamePartyWaitingRetry && !hasPaidDraft) {
       heartBalance = Math.max(0, Math.floor(heartBalance));
       if (heartBalance < heartCost) {
@@ -1706,8 +2003,8 @@ export async function createPaidBlindMeetingApplication(params: {
       applicationRef,
       buildApplicationPatchPayload({
         status: "applied",
-        stage: params.partyId ? "waitingForPartyMembers" : "searchingCandidates",
-        open: !params.partyId,
+        stage: partyId ? "waitingForPartyMembers" : "searchingCandidates",
+        open: !partyId,
         meetingId: null,
         extra: {
           // 이전 취소/매칭 기록은 새 신청에 이어지면 안 된다 (stale 환불 표시 방지).
@@ -1726,13 +2023,11 @@ export async function createPaidBlindMeetingApplication(params: {
           heartCost,
           heartChargeCount: chargeCount,
           dnaApplicationCompleted: true,
-          partyId: params.partyId ?? null,
+          partyId,
           partyMemberIds:
-            params.partyMemberIds && params.partyMemberIds.length > 0
-              ? params.partyMemberIds
-              : [params.userId],
-          partySize: Math.max(1, params.partyMemberIds?.length ?? 1),
-          partyReady: !params.partyId,
+            declaredMemberIds.length > 0 ? declaredMemberIds : [params.userId],
+          partySize: Math.max(1, declaredMemberIds.length),
+          partyReady: !partyId,
         },
       }),
       { merge: true }
@@ -1838,47 +2133,103 @@ export function blindMeetingHeartRefundId(
     .digest("hex");
 }
 
+/**
+ * D-I (AUD-10) — what a refund is measured against.
+ *
+ * A refund returns hearts of ONE identified deduction: the spend ledger entry
+ * of the application (`heartTransactions/{blindMeetingHeartSpendId}`). The
+ * amount is `max(0, actual deduction − refunds already made for it)`, never a
+ * constant. Each refund REQUEST has its own deterministic ledger id (same
+ * request = no second entry); the cumulative `refundedAmount` kept on the
+ * spend entry caps the total across request ids and across every refund path
+ * (application cancel, party cancel / dissolution, replacement-timeout
+ * cancel). Free participation, a deduction that cannot be identified and a
+ * deduction that is already fully returned get nothing.
+ */
+export type HeartRefundRequest =
+  /** The applicant's own cancel before a match (also party cancel / dissolution). */
+  | { kind: "application_cancel" }
+  /** The system cancelled the meeting because no replacement was found. */
+  | { kind: "replacement_cancel"; meetingId: string };
+
+const APPLICATION_CANCEL_REFUND: HeartRefundRequest = {
+  kind: "application_cancel",
+};
+
+export function blindMeetingReplacementCancelRefundId(
+  meetingId: string,
+  userId: string
+): string {
+  return createHash("sha256")
+    .update(`blind_meeting_replacement_cancel:${meetingId}:${userId}`)
+    .digest("hex");
+}
+
+/** Ledger id of one refund request (the ids both paths have always used). */
+export function blindMeetingRefundRequestId(
+  userId: string,
+  chargeCount: number,
+  request: HeartRefundRequest
+): string {
+  return request.kind === "replacement_cancel"
+    ? blindMeetingReplacementCancelRefundId(request.meetingId, userId)
+    : blindMeetingHeartRefundId(userId, chargeCount);
+}
+
 export type HeartRefundDecision = {
   applicable: boolean;
   reason:
     | "refund"
     | "no_charge"
     | "spend_missing"
-    | "already_refunded";
+    | "already_refunded"
+    | "fully_refunded";
   chargeCount: number;
   amount: number;
 };
 
+function nonNegativeInt(value: unknown): number {
+  return Math.max(0, Math.floor(asNum(value, 0)));
+}
+
 /**
- * 순수 판정: 신청서 raw 와 ledger 존재 여부만으로 환불 여부를 정한다.
+ * 순수 판정: 신청서 raw 와 ledger 상태만으로 환불 여부와 금액을 정한다.
  * (unit test 대상. 트랜잭션 read 는 readHeartRefundContext 가 한다.)
+ *
+ *  - `spendAmount`: `amount` of the spend ledger entry — the actual deduction.
+ *    Missing, not a number or not positive = the original deduction cannot be
+ *    identified (`spend_missing`).
+ *  - `refundExists`: the ledger entry of THIS request already exists.
+ *  - `refundedAmount`: hearts already returned for that deduction by any
+ *    request.
  */
 export function decideHeartRefund(params: {
   applicationRaw: Record<string, unknown>;
   spendExists: boolean;
   refundExists: boolean;
+  spendAmount: unknown;
+  refundedAmount?: number;
 }): HeartRefundDecision {
-  const chargeCount = Math.max(
-    0,
-    Math.floor(asNum(params.applicationRaw.heartChargeCount, 0))
-  );
-  const amount = Math.max(
-    0,
-    Math.floor(asNum(params.applicationRaw.heartCost, 0))
-  );
-  if (chargeCount <= 0 || amount <= 0) {
-    return { applicable: false, reason: "no_charge", chargeCount, amount };
+  const chargeCount = nonNegativeInt(params.applicationRaw.heartChargeCount);
+  const recordedCost = nonNegativeInt(params.applicationRaw.heartCost);
+  if (chargeCount <= 0 || recordedCost <= 0) {
+    return { applicable: false, reason: "no_charge", chargeCount, amount: 0 };
   }
-  if (!params.spendExists) {
-    return { applicable: false, reason: "spend_missing", chargeCount, amount };
+  const deducted = nonNegativeInt(params.spendAmount);
+  if (!params.spendExists || deducted <= 0) {
+    return { applicable: false, reason: "spend_missing", chargeCount, amount: 0 };
   }
   if (params.refundExists) {
     return {
       applicable: false,
       reason: "already_refunded",
       chargeCount,
-      amount,
+      amount: 0,
     };
+  }
+  const amount = Math.max(0, deducted - nonNegativeInt(params.refundedAmount));
+  if (amount <= 0) {
+    return { applicable: false, reason: "fully_refunded", chargeCount, amount: 0 };
   }
   return { applicable: true, reason: "refund", chargeCount, amount };
 }
@@ -1889,7 +2240,84 @@ export type HeartRefundContext = {
   heartBalanceBefore: number;
   userExists: boolean;
   spendId: string | null;
+  /** The request this context was read for. */
+  request: HeartRefundRequest;
+  /** Ledger id of this request (null when nothing was charged). */
+  refundId: string | null;
+  /** Hearts already returned for the deduction when the context was read. */
+  refundedBefore: number;
 };
+
+/** Ledger documents one refund decision reads (all by id). */
+function heartRefundLedgerRefs(
+  firestore: FirebaseFirestore.Firestore,
+  userId: string,
+  chargeCount: number,
+  request: HeartRefundRequest
+): FirebaseFirestore.DocumentReference[] {
+  const ledger = firestore.collection("heartTransactions");
+  const refs = [
+    ledger.doc(blindMeetingHeartSpendId(userId, chargeCount)),
+    ledger.doc(blindMeetingHeartRefundId(userId, chargeCount)),
+  ];
+  if (request.kind !== "application_cancel") {
+    refs.push(ledger.doc(blindMeetingRefundRequestId(userId, chargeCount, request)));
+  }
+  return refs;
+}
+
+/**
+ * The decision from the documents heartRefundLedgerRefs listed
+ * ([spend, application-cancel refund, this request's refund?]).
+ *
+ * `refundedAmount` on the spend entry is the running total. Refund entries
+ * written before that counter existed are counted from the entries
+ * themselves (the application-cancel entry and this request's own entry are
+ * the only ones a deduction could have), and the larger of the two wins.
+ */
+function heartRefundContextFrom(params: {
+  userId: string;
+  applicationRaw: Record<string, unknown>;
+  request: HeartRefundRequest;
+  userSnap: FirebaseFirestore.DocumentSnapshot;
+  ledgerSnaps: readonly FirebaseFirestore.DocumentSnapshot[];
+}): HeartRefundContext {
+  const chargeCount = nonNegativeInt(params.applicationRaw.heartChargeCount);
+  const [spendSnap, cancelRefundSnap, requestRefundSnap] = params.ledgerSnaps;
+  const ownRefundSnap =
+    params.request.kind === "application_cancel"
+      ? cancelRefundSnap
+      : requestRefundSnap;
+  const refundedByEntries =
+    (cancelRefundSnap?.exists ? nonNegativeInt(cancelRefundSnap.get("amount")) : 0) +
+    (params.request.kind !== "application_cancel" && requestRefundSnap?.exists
+      ? nonNegativeInt(requestRefundSnap.get("amount"))
+      : 0);
+  const refundedBefore = Math.max(
+    spendSnap?.exists ? nonNegativeInt(spendSnap.get("refundedAmount")) : 0,
+    refundedByEntries
+  );
+  return {
+    userId: params.userId,
+    decision: decideHeartRefund({
+      applicationRaw: params.applicationRaw,
+      spendExists: spendSnap?.exists === true,
+      refundExists: ownRefundSnap?.exists === true,
+      spendAmount: spendSnap?.exists ? spendSnap.get("amount") : null,
+      refundedAmount: refundedBefore,
+    }),
+    heartBalanceBefore: heartBalanceFromSnapshot(params.userSnap),
+    userExists: params.userSnap.exists,
+    spendId:
+      chargeCount > 0 ? blindMeetingHeartSpendId(params.userId, chargeCount) : null,
+    request: params.request,
+    refundId:
+      chargeCount > 0
+        ? blindMeetingRefundRequestId(params.userId, chargeCount, params.request)
+        : null,
+    refundedBefore,
+  };
+}
 
 /**
  * 트랜잭션 read 단계. write 보다 먼저 호출해야 한다 (Firestore tx 규칙).
@@ -1899,122 +2327,76 @@ export async function readHeartRefundContext(
   userId: string,
   applicationRaw: Record<string, unknown>
 ): Promise<HeartRefundContext> {
-  const firestore = db();
-  const userRef = firestore.collection("users").doc(userId);
-  const chargeCount = Math.max(
-    0,
-    Math.floor(asNum(applicationRaw.heartChargeCount, 0))
-  );
-  if (chargeCount <= 0) {
-    const userSnap = await tx.get(userRef);
-    return {
-      userId,
-      decision: decideHeartRefund({
-        applicationRaw,
-        spendExists: false,
-        refundExists: false,
-      }),
-      heartBalanceBefore: heartBalanceFromSnapshot(userSnap),
-      userExists: userSnap.exists,
-      spendId: null,
-    };
-  }
-  const spendId = blindMeetingHeartSpendId(userId, chargeCount);
-  const [userSnap, spendSnap, refundSnap] = await Promise.all([
-    tx.get(userRef),
-    tx.get(firestore.collection("heartTransactions").doc(spendId)),
-    tx.get(
-      firestore
-        .collection("heartTransactions")
-        .doc(blindMeetingHeartRefundId(userId, chargeCount))
-    ),
-  ]);
-  return {
-    userId,
-    decision: decideHeartRefund({
-      applicationRaw,
-      spendExists: spendSnap.exists,
-      refundExists: refundSnap.exists,
-    }),
-    heartBalanceBefore: heartBalanceFromSnapshot(userSnap),
-    userExists: userSnap.exists,
-    spendId,
-  };
+  const [context] = await readHeartRefundContexts(tx, [{ userId, applicationRaw }]);
+  return context;
 }
 
 /**
  * readHeartRefundContext for several members at once (friend-party
- * cancellation / dissolution): the same decision (decideHeartRefund), the same
- * deterministic ledger ids, but every document is read with ONE tx.getAll
- * instead of parallel tx.get calls (lock-order safety when two transactions
- * touch the same members). `firestore` is the handle the caller's transaction
- * belongs to (the account-deletion cleanup passes its own).
+ * cancellation / dissolution, replacement-timeout cancel): the same decision
+ * (decideHeartRefund), the same deterministic ledger ids, but every document
+ * is read with ONE tx.getAll instead of parallel tx.get calls (lock-order
+ * safety when two transactions touch the same members). `firestore` is the
+ * handle the caller's transaction belongs to (the account-deletion cleanup
+ * passes its own). `request` names the refund path (default: the applicant's
+ * own cancel).
  */
 export async function readHeartRefundContexts(
   tx: FirebaseFirestore.Transaction,
   entries: Array<{ userId: string; applicationRaw: Record<string, unknown> }>,
-  firestore: FirebaseFirestore.Firestore = db()
+  firestore: FirebaseFirestore.Firestore = db(),
+  request: HeartRefundRequest = APPLICATION_CANCEL_REFUND
 ): Promise<HeartRefundContext[]> {
   if (entries.length === 0) return [];
-  const chargeCounts = entries.map((entry) =>
-    Math.max(0, Math.floor(asNum(entry.applicationRaw.heartChargeCount, 0)))
-  );
   const refs: FirebaseFirestore.DocumentReference[] = [];
-  const indexOf: Array<{ user: number; spend: number; refund: number }> = [];
-  entries.forEach((entry, i) => {
+  const indexOf: Array<{ user: number; ledger: number; ledgerCount: number }> = [];
+  entries.forEach((entry) => {
     const user = refs.push(firestore.collection("users").doc(entry.userId)) - 1;
-    let spend = -1;
-    let refund = -1;
-    if (chargeCounts[i] > 0) {
-      spend =
-        refs.push(
-          firestore
-            .collection("heartTransactions")
-            .doc(blindMeetingHeartSpendId(entry.userId, chargeCounts[i]))
-        ) - 1;
-      refund =
-        refs.push(
-          firestore
-            .collection("heartTransactions")
-            .doc(blindMeetingHeartRefundId(entry.userId, chargeCounts[i]))
-        ) - 1;
-    }
-    indexOf.push({ user, spend, refund });
+    const chargeCount = nonNegativeInt(entry.applicationRaw.heartChargeCount);
+    const ledgerRefs =
+      chargeCount > 0
+        ? heartRefundLedgerRefs(firestore, entry.userId, chargeCount, request)
+        : [];
+    indexOf.push({ user, ledger: refs.length, ledgerCount: ledgerRefs.length });
+    refs.push(...ledgerRefs);
   });
   const snaps = await tx.getAll(...refs);
   return entries.map((entry, i) => {
     const at = indexOf[i];
-    const userSnap = snaps[at.user];
-    return {
+    return heartRefundContextFrom({
       userId: entry.userId,
-      decision: decideHeartRefund({
-        applicationRaw: entry.applicationRaw,
-        spendExists: at.spend >= 0 && snaps[at.spend].exists,
-        refundExists: at.refund >= 0 && snaps[at.refund].exists,
-      }),
-      heartBalanceBefore: heartBalanceFromSnapshot(userSnap),
-      userExists: userSnap.exists,
-      spendId:
-        chargeCounts[i] > 0
-          ? blindMeetingHeartSpendId(entry.userId, chargeCounts[i])
-          : null,
-    };
+      applicationRaw: entry.applicationRaw,
+      request,
+      userSnap: snaps[at.user],
+      ledgerSnaps: snaps.slice(at.ledger, at.ledger + at.ledgerCount),
+    });
   });
 }
 
 /**
  * 트랜잭션 write 단계. 환불 대상이면 잔액 증가 + 환불 ledger 를 쓰고 환불액을
  * 돌려준다. 대상이 아니면 아무것도 쓰지 않고 0 을 돌려준다.
+ *
+ * The same transaction raises `refundedAmount` on the spend entry: that
+ * document is what serialises two refund requests for one deduction, so
+ * their total can never exceed it.
  */
 export function applyHeartRefund(
   tx: FirebaseFirestore.Transaction,
   ctx: HeartRefundContext,
   firestore: FirebaseFirestore.Firestore = db()
 ): { refunded: number; heartBalance: number } {
-  if (!ctx.decision.applicable || !ctx.userExists) {
+  if (
+    !ctx.decision.applicable ||
+    !ctx.userExists ||
+    ctx.refundId == null ||
+    ctx.spendId == null
+  ) {
     return { refunded: 0, heartBalance: ctx.heartBalanceBefore };
   }
-  const heartBalance = ctx.heartBalanceBefore + ctx.decision.amount;
+  const amount = ctx.decision.amount;
+  const heartBalance = ctx.heartBalanceBefore + amount;
+  const ledger = firestore.collection("heartTransactions");
   tx.set(
     firestore.collection("users").doc(ctx.userId),
     {
@@ -2024,23 +2406,27 @@ export function applyHeartRefund(
     },
     { merge: true }
   );
-  tx.create(
-    firestore
-      .collection("heartTransactions")
-      .doc(blindMeetingHeartRefundId(ctx.userId, ctx.decision.chargeCount)),
+  tx.create(ledger.doc(ctx.refundId), {
+    uid: ctx.userId,
+    feature: "blind_meeting",
+    ...(ctx.request.kind === "replacement_cancel"
+      ? { type: "meeting_cancel_refund", resourceId: ctx.request.meetingId }
+      : { type: "heart_refund", resourceId: ctx.userId }),
+    amount,
+    refundOfTransactionId: ctx.spendId,
+    heartChargeCount: ctx.decision.chargeCount,
+    heartBalanceAfter: heartBalance,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  tx.set(
+    ledger.doc(ctx.spendId),
     {
-      uid: ctx.userId,
-      feature: "blind_meeting",
-      type: "heart_refund",
-      resourceId: ctx.userId,
-      amount: ctx.decision.amount,
-      refundOfTransactionId: ctx.spendId,
-      heartChargeCount: ctx.decision.chargeCount,
-      heartBalanceAfter: heartBalance,
-      createdAt: FieldValue.serverTimestamp(),
-    }
+      refundedAmount: ctx.refundedBefore + amount,
+      refundedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
   );
-  return { refunded: ctx.decision.amount, heartBalance };
+  return { refunded: amount, heartBalance };
 }
 
 /** 취소 tx 가 신청서에 남기는 환불 기록 필드 (idempotency 감사용). */
@@ -2997,10 +3383,67 @@ export async function loadSafetyFlags(
   };
 }
 
-export async function addSafetyFlag(params: {
+/**
+ * D-I (AUD-10): the immediate protection of somebody who reported a safety
+ * concern about a meeting. Nothing here is a finding about anybody else:
+ *  - `blockedPairs` (reporter ↔ each other participant) keeps the two from
+ *    choosing each other in the follow-up, from a mutual match and from a
+ *    1:1 room of this meeting;
+ *  - the reporter's OWN re-match history gets each other participant, so the
+ *    matcher does not put them in one group again (the existing
+ *    recently-met exclusion and its lookback; matching checks either side).
+ * `restrictedUserIds` is NOT written: excluding a participant from the
+ * follow-up for everybody is a per-person decision of an operator
+ * (restrictParticipantOfMeeting).
+ */
+export async function recordReporterProtection(params: {
   meetingId: string;
   reporterId: string;
-  reportedId: string;
+  otherIds: string[];
+}): Promise<void> {
+  const otherIds = [...new Set(params.otherIds)].filter(
+    (id) => id.length > 0 && id !== params.reporterId
+  );
+  if (otherIds.length === 0) return;
+  const batch = db().batch();
+  batch.set(
+    db().collection(BLIND_MEETING_COLLECTIONS.safetyFlags).doc(params.meetingId),
+    {
+      meetingId: params.meetingId,
+      blockedPairs: FieldValue.arrayUnion(
+        ...otherIds.map((otherId) => pairKey(params.reporterId, otherId))
+      ),
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+  const history = db()
+    .collection(BLIND_MEETING_COLLECTIONS.matchHistory)
+    .doc(params.reporterId)
+    .collection("metUsers");
+  for (const otherId of otherIds) {
+    batch.set(
+      history.doc(otherId),
+      {
+        meetingId: params.meetingId,
+        metAt: FieldValue.serverTimestamp(),
+        exclusionReason: "safety_report",
+      },
+      { merge: true }
+    );
+  }
+  await batch.commit();
+}
+
+/**
+ * An operator's per-person decision for one meeting: that participant is
+ * left out of the meeting's follow-up for everybody (openFollowUp,
+ * loadSelectableTargets, resolveMutualMatches read `restrictedUserIds`).
+ * Never written from a report alone.
+ */
+export async function restrictParticipantOfMeeting(params: {
+  meetingId: string;
+  userId: string;
 }): Promise<void> {
   await db()
     .collection(BLIND_MEETING_COLLECTIONS.safetyFlags)
@@ -3008,10 +3451,7 @@ export async function addSafetyFlag(params: {
     .set(
       {
         meetingId: params.meetingId,
-        restrictedUserIds: FieldValue.arrayUnion(params.reportedId),
-        blockedPairs: FieldValue.arrayUnion(
-          pairKey(params.reporterId, params.reportedId)
-        ),
+        restrictedUserIds: FieldValue.arrayUnion(params.userId),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }

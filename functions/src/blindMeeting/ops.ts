@@ -22,7 +22,9 @@ import {
   db,
   loadMeeting,
   loadParticipants,
+  restrictParticipantOfMeeting,
 } from "./store";
+import { closeNoShowReports, loadNoShowInputs } from "./noShowClosure";
 import { cancelMeeting, handleVacancy, runMatchingForDate } from "./orchestrator";
 import {
   BLIND_MEETING_COLLECTIONS,
@@ -107,7 +109,9 @@ async function getBlindMeetingOpsDetailHandler(request: AdminRequest) {
   const meeting = await loadMeeting(meetingId);
   const participants = await loadParticipants(meetingId);
 
-  const [offers, safety, scores, feedback] = await Promise.all([
+  const [noShowInputs, offers, safety, scores, feedback] = await Promise.all([
+    // D-G (AUD-04): the two independent inputs of the no-show procedure.
+    loadNoShowInputs(meetingId),
     db()
       .collection(BLIND_MEETING_COLLECTIONS.replacementOffers)
       .where("meetingId", "==", meetingId)
@@ -157,6 +161,7 @@ async function getBlindMeetingOpsDetailHandler(request: AdminRequest) {
       qualityRatio: asNum(doc.data().qualityRatio, 0),
     })),
     safetyFlags: safety.data() ?? null,
+    noShowInputs,
     scoreSummary: scores.data() ?? null,
     feedbackCount: feedback.size,
   };
@@ -189,13 +194,48 @@ async function setBlindMeetingRestrictionHandler(request: AdminRequest) {
   if (!userId || days < 0) {
     throw new HttpsError("invalid-argument", "userId와 days가 필요해요.");
   }
+  // D-I (AUD-10): with a meeting id the same per-person decision also leaves
+  // that participant out of the meeting's follow-up. This is the only writer
+  // of `restrictedUserIds`; a safety report alone no longer is.
+  const meetingId = asTrimmedOrNull(data.meetingId);
+  if (meetingId != null) {
+    if (!isBlindMeetingId(meetingId) || !isSingleDocumentId(userId)) {
+      throw new HttpsError("invalid-argument", "meetingId를 확인해주세요.");
+    }
+    const meeting = await loadMeeting(meetingId);
+    if (!meeting.participantIds.includes(userId)) {
+      throw new HttpsError("failed-precondition", "해당 미팅의 참가자가 아니에요.");
+    }
+  }
   await applyRestriction({
     userId,
     days,
     reason: `ops:${adminUid}:${asStr(data.reason, "manual")}`,
     requiresOpsReview: false,
   });
+  if (meetingId != null) {
+    await restrictParticipantOfMeeting({ meetingId, userId });
+  }
   return { ok: true };
+}
+
+/**
+ * D-G (AUD-04): the operator closes the no-show case of one seat. The
+ * reports about the seat are deleted (the end of their retention as open-case
+ * evidence). A finding is not recorded here: that is
+ * `setBlindMeetingRestriction`, a separate decision.
+ */
+async function closeBlindMeetingNoShowReportsHandler(request: AdminRequest) {
+  requireAdmin(request);
+  const data = getData(request);
+  const meetingId = asTrimmedOrNull(data.meetingId);
+  const userId = asTrimmedOrNull(data.userId);
+  if (!meetingId || !userId || !isBlindMeetingId(meetingId) || !isSingleDocumentId(userId)) {
+    throw new HttpsError("invalid-argument", "meetingId와 userId가 필요해요.");
+  }
+  const closed = await closeNoShowReports({ meetingId, seatUserId: userId });
+  logger.info("blindMeeting no-show reports closed", { meetingId, closed });
+  return { ok: true, closed };
 }
 
 /** 노쇼 수동 처리: 대체 후보 탐색을 다시 시작한다. */
@@ -354,6 +394,7 @@ const OPS_HANDLERS: Record<string, OpsHandler> = {
   getBlindMeetingOpsDetail: getBlindMeetingOpsDetailHandler,
   forceBlindMeetingRematch: forceBlindMeetingRematchHandler,
   setBlindMeetingRestriction: setBlindMeetingRestrictionHandler,
+  closeBlindMeetingNoShowReports: closeBlindMeetingNoShowReportsHandler,
   triggerBlindMeetingReplacement: triggerBlindMeetingReplacementHandler,
   resolveBlindMeetingOpsReview: resolveBlindMeetingOpsReviewHandler,
   listBlindMeetingNotificationDispatches:

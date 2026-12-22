@@ -195,7 +195,7 @@ test("B-12 edit: a place-only edit of a promise whose time already passed is sti
   }));
 });
 
-test("B-12 edit: the recipient's re-request (swap) to a future time is accepted, to a past time refused", async () => {
+test("B-12 edit / AUD-07: the recipient's re-request (swap) is refused whatever the time; the proposal goes through the server", async () => {
   await withClearedDb(seed);
   const b = await kakaoSession(B);
   const swap = (dateTime) => ({
@@ -211,7 +211,12 @@ test("B-12 edit: the recipient's re-request (swap) to a future time is accepted,
     editedAt: serverTimestamp(),
   });
   await assertFails(updateDoc(promiseRef(b), swap(at(-5 * MINUTE))));
-  await assertSucceeds(updateDoc(promiseRef(b), swap(at(4 * DAY))));
+  // Accepted before AUD-07: requestedBy / requestedTo are immutable for clients now.
+  await assertFails(updateDoc(promiseRef(b), swap(at(4 * DAY))));
+  const stored = (await assertSucceeds(getDoc(promiseRef(b)))).data();
+  assert.equal(stored.requestedBy, A);
+  assert.equal(stored.requestedTo, B);
+  assert.equal(stored.place, "신촌");
 });
 
 // ---------------------------------------------------------------------------
@@ -234,10 +239,34 @@ test("B-12 confirmed: one party cannot move the time or the place while the prom
   assert.equal(snap.data().place, "신촌");
 });
 
-test("B-12 confirmed: the real edit flow (re-request, which the other side must accept again) still works", async () => {
+test("B-12 confirmed / AUD-07: a client re-request cannot un-confirm the schedule (either party); a requested promise is still edited in place and accepted", async () => {
   await withClearedDb((db) => seed(db, { status: "confirmed", acceptedAt: at(-HOUR) }));
   const a = await kakaoSession(A);
   const b = await kakaoSession(B);
+  // Accepted before AUD-07: one party took a confirmed schedule back to
+  // 'requested'. The change of a confirmed schedule is proposed and accepted
+  // through the server now; until then the confirmed promise stands.
+  for (const [db, requestedBy, requestedTo] of [[a, A, B], [b, A, B], [b, B, A], [a, B, A]]) {
+    await assertFails(updateDoc(promiseRef(db), {
+      requestedBy,
+      requestedTo,
+      dateTime: at(5 * DAY),
+      place: "홍대",
+      placeCategory: "cafe",
+      status: "requested",
+      acceptedAt: null,
+      updatedAt: serverTimestamp(),
+      isEdited: true,
+      editedAt: serverTimestamp(),
+    }));
+  }
+  await assertFails(updateDoc(promiseRef(a), { status: "requested", acceptedAt: null, updatedAt: serverTimestamp() }));
+  const confirmed = (await assertSucceeds(getDoc(promiseRef(a)))).data();
+  assert.equal(confirmed.status, "confirmed");
+  assert.equal(confirmed.place, "신촌");
+
+  // Unchanged: a promise that is still 'requested' is edited in place by its proposer…
+  await withClearedDb(seed);
   await assertSucceeds(updateDoc(promiseRef(a), {
     requestedBy: A,
     requestedTo: B,

@@ -157,7 +157,9 @@ describe("blind 3:3 policy is payment-independent", () => {
     }
   });
 
-  it("no_show is a trust/safety decision, not a forfeiture", () => {
+  // D-G (owner decision 2026-12-22): this asserted the automatic restriction
+  // of a no-show. That is forbidden now; the test asserts its absence.
+  it("no_show is neither a forfeiture nor an automatic restriction", () => {
     const decision = resolveCancellation({
       policy: DEFAULT_POLICY,
       untilMeetingMs: null,
@@ -165,7 +167,7 @@ describe("blind 3:3 policy is payment-independent", () => {
       isNoShowWithoutContact: true,
     });
     assert.equal(decision.outcome, "no_show");
-    assert.equal(decision.appliesRestriction, true);
+    assert.equal(decision.appliesRestriction, false);
     assert.equal(decision.triggersWaitlistFill, false);
   });
 

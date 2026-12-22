@@ -60,7 +60,6 @@ const fresh = (p: string) => `${p}${Date.now().toString(36)}${++seq}`;
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
-const KST = 9 * HOUR;
 
 async function expectCode(promise: Promise<unknown>, code: string, label = "") {
   try {
@@ -70,6 +69,24 @@ async function expectCode(promise: Promise<unknown>, code: string, label = "") {
     return (error as Error).message;
   }
   assert.fail(`${label}: expected ${code}, the call succeeded`);
+}
+
+/**
+ * AUD-02 / AUD-04 (owner decision 2026-12-22): once the meeting room is open
+ * the cancel request is refused with the one stable code, whoever asks.
+ */
+const EXIT_FORBIDDEN = "meeting_room_open_exit_forbidden";
+async function expectExitRefused(promise: Promise<unknown>, label = "") {
+  try {
+    await promise;
+  } catch (error) {
+    const e = error as { code?: string; message?: string; details?: { reason?: string } };
+    assert.equal(e.code, "failed-precondition", `${label}: ${e.message}`);
+    assert.equal(e.message, EXIT_FORBIDDEN, label);
+    assert.equal(e.details?.reason, EXIT_FORBIDDEN, label);
+    return;
+  }
+  assert.fail(`${label}: expected the cancel request to be refused, it succeeded`);
 }
 
 type Seed = {
@@ -279,27 +296,24 @@ test("RQ2 [RES-06] the grace period and server clock still apply during a re-req
   );
 });
 
-test("RQ3 [RES-06] cancelling during a re-request uses the window of the active schedule", async () => {
-  // re-requested on the day (the defect: this used to read after_match_before_schedule)
+// REPLACED (AUD-02): was "RQ3 [RES-06] cancelling during a re-request uses the
+// window of the active schedule". Cancelling after the room opened is now
+// forbidden, so the same four situations assert the refusal instead.
+test("RQ3 [AUD-02] cancelling during a re-request is refused in every schedule situation and writes nothing", async () => {
   const today = await seedMeeting({ promiseStatus: "requested", meetupStartAtMs: Date.now() - 5 * MIN, dateTimeOverride: Timestamp.fromMillis(Date.now() + 5 * DAY) });
-  await call(cancelFn, today.leftLeader, { meetingId: today.matchId });
-  assert.equal((await auditsOf(today.matchId))[0].get("window"), "day_of_meetup");
-
-  // rejected / withdrawn replacement: the old schedule is still what counts
-  for (const promiseStatus of ["rejected", "cancelled"]) {
-    const kept = await seedMeeting({ promiseStatus, meetupStartAtMs: Date.now() - 5 * MIN });
-    await call(cancelFn, kept.rightLeader, { meetingId: kept.matchId });
-    assert.equal((await auditsOf(kept.matchId))[0].get("window"), "day_of_meetup", promiseStatus);
-  }
-
+  const rejected = await seedMeeting({ promiseStatus: "rejected", meetupStartAtMs: Date.now() - 5 * MIN });
+  const cancelled = await seedMeeting({ promiseStatus: "cancelled", meetupStartAtMs: Date.now() - 5 * MIN });
   const ahead = await seedMeeting({ promiseStatus: "requested", meetupStartAtMs: Date.now() + 3 * DAY, dateTimeOverride: Timestamp.fromMillis(Date.now() + HOUR) });
-  await call(cancelFn, ahead.leftLeader, { meetingId: ahead.matchId });
-  assert.equal((await auditsOf(ahead.matchId))[0].get("window"), "after_schedule_before_meetup");
-
-  // never confirmed (no lock): unchanged
   const never = await seedMeeting({ promiseStatus: "requested", observedAtMs: null });
-  await call(cancelFn, never.leftLeader, { meetingId: never.matchId });
-  assert.equal((await auditsOf(never.matchId))[0].get("window"), "after_match_before_schedule");
+  for (const [label, s, leader] of [
+    ["today", today, today.leftLeader], ["rejected", rejected, rejected.rightLeader],
+    ["cancelled", cancelled, cancelled.rightLeader], ["ahead", ahead, ahead.leftLeader],
+    ["never", never, never.leftLeader],
+  ] as const) {
+    await expectExitRefused(call(cancelFn, leader, { meetingId: s.matchId }), `RQ3 ${label}`);
+    assert.equal((await auditsOf(s.matchId)).length, 0, label);
+    assert.equal((await matchOf(s.matchId)).seasonPhase, "matched", label);
+  }
 });
 
 test("NS8 a schedule the server never observed is refused (no fallback to the client)", async () => {
@@ -390,18 +404,23 @@ test("NS18 legacy match documents (no eventType / no chat link) fail closed", as
   await expectCode(call(noShowFn, b.left[1], { meetingId: b.matchId, accusedUid: b.right[2] }), "failed-precondition", "NS18 chat link");
 });
 
-test("NS19 a report racing a cancellation leaves one consistent outcome", async () => {
+// REPLACED (AUD-02): was "NS19 a report racing a cancellation leaves one
+// consistent outcome" (the cancellation won). The cancel request is refused
+// now; the report is not affected by it.
+test("NS19 [AUD-02] a report racing a cancel request: the cancel is refused, the report stands", async () => {
   const s = await seedMeeting();
   const [rep, can] = await Promise.allSettled([
     call(noShowFn, s.left[1], { meetingId: s.matchId, accusedUid: s.right[2] }),
     call(cancelFn, s.leftLeader, { meetingId: s.matchId }),
   ]);
-  assert.equal(can.status, "fulfilled", String((can as PromiseRejectedResult).reason));
+  assert.equal(rep.status, "fulfilled", String((rep as PromiseRejectedResult).reason));
+  assert.equal(can.status, "rejected");
+  assert.equal(((can as PromiseRejectedResult).reason as Error).message, EXIT_FORBIDDEN);
   const m = await matchOf(s.matchId);
-  assert.equal(m.seasonPhase, "cancelled");
-  assert.equal((await auditsOf(s.matchId)).length, 1);
-  const reports = (await reportsOf(s.matchId)).length;
-  assert.equal(reports, rep.status === "fulfilled" ? 1 : 0, "a report exists exactly when its call succeeded");
+  assert.equal(m.seasonPhase, "noshow_review");
+  assert.equal(m.cancelledByUserId, undefined);
+  assert.equal((await auditsOf(s.matchId)).length, 0);
+  assert.equal((await reportsOf(s.matchId)).length, 1);
 });
 
 test("NS20 a report racing a replacement claim: both stay consistent", async () => {
@@ -424,92 +443,91 @@ test("NS20 a report racing a replacement claim: both stay consistent", async () 
 // Cancellation
 // ===========================================================================
 
-test("C1 [attack] an ordinary participant cannot cancel the whole 3:3 meeting", async () => {
+// REPLACED (AUD-02 / AUD-04, owner decision 2026-12-22). C1–C8 used to pin the
+// team leader's whole-meeting cancellation (authority, window, deposit
+// evidence, idempotency, races). After the room is open nobody cancels, so
+// each of them now asserts that the same request is refused and that nothing
+// is written. C9 (non-participant) is unchanged.
+test("C1 [AUD-02] an ordinary participant's cancel request is refused with the stable code", async () => {
   const s = await seedMeeting();
-  await expectCode(call(cancelFn, s.left[1], { meetingId: s.matchId, window: "before_match_confirmed", depositCaptured: true }), "permission-denied", "C1");
+  await expectExitRefused(call(cancelFn, s.left[1], { meetingId: s.matchId, window: "before_match_confirmed", depositCaptured: true }), "C1");
   assert.equal((await matchOf(s.matchId)).seasonPhase, "matched");
   assert.equal((await auditsOf(s.matchId)).length, 0);
 });
 
-test("C2 [attack] the refund window and deposit state are server-derived, never the caller's", async () => {
-  // Same KST day as the meeting, nothing captured → day_of_meetup, no refund.
-  const start = Date.now() + 30 * MIN;
-  const s = await seedMeeting({ meetupStartAtMs: start });
-  const result = (await call(cancelFn, s.leftLeader, { meetingId: s.matchId, window: "before_match_confirmed", depositCaptured: true })) as Record<string, unknown>;
-  const kstDay = (ms: number) => Math.floor((ms + KST) / DAY);
-  const expectWindow = kstDay(Date.now()) === kstDay(start) ? "day_of_meetup" : "after_schedule_before_meetup";
-  const audits = await auditsOf(s.matchId);
-  assert.equal(audits.length, 1);
-  assert.equal(audits[0].get("window"), expectWindow);
-  assert.equal(audits[0].get("depositCaptured"), false);
-  assert.deepEqual(audits[0].get("refund"), { action: "none" });
-  assert.deepEqual(result.refund, { action: "none" });
-  assert.equal((await matchOf(s.matchId)).seasonPhase, "cancelled");
+test("C2 [AUD-02] the team leader's cancel request is refused too — caller-supplied window / deposit flags change nothing", async () => {
+  const s = await seedMeeting({ meetupStartAtMs: Date.now() + 30 * MIN });
+  const before = await matchOf(s.matchId);
+  await expectExitRefused(call(cancelFn, s.leftLeader, { meetingId: s.matchId, window: "before_match_confirmed", depositCaptured: true }), "C2");
+  assert.equal((await auditsOf(s.matchId)).length, 0);
+  assert.deepEqual(await matchOf(s.matchId), before, "the match document is untouched");
 });
 
-test("C3 window derivation: unscheduled / ahead / safety started", async () => {
+test("C3 [AUD-02] refused whatever the schedule state: unscheduled / ahead / safety started", async () => {
   const unscheduled = await seedMeeting({ meetupStartAtMs: null });
-  await call(cancelFn, unscheduled.rightLeader, { meetingId: unscheduled.matchId });
-  assert.equal((await auditsOf(unscheduled.matchId))[0].get("window"), "after_match_before_schedule");
-
   const ahead = await seedMeeting({ meetupStartAtMs: Date.now() + 3 * DAY });
-  await call(cancelFn, ahead.leftLeader, { meetingId: ahead.matchId });
-  assert.equal((await auditsOf(ahead.matchId))[0].get("window"), "after_schedule_before_meetup");
-
   const met = await seedMeeting({ meetupStartAtMs: Date.now() - 30 * MIN, meetupCompleted: true });
-  await call(cancelFn, met.leftLeader, { meetingId: met.matchId });
-  assert.equal((await auditsOf(met.matchId))[0].get("window"), "after_safety_start");
+  await expectExitRefused(call(cancelFn, unscheduled.rightLeader, { meetingId: unscheduled.matchId }), "C3 unscheduled");
+  await expectExitRefused(call(cancelFn, ahead.leftLeader, { meetingId: ahead.matchId }), "C3 ahead");
+  await expectExitRefused(call(cancelFn, met.leftLeader, { meetingId: met.matchId }), "C3 met");
+  for (const s of [unscheduled, ahead, met]) {
+    assert.equal((await auditsOf(s.matchId)).length, 0);
+    assert.equal((await matchOf(s.matchId)).seasonPhase, "matched");
+  }
 });
 
-test("C4 captured deposit evidence comes from the server ledger and drives the refund decision", async () => {
+test("C4 [AUD-02] a refused cancel grants nothing: a captured deposit stays captured, no refund decision exists", async () => {
   const s = await seedMeeting({ meetupStartAtMs: Date.now() + 3 * DAY });
-  await db.collection("seasonDepositIntents").doc(fresh("sdi_")).set({
+  const intentId = fresh("sdi_");
+  await db.collection("seasonDepositIntents").doc(intentId).set({
     meetingId: s.matchId, participantUid: s.left[1], amount: 5000, currency: "KRW", status: "captured",
   });
-  await call(cancelFn, s.rightLeader, { meetingId: s.matchId, depositCaptured: false, window: "after_safety_start" });
-  const audit = (await auditsOf(s.matchId))[0];
-  assert.equal(audit.get("depositCaptured"), true);
-  assert.deepEqual(audit.get("refund"), { action: "partial_refund", ratio: 0.5 });
+  await expectExitRefused(call(cancelFn, s.rightLeader, { meetingId: s.matchId, depositCaptured: false, window: "after_safety_start" }), "C4");
+  assert.equal((await auditsOf(s.matchId)).length, 0);
+  const intent = (await db.collection("seasonDepositIntents").doc(intentId).get()).data() ?? {};
+  assert.equal(intent.status, "captured");
+  assert.equal(intent.refundedAmount, undefined);
 });
 
-test("C5 a retry by the same leader is idempotent; another leader cannot overwrite the decision", async () => {
+test("C5 [AUD-02] retries and the other leader are refused the same way; no decision is ever recorded", async () => {
   const s = await seedMeeting({ meetupStartAtMs: Date.now() + 3 * DAY });
-  const first = (await call(cancelFn, s.leftLeader, { meetingId: s.matchId })) as Record<string, unknown>;
-  const again = (await call(cancelFn, s.leftLeader, { meetingId: s.matchId })) as Record<string, unknown>;
-  assert.deepEqual(again.refund, first.refund);
-  await expectCode(call(cancelFn, s.rightLeader, { meetingId: s.matchId }), "failed-precondition", "C5 other leader");
-  const audits = await auditsOf(s.matchId);
-  assert.equal(audits.length, 1);
-  assert.equal(audits[0].get("actorUid"), s.leftLeader);
-  assert.equal((await matchOf(s.matchId)).cancelledByUserId, s.leftLeader);
+  await expectExitRefused(call(cancelFn, s.leftLeader, { meetingId: s.matchId }), "C5 first");
+  await expectExitRefused(call(cancelFn, s.leftLeader, { meetingId: s.matchId }), "C5 retry");
+  await expectExitRefused(call(cancelFn, s.rightLeader, { meetingId: s.matchId }), "C5 other leader");
+  assert.equal((await auditsOf(s.matchId)).length, 0);
+  const m = await matchOf(s.matchId);
+  assert.equal(m.cancelledByUserId, undefined);
+  assert.equal(m.seasonPhase, "matched");
 });
 
-test("C6 concurrent cancellations by both leaders commit exactly one decision", async () => {
+test("C6 [AUD-02] concurrent cancel requests by both leaders are all refused", async () => {
   const s = await seedMeeting({ meetupStartAtMs: Date.now() + 3 * DAY });
   const runs = await Promise.allSettled([
     call(cancelFn, s.leftLeader, { meetingId: s.matchId }),
     call(cancelFn, s.rightLeader, { meetingId: s.matchId }),
     call(cancelFn, s.leftLeader, { meetingId: s.matchId }),
   ]);
-  assert.ok(runs.some((r) => r.status === "fulfilled"));
-  const audits = await auditsOf(s.matchId);
-  assert.equal(audits.length, 1);
-  assert.equal((await matchOf(s.matchId)).cancelledByUserId, audits[0].get("actorUid"));
+  assert.ok(runs.every((r) => r.status === "rejected" && (r.reason as Error).message === EXIT_FORBIDDEN));
+  assert.equal((await auditsOf(s.matchId)).length, 0);
+  assert.equal((await matchOf(s.matchId)).seasonPhase, "matched");
 });
 
-test("C7 terminal and unknown phases are refused; a never-observed schedule fails closed", async () => {
+test("C7 [AUD-02] terminal / unknown phases and a never-observed schedule: refused, nothing written", async () => {
   const done = await seedMeeting({ phase: "completed" });
-  await expectCode(call(cancelFn, done.leftLeader, { meetingId: done.matchId }), "failed-precondition", "C7 completed");
   const weird = await seedMeeting({ phase: "legacy_whatever" });
-  await expectCode(call(cancelFn, weird.leftLeader, { meetingId: weird.matchId }), "failed-precondition", "C7 unknown");
   const unobserved = await seedMeeting({ meetupStartAtMs: Date.now() + 3 * DAY, observedAtMs: null });
-  await expectCode(call(cancelFn, unobserved.leftLeader, { meetingId: unobserved.matchId }), "failed-precondition", "C7 unobserved");
+  await expectExitRefused(call(cancelFn, done.leftLeader, { meetingId: done.matchId }), "C7 completed");
+  // a record with an unknown phase fails closed with its own code, as before
+  await expectCode(call(cancelFn, weird.leftLeader, { meetingId: weird.matchId }), "failed-precondition", "C7 unknown");
+  await expectExitRefused(call(cancelFn, unobserved.leftLeader, { meetingId: unobserved.matchId }), "C7 unobserved");
   for (const s of [done, weird, unobserved]) assert.equal((await auditsOf(s.matchId)).length, 0);
+  assert.equal((await matchOf(done.matchId)).seasonPhase, "completed");
+  assert.equal((await matchOf(weird.matchId)).seasonPhase, "legacy_whatever");
 });
 
-test("C8 leadership that cannot be verified from the team records fails closed", async () => {
+test("C8 [AUD-02] a team without verifiable leadership: the request is refused like every other", async () => {
   const s = await seedMeeting({ withLeaders: false });
-  await expectCode(call(cancelFn, s.left[0], { meetingId: s.matchId }), "permission-denied", "C8");
+  await expectExitRefused(call(cancelFn, s.left[0], { meetingId: s.matchId }), "C8");
   assert.equal((await matchOf(s.matchId)).seasonPhase, "matched");
 });
 
@@ -517,6 +535,15 @@ test("C9 a non-participant cannot cancel", async () => {
   const s = await seedMeeting();
   const outsider = fresh("out");
   await expectCode(call(cancelFn, outsider, { meetingId: s.matchId }), "permission-denied", "C9");
+  assert.equal((await matchOf(s.matchId)).seasonPhase, "matched");
+});
+
+test("C10 [AUD-02] a match whose room document is missing keeps its own refusal (no room is 'open')", async () => {
+  const s = await seedMeeting();
+  await db.collection("chat_rooms").doc(s.roomId).delete();
+  const message = await expectCode(call(cancelFn, s.leftLeader, { meetingId: s.matchId }), "failed-precondition", "C10");
+  assert.equal(message, "season_meeting_room_missing");
+  assert.equal((await auditsOf(s.matchId)).length, 0);
 });
 
 // ===========================================================================
@@ -636,7 +663,18 @@ test("R1 refunds: only the owner, only after capture, only what the cancellation
   await db.collection("seasonDepositIntents").doc(intentId).update({ status: "captured" });
   // No cancellation decision yet → nothing is refundable.
   await expectCode(call(refundFn, s.left[1], { intentId, refundIdempotencyKey: fresh("rk-") }), "failed-precondition", "R1 no decision");
-  await call(cancelFn, s.leftLeader, { meetingId: s.matchId });
+  // CHANGED (AUD-02): the cancellation decision used to be produced by
+  // cancelSeasonMeeting here. That request is refused now and records nothing,
+  // so nothing becomes refundable through it …
+  await expectExitRefused(call(cancelFn, s.leftLeader, { meetingId: s.matchId }), "R1 cancel refused");
+  assert.equal((await auditsOf(s.matchId)).length, 0);
+  await expectCode(call(refundFn, s.left[1], { intentId, refundIdempotencyKey: fresh("rk-") }), "failed-precondition", "R1 still no decision");
+  // … the refund callable is still exercised against a decision record as the
+  // server wrote them (server-only collection; seeded with the Admin SDK).
+  await db.collection("seasonMeetingCancelAudit").doc(s.matchId).set({
+    meetingId: s.matchId, actorUid: s.leftLeader, window: "after_schedule_before_meetup",
+    depositCaptured: true, refund: { action: "partial_refund", ratio: 0.5 },
+  });
   // Another participant cannot refund it.
   await expectCode(call(refundFn, s.right[1], { intentId, refundIdempotencyKey: fresh("rk-") }), "permission-denied", "R1 not owner");
   // Partial (50 %) policy: more than granted is refused.

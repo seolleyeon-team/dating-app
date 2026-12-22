@@ -18,6 +18,12 @@ inactive) or no longer exists. The state is read from Firestore on every write,
 never from the ID token. Rules never compare a suspension end time with
 `request.time`: the stored status decides (fail-closed), the server flips it.
 
+Verified mailbox (2026-12-22, OWNER-Q-07): the same gate (`callerAccountIsActive()`) also requires the
+server-written `isStudentVerified == true` on the caller's own document, so every row that is `denied` for a
+sanctioned account is denied for an account without a verified school mailbox as well; `users/{uid}` update keeps
+only the personal-data keys for it (`restrictedAccountOwnDocUpdateOnly()`). The Play Review session is the one
+explicit exception, unchanged. Exercised per row in the same suite ("OWNER-Q-07 …").
+
 Column values of "sanctioned account": `denied`, `allowed`, `partly` (see reason),
 `review-only` (the rule admits Play Review sessions only; their partition is
 exempt from the account gate by design, exactly as before).
@@ -53,8 +59,6 @@ exempt from the account gate by design, exactly as before).
 | `playReviewBambooPosts/{postId}/comments/{commentId}` | update | `firestore_community_repository.dart` `toggleCommentLike` (review session) | public content and reactions (review partition) | review-only | Unchanged. |
 | `playReviewBambooPosts/{postId}/comments/{commentId}/likes/{userId}` | create | same | public content and reactions (review partition) | review-only | Unchanged. |
 | `playReviewBambooPosts/{postId}/comments/{commentId}/likes/{userId}` | delete | same | public content and reactions (review partition) | review-only | Unchanged. |
-| `app_issue_reports/{reportId}` | create | compatibility path of older builds (`submitIssueReport` callable today) | appeal and support | allowed | Owner policy: appeal allowed, permitted support stays open. |
-| `app_inquiries/{inquiryId}` | create | compatibility path of older builds | appeal and support | allowed | Same. |
 | `asks/{askId}` | create | `lib/services/ask_service.dart` `sendAsk` | contact between users | denied | RES-05. |
 | `asks/{askId}` | update | `ask_service.dart` `markAsRead` | contact between users | denied | RES-05: the read-mark is visible to the sender. |
 | `interactions/{interactionId}` | create | `lib/services/interaction_service.dart` `_recordInteraction` (like / nope; view / message unreachable) | contact between users | denied | RES-05 gated like / super_like; nope / view / message are gated too now. |
@@ -77,5 +81,15 @@ writes are callables, which the callable account-state policy (NEW-24,
 | Account document (create) | `users/{uid}` (create) | `createFirebaseCustomToken` (Kakao shell), `completePrimaryStudentEmailAuth` (primary e-mail shell). FND-HIDE-3: the client create branch was removed — a create cannot read an account state, so a still-valid ID token of a just-deleted account could re-create its document. `upsertKakaoUser` in every released client reads the document first and sends an update when it exists; every session-minting server path writes or requires the document before a session exists. |
 | Contact-block hashes | `users/{uid}/contactBlockedHashes` (no client read either) | `syncContactBlocks` |
 | Withdrawal | account deletion pipeline | `requestAccountDeletion` (stays available to a sanctioned account: callable policy) |
-| Moderation and safety lifecycle | `moderation_audit_logs`, `moderation_alerts`, `moderation_content_hide_jobs/**`, `safetyIdentities`, `safetySanctions`, `safetyAppeals`, `safetyBlockCarryovers/**`, `safetyRetentionReviews`, `safetyAppealTickets`, `sanctionIdentityRegistry` | operator callables, schedulers |
+| Moderation and safety lifecycle | `moderation_audit_logs`, `moderation_alerts`, `moderation_content_hide_jobs/**`, `safetyIdentities`, `safetySanctions`, `safetyAppeals`, `safetyBlockCarryovers/**`, `safetyRetentionReviews`, `safetyAppealTickets`, `safetyRightsTickets`, `sanctionIdentityRegistry` | operator callables, schedulers |
+| Meeting no-show records | `blindMeetings/{id}/noShowInputs`, `eventThreeVsThreeMatches/{id}/noShowInputs` | meeting callables, schedulers |
+| Purchase ledgers and test purchases (AUD-15) | `iapTransactions`, `iapRefundEvents`, `heartTransactions`, `users/{uid}/iapRefundDebts`, `iapTestPurchaseDesignations`, `iapTestTransactions`, `iapPurchaseHolds`, `testHeartTransactions` (no client read either); `users/{uid}.testHeartBalance`, `testHeartBalanceUpdatedAt` (owner reads, nobody writes) — pinned by `firestore.testpurchase.test.mjs` | purchase callables, refund handling |
 | Everything else | matched by the final `match /{document=**}` deny | Admin SDK |
+
+## Removed direct-write paths
+
+- `app_issue_reports/{reportId}` create and `app_inquiries/{inquiryId}` create (2026-12-22, AUD-13 / OWNER-Q-08): support intake is server-only. A direct create had no receipt, no request id and no bound. `submitInquiry` / `submitIssueReport` serve a verified, active account; `submitPrivacyRightsInquiry` (and its ticket form) is the channel a sanctioned account keeps. `firestore.directwrites.test.mjs` pins the refusal for every session kind.
+- Promise re-request and editor swap (2026-12-22, AUD-07): `requestedBy` / `requestedTo` of
+  `chat_rooms/{roomId}/promises/{promiseId}` are immutable for clients and no client write takes a `confirmed`
+  promise back to `requested`; the schedule change of a confirmed promise is proposed and answered through the
+  server. The promise update rule itself stays client-writable (row above unchanged).

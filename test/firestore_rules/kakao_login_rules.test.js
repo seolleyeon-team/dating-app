@@ -91,7 +91,27 @@ function legalConsentsDoc() {
   };
 }
 
+/**
+ * The document as the server creates it today. OWNER-Q-07: the only path that
+ * creates users/{id} is the one that binds the school mailbox, so the document
+ * carries the server-written verification (the Kakao-only shell is gone).
+ */
+function serverShellDoc() {
+  return {
+    ...shellDoc(),
+    isStudentVerified: true,
+    studentEmail: "tester@yonsei.ac.kr",
+  };
+}
+
 async function seedShell() {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await setDoc(doc(context.firestore(), "users", KAKAO_USER_ID), serverShellDoc());
+  });
+}
+
+/** The shell of the removed Kakao-only sign-up: no verified school mailbox. */
+async function seedUnverifiedShell() {
   await testEnv.withSecurityRulesDisabled(async (context) => {
     await setDoc(doc(context.firestore(), "users", KAKAO_USER_ID), shellDoc());
   });
@@ -257,6 +277,64 @@ describe("카카오 로그인 — 커스텀 토큰 세션 있음 (uid == kakaoUs
   );
 });
 
+// OWNER-Q-07: ordinary writes need the verified school mailbox. A document
+// without it keeps its personal-data choices (consents) and its own read; the
+// profile / platform write that the Kakao-only shell could make is REFUSED.
+describe("학교 메일 인증이 없는 셸 문서 (OWNER-Q-07)", () => {
+  const ownDb = () =>
+    testEnv
+      .authenticatedContext(KAKAO_USER_ID, { kakaoUserId: KAKAO_USER_ID })
+      .firestore();
+
+  it("본인 문서 read 는 가능하다 (인증 화면으로 보내기 위해 필요)", async () => {
+    await seedUnverifiedShell();
+    await assertSucceeds(getDoc(doc(ownDb(), "users", KAKAO_USER_ID)));
+  });
+
+  it("setLastActivePlatform merge update 는 거부된다", async () => {
+    await seedUnverifiedShell();
+    await assertFails(
+      setDoc(doc(ownDb(), "users", KAKAO_USER_ID), lastActivePlatformDoc(), {
+        merge: true,
+      })
+    );
+  });
+
+  it("프로필 필드(nickname, onboarding) update 는 거부된다", async () => {
+    await seedUnverifiedShell();
+    await assertFails(
+      setDoc(doc(ownDb(), "users", KAKAO_USER_ID), { nickname: "새 이름" }, { merge: true })
+    );
+    await assertFails(
+      setDoc(
+        doc(ownDb(), "users", KAKAO_USER_ID),
+        { onboarding: { nickname: "새 이름" }, initialSetupComplete: true },
+        { merge: true }
+      )
+    );
+  });
+
+  it("스스로 인증 표시를 쓸 수 없다", async () => {
+    await seedUnverifiedShell();
+    await assertFails(
+      setDoc(
+        doc(ownDb(), "users", KAKAO_USER_ID),
+        { isStudentVerified: true, studentEmail: "tester@yonsei.ac.kr" },
+        { merge: true }
+      )
+    );
+  });
+
+  it("saveLegalConsents merge update 는 계속 가능하다 (개인정보 선택)", async () => {
+    await seedUnverifiedShell();
+    await assertSucceeds(
+      setDoc(doc(ownDb(), "users", KAKAO_USER_ID), legalConsentsDoc(), {
+        merge: true,
+      })
+    );
+  });
+});
+
 describe("규칙이 여전히 막아야 하는 것", () => {
   // 아래 테스트들은 "필드 검증"을 확인하는 것이 목적이다. 비인증 컨텍스트를
   // 쓰면 이제 인증 조건에서 먼저 막혀서 필드 검증이 실제로 동작하는지 알 수
@@ -284,7 +362,7 @@ describe("규칙이 여전히 막아야 하는 것", () => {
   it("허용 목록 밖 필드는 기존 값 변경으로도 쓸 수 없다", async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
       await setDoc(doc(c.firestore(), "users", KAKAO_USER_ID), {
-        ...shellDoc(),
+        ...serverShellDoc(),
         isAdmin: false,
       });
     });
@@ -312,7 +390,7 @@ describe("허용 목록 우회 방지 — 새 필드 주입 (affectedKeys 회귀
   it("users: 허용 목록 밖 필드는 필드 삭제로도 건드릴 수 없다", async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
       await setDoc(doc(c.firestore(), "users", KAKAO_USER_ID), {
-        ...shellDoc(),
+        ...serverShellDoc(),
         internalFlag: "keep",
       });
     });
@@ -359,6 +437,8 @@ describe("허용 목록 우회 방지 — 새 필드 주입 (affectedKeys 회귀
       await setDoc(doc(c.firestore(), "users", "u2"), {
         status: "active",
         isActive: true,
+        // OWNER-Q-07: and the server-written verification of a real account.
+        isStudentVerified: true,
       });
     });
     // 읽음 상태는 수신자(toUserId)만 바꿀 수 있다.
@@ -377,6 +457,8 @@ describe("허용 목록 우회 방지 — 새 필드 주입 (affectedKeys 회귀
       await setDoc(doc(c.firestore(), "users", "u1"), {
         status: "active",
         isActive: true,
+        // OWNER-Q-07: and the server-written verification of a real account.
+        isStudentVerified: true,
       });
       await setDoc(doc(c.firestore(), "matches", "m1"), {
         userIds: ["u1", "u2"],

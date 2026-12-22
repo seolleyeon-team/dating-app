@@ -53,6 +53,9 @@ export async function seedActiveUser(db, uid, overrides = {}) {
     status: "active",
     adultVerified: true,
     realNameVerified: true,
+    // OWNER-Q-07: an account in good standing has a verified school mailbox
+    // (server-written). Pass `isStudentVerified: false` to seed one without.
+    isStudentVerified: true,
     ...overrides,
   });
 }

@@ -178,6 +178,7 @@ describe("heart refund decision (pure)", () => {
       applicationRaw: charged,
       spendExists: true,
       refundExists: false,
+      spendAmount: 30,
     });
     assert.deepEqual(decision, {
       applicable: true,
@@ -192,6 +193,7 @@ describe("heart refund decision (pure)", () => {
       applicationRaw: charged,
       spendExists: true,
       refundExists: true,
+      spendAmount: 30,
     });
     assert.equal(decision.applicable, false);
     assert.equal(decision.reason, "already_refunded");
@@ -202,6 +204,7 @@ describe("heart refund decision (pure)", () => {
       applicationRaw: charged,
       spendExists: false,
       refundExists: false,
+      spendAmount: null,
     });
     assert.equal(decision.applicable, false);
     assert.equal(decision.reason, "spend_missing");
@@ -213,9 +216,58 @@ describe("heart refund decision (pure)", () => {
         applicationRaw: raw,
         spendExists: true,
         refundExists: false,
+        spendAmount: 30,
       });
       assert.equal(decision.applicable, false, JSON.stringify(raw));
       assert.equal(decision.reason, "no_charge");
+    }
+  });
+
+  // D-I (AUD-10): the amount is the actual deduction minus what was already
+  // returned for it — never the application's own number, never a constant.
+  it("the amount is the ledger's deduction, not the number on the application", () => {
+    const decision = decideHeartRefund({
+      applicationRaw: { heartChargeCount: 1, heartCost: 30 },
+      spendExists: true,
+      refundExists: false,
+      spendAmount: 20,
+    });
+    assert.deepEqual([decision.applicable, decision.amount], [true, 20]);
+  });
+
+  it("a partial refund already made leaves only the rest", () => {
+    const decision = decideHeartRefund({
+      applicationRaw: charged,
+      spendExists: true,
+      refundExists: false,
+      spendAmount: 30,
+      refundedAmount: 10,
+    });
+    assert.deepEqual([decision.applicable, decision.reason, decision.amount], [true, "refund", 20]);
+  });
+
+  it("a deduction that was fully returned (or more) gets nothing, by any request", () => {
+    for (const refundedAmount of [30, 45]) {
+      const decision = decideHeartRefund({
+        applicationRaw: charged,
+        spendExists: true,
+        refundExists: false,
+        spendAmount: 30,
+        refundedAmount,
+      });
+      assert.deepEqual([decision.applicable, decision.reason, decision.amount], [false, "fully_refunded", 0]);
+    }
+  });
+
+  it("a spend entry without a usable amount is an unidentified deduction", () => {
+    for (const spendAmount of [undefined, null, 0, -30, "30x", Number.NaN]) {
+      const decision = decideHeartRefund({
+        applicationRaw: charged,
+        spendExists: true,
+        refundExists: false,
+        spendAmount,
+      });
+      assert.deepEqual([decision.applicable, decision.reason, decision.amount], [false, "spend_missing", 0], String(spendAmount));
     }
   });
 });

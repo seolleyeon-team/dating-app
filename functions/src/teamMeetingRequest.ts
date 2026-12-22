@@ -18,6 +18,7 @@ import {
   CAMPUS_LIFE_ZONE_REQUIRED_MESSAGE,
   evaluateTeamPairAtCommit,
 } from "./campusLifeZoneEligibility";
+import { isSeasonAttendanceClosed } from "./seasonMeetingAuthority";
 import { canTransitionTeamMeetingRequest } from "./seasonMeetingStateMachine";
 import {
   assertExistingSeasonMeetingChatRoom,
@@ -146,7 +147,10 @@ export function isOccupyingTeamMatch(data: Record<string, unknown>): boolean {
   return (
     !INACTIVE_MATCH_STATUSES.includes(asString(data.status).toLowerCase()) &&
     phase !== "cancelled" &&
-    phase !== "completed"
+    phase !== "completed" &&
+    // AUD-04: a meeting whose attendance deadline has been processed is over
+    // for its teams, whatever the head count was (seasonMeetingAttendance.ts).
+    !isSeasonAttendanceClosed(data)
   );
 }
 
@@ -400,7 +404,7 @@ function getCallableData(request: CallableRequest<unknown>): Record<string, unkn
  * 두 팀 구성원 사이(3×3, 양방향)의 차단 관계를 트랜잭션 안에서 조회한다.
  * blocks/{uid}/targets/{targetUid} 스키마는 reportAndBlock/contact sync와 공유.
  */
-async function findCrossTeamBlockedPair(
+export async function findCrossTeamBlockedPair(
   tx: Transaction,
   firestore: Firestore,
   leftUids: string[],
@@ -502,12 +506,10 @@ export function createTeamMeetingRequestFunction(
             );
             const acceptedMatch =
               (acceptedMatchSnap.data() ?? {}) as Record<string, unknown>;
-            const acceptedStatus = asString(acceptedMatch.status).toLowerCase();
-            const acceptedPhase = asString(acceptedMatch.seasonPhase);
+            // The same predicate as the accept guard (this used to be a copy
+            // that did not know `completed`).
             const matchStillActive =
-              acceptedMatchSnap.exists &&
-              !["cancelled", "canceled", "expired"].includes(acceptedStatus) &&
-              acceptedPhase !== "cancelled";
+              acceptedMatchSnap.exists && isOccupyingTeamMatch(acceptedMatch);
             if (matchStillActive) {
               throw new HttpsError(
                 "failed-precondition",
