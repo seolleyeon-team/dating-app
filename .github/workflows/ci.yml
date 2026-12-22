@@ -684,6 +684,15 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
           --project demo-money-designation
           "node --test scripts/iap_test_purchase_designation.emulator-test.mjs"
+      # One-off production clean-up tools of 2026-12-22 (test accounts, orphan
+      # onboarding photographs, follow-up counts): dry run by default, fixed
+      # list + expected count, per-target protection re-check, idempotent.
+      # Three files in one session, one at a time (shared Auth / Storage state).
+      - name: Ops clean-up tools 2026-12-22 (Firestore + Auth + Storage emulators)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth,storage
+          --project demo-data-ops
+          "node --test --test-concurrency=1 functions/.ci-emulator-lib/opsCleanup20261222Accounts.emulator-test.js functions/.ci-emulator-lib/opsCleanup20261222Photos.emulator-test.js functions/.ci-emulator-lib/opsCleanup20261222FollowUp.emulator-test.js"
 
   rules-attack-suite:
     # The second rules suite (test/firestore_rules, 208 tests: account-takeover
