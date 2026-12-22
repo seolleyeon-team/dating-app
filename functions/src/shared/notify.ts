@@ -100,6 +100,38 @@ export function isPushEnabledForType(
   return settingsRaw[category] !== false;
 }
 
+/**
+ * OWNER-Q-09 (b) / P0-3 — notification types whose RECIPIENT must not appear
+ * in a log line.
+ *
+ *  - Bamboo (`community_*`): the recipient is the anonymous author of the
+ *    post or comment. A line `{userId, deeplinkId: postId}` — or the uid next
+ *    to the trigger's other lines of the same execution — is a copy of the
+ *    private ownership mapping in Cloud Logging.
+ *  - Blind meeting (`blind_meeting_*`): the dispatch record of these pushes
+ *    stores no recipient (FND-BLINDX-8); the log must not bring the
+ *    uid <-> meeting pair back.
+ *
+ * Every other type may log the recipient uid (incident analysis and support,
+ * 30-day log bucket).
+ */
+export function isRecipientConfidentialNotificationType(type: string): boolean {
+  return isAnonymousCommunityNotificationType(type) || type.startsWith("blind_meeting_");
+}
+
+/** The recipient part of a log line: empty for a confidential type. */
+export function recipientLogFields(
+  userId: string,
+  notificationType: string
+): { userId?: string } {
+  return isRecipientConfidentialNotificationType(notificationType) ? {} : { userId };
+}
+
+/** What a failed step may say about its error: the class name, never the message. */
+function errorTypeForLog(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
 export async function fetchUserTokens(
   userId: string,
   notificationType: string
@@ -162,11 +194,14 @@ export async function fetchUserTokenRecords(
   );
   if (verdict.stale.length > 0) {
     logger.warn("Stale device-token registrations skipped", {
-      userId,
+      ...recipientLogFields(userId, notificationType),
       staleCount: verdict.stale.length,
     });
     await Promise.all(verdict.stale.map((token) => forgetToken(db(), userId, token).catch((error) => {
-      logger.warn("Stale device-token cleanup failed", { userId, error });
+      logger.warn("Stale device-token cleanup failed", {
+        ...recipientLogFields(userId, notificationType),
+        errorType: errorTypeForLog(error),
+      });
     })));
   }
   if (verdict.unregistered.length > 0) {
@@ -176,7 +211,7 @@ export async function fetchUserTokenRecords(
     // this code, so a missing record only means the registration's trigger
     // event has not run yet (it retries); the next push after it is delivered.
     logger.warn("Device tokens without an ownership record not delivered", {
-      userId,
+      ...recipientLogFields(userId, notificationType),
       unregisteredCount: verdict.unregistered.length,
     });
   }
@@ -307,6 +342,22 @@ export function isAnonymousCommunityNotificationType(type: string): boolean {
 }
 
 /**
+ * Log fields of one in-app notification. A confidential type (Bamboo, blind
+ * meeting) logs what happened to WHICH content and never to whom: no uid and
+ * no notification id (a Bamboo id is `<kind>_<postId>_<commentId>_<authorUid>`;
+ * a generated id is a document under the recipient's own collection).
+ */
+function inAppNotificationLogFields(
+  userId: string,
+  type: string,
+  notificationDocId: string
+): Record<string, string> {
+  return isRecipientConfidentialNotificationType(type)
+    ? { type }
+    : { ...recipientLogFields(userId, type), type, notificationDocId };
+}
+
+/**
  * 인앱 알림 생성.
  *
  * [notificationId]를 주면 같은 id로 두 번 만들지 않는다 (idempotent).
@@ -338,10 +389,10 @@ export async function createInAppNotification(
   if (notificationId) {
     const existing = await notifRef.get();
     if (existing.exists) {
-      logger.info("Notification already exists, skipping (idempotent)", {
-        userId,
-        notificationId,
-      });
+      logger.info(
+        "Notification already exists, skipping (idempotent)",
+        inAppNotificationLogFields(userId, payload.type, notifRef.id)
+      );
       return false;
     }
   }
@@ -368,10 +419,11 @@ export async function createInAppNotification(
   });
 
   logger.info("In-app notification created", {
-    userId,
-    notificationId: notifRef.id,
-    type: payload.type,
+    ...inAppNotificationLogFields(userId, payload.type, notifRef.id),
     deeplinkType: payload.deeplinkType,
+    // profile_like / ask: the deeplink id is the other account's uid, and
+    // the line already names the recipient — a pair, as before. For a
+    // confidential type it is the post / meeting id and no uid is next to it.
     deeplinkId: payload.deeplinkId ?? null,
   });
 
@@ -492,7 +544,13 @@ export async function sendPushToUsers(
   }
 
   if (tokens.length === 0) {
-    logger.info("No device tokens found for users", { userIds: uniqueUserIds });
+    logger.info("No device tokens found for users", {
+      notificationType,
+      recipientCount: uniqueUserIds.length,
+      ...(isRecipientConfidentialNotificationType(notificationType)
+        ? {}
+        : { recipients: uniqueUserIds.slice(0, 20) }),
+    });
     return;
   }
 
@@ -527,7 +585,10 @@ export async function sendPushToUsers(
     for (const uid of uniqueUserIds) {
       for (const token of invalidTokens) {
         await forgetToken(db(), uid, token).catch((error) => {
-          logger.warn("Invalid device-token cleanup failed", { uid, error });
+          logger.warn("Invalid device-token cleanup failed", {
+            ...recipientLogFields(uid, notificationType),
+            errorType: errorTypeForLog(error),
+          });
         });
       }
     }

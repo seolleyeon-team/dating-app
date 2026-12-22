@@ -132,10 +132,17 @@ test("operations accounts are excluded before direct-chat and mutual-match side 
   assert.match(indexSource, /toUserData\.accountType === "operations"/);
 });
 
-test("recommendation exclusions are server-written and owner-readable", () => {
+// OWNER-Q-06 (replaces the "owner-readable" pin for the Kakao exclusions): a
+// target id is the uid of a Kakao friend, so not even the owner reads it.
+test("Kakao recommendation exclusions are server-only; same-department ones are owner-readable", () => {
   assertContains(
-    "recommendation exclusion targets must be owner-readable only",
-    "match /recommendationExclusions/{viewerUid} { allow get, list, create, update, delete: if false; match /targets/{targetUid} { allow get, list: if isSelf(viewerUid); allow create, update, delete: if false; } }"
+    "recommendation exclusion targets must be readable by no client, the owner included",
+    "match /recommendationExclusions/{viewerUid} { allow get, list, create, update, delete: if false; match /targets/{targetUid} { allow get, list: if false; allow create, update, delete: if false; } }"
+  );
+  assert.doesNotMatch(
+    rules,
+    /match \/\{[A-Za-z]+=\*\*\}\/targets\//,
+    "a collection-group rule for `targets` would reopen the exclusions"
   );
   assertContains(
     "same-department exclusion targets must be owner-readable only",

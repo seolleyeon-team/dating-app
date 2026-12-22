@@ -2490,13 +2490,19 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     // - reason: "kakao_friend_avoidance"
     // - enabledBy: map<uid,bool>; active when either value is true
     // - verifiedAt, updatedAt: timestamps
-    // A user may read only their own materialized exclusion targets. Kakao
+    // OWNER-Q-06: server-only, for the owner too. A target id IS the answer
+    // to "which account belongs to my Kakao friend", a successful get is a
+    // membership test for one guessed uid, and a list is the size of the
+    // friend set. The exclusion is applied on the server (the daily batch,
+    // functions/src/recommendationFeedExclusion.ts, the paid refresh), so no
+    // client needs these documents. There is no collection-group rule for
+    // `targets` either, so a collection-group query is denied as well. Kakao
     // verification and every write are owned by the Admin SDK callable.
     match /recommendationExclusions/{viewerUid} {
       allow get, list, create, update, delete: if false;
 
       match /targets/{targetUid} {
-        allow get, list: if isSelf(viewerUid);
+        allow get, list: if false;
         allow create, update, delete: if false;
       }
     }

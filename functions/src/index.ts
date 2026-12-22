@@ -193,6 +193,11 @@ import {
 } from "./contactBlocks";
 import { createBlockEdgeRecommendationTrigger } from "./contactBlocksEdgeTrigger";
 import {
+  createDailyRecExclusionTrigger,
+  createModelRecSourceExclusionTrigger,
+  createRecommendationExclusionEdgeTrigger,
+} from "./recommendationFeedExclusion";
+import {
   PHONE_HASH_HMAC_KEY,
   PhoneHashConfigError,
   readPhoneHashKeyring,
@@ -3376,7 +3381,10 @@ export const verifyAdultIdentityAfterLogin = onCall(
       );
     }
 
-    const phoneLast4 = phoneNumber.slice(-4);
+    // OWNER-Q-10: no partial copy of the number (`phoneLast4`) is written to
+    // the account document or returned any more — nothing ever read it. The
+    // one raw copy left is `userPrivateVerifications/{uid}.phoneNumber`
+    // (server-only; the index repair derives the keyed id from it).
     // FND-AUTHX-4: only the keyed id of the number is stored and indexed. A
     // broken keyring must not stop an adult verification: the record is then
     // written without `phoneHash` and the index repair adds it later.
@@ -3479,7 +3487,6 @@ export const verifyAdultIdentityAfterLogin = onCall(
             ? "adult_verified"
             : "adult_verification_under_age",
           birthYear,
-          phoneLast4,
           updatedAt: now,
         },
         { merge: true }
@@ -3513,7 +3520,6 @@ export const verifyAdultIdentityAfterLogin = onCall(
       realNameVerified: true,
       status: "adult_verified",
       birthYear,
-      phoneLast4,
     };
   }
 );
@@ -5081,6 +5087,14 @@ export const onAskCreated = onDocumentCreated(
       logger.info("Ask notification skipped: ineligible or blocked pair", { askId });
       return;
     }
+    // OWNER-Q-03 / AUD-26: same campus life zone is a hard constraint of every
+    // contact that starts from a recommendation. The asks rule accepts any
+    // toUserId, so a question across zones (or with no zone on either side)
+    // ends here like a like does in onInteractionCreated: no notification.
+    if (!usersShareCampusLifeZone(fromData, toData)) {
+      logger.info("Ask notification skipped: no shared campus life zone", { askId });
+      return;
+    }
 
     const notificationId = `ask_${askId}`;
     const actorInfo = await getUserDisplayInfo(fromUserId);
@@ -5719,6 +5733,16 @@ function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
 // client can read only the edges its user chose. See contactBlocksEdgeTrigger.ts.
 export const onBlockEdgeCreated = createBlockEdgeRecommendationTrigger(db);
 
+// OWNER-Q-06: a client cannot read `recommendationExclusions` (a target id is
+// a Kakao friend's uid), so the server filters every feed document a client
+// can read. One trigger per event that could put an excluded account into
+// one: an exclusion edge becoming active, and the daily batch writing a feed
+// document from an older policy snapshot. See recommendationFeedExclusion.ts.
+export const onRecommendationExclusionEdgeWritten =
+  createRecommendationExclusionEdgeTrigger(db);
+export const onModelRecSourceWritten = createModelRecSourceExclusionTrigger(db);
+export const onDailyRecWritten = createDailyRecExclusionTrigger(db);
+
 // =============================================================================
 // syncContactBlocks — 연락처 차단 동기화 Callable
 // =============================================================================
@@ -6166,12 +6190,11 @@ export const syncKakaoTalkFriendBlocks = onCall(
         avoidanceEnabled: callerEnabled,
       });
 
+      // OWNER-Q-06: the counts stay in the server log above. Returned to the
+      // caller they were the size of "my Kakao friends who are members" (and,
+      // called again after one change of the friend list, a membership test
+      // for one friend). The answer carries the caller's own setting only.
       return {
-        submittedFriendCount: friendUserIds.length,
-        matchedUserCount,
-        activeExcludedPairCount,
-        clearedExistingPairCount,
-        skippedSelfCount,
         avoidanceEnabled: callerEnabled,
         recommendationPrivacyReady: true,
       };

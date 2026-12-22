@@ -40,6 +40,7 @@ import {
   testPurchaseDesignationRef,
 } from "./iapTestPurchase";
 import { isSafePublicAvatarUrl } from "./publicMediaUrlPolicy";
+import { filterUidsVisibleToViewer } from "./recommendationFeedExclusion";
 import { kstDateKeyCompact } from "./shared/kstDate";
 
 export const ONE_TO_ONE_REFRESH_PRODUCT = "one_to_one_daily_refresh";
@@ -579,7 +580,14 @@ export async function loadCompletedRefreshReplay(
     remainingHearts,
     displayRankStart: ONE_TO_ONE_REFRESH_DISPLAY_RANK_START,
     displayRankEnd: ONE_TO_ONE_REFRESH_DISPLAY_RANK_END,
-    displayCandidateUids,
+    // OWNER-Q-06: the stored identity is from purchase time. An account that
+    // has been excluded (Kakao friend) or blocked since then is not handed
+    // back: the client cannot read an exclusion and so cannot drop it itself.
+    displayCandidateUids: await filterUidsVisibleToViewer(
+      firestore,
+      userId,
+      displayCandidateUids,
+    ),
   };
 }
 
@@ -943,7 +951,16 @@ export function createPurchaseRecommendationRefreshFunction(
           : {}),
         displayRankStart: ONE_TO_ONE_REFRESH_DISPLAY_RANK_START,
         displayRankEnd: ONE_TO_ONE_REFRESH_DISPLAY_RANK_END,
-        displayCandidateUids: result.displayCandidateUids,
+        // A fresh purchase was re-checked inside the transaction; a replayed
+        // one is filtered now (see loadCompletedRefreshReplay).
+        displayCandidateUids:
+          result.status === "already_purchased"
+            ? await filterUidsVisibleToViewer(
+                firestore,
+                user.userId,
+                result.displayCandidateUids,
+              )
+            : result.displayCandidateUids,
       };
     },
   );

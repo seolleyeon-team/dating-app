@@ -41,10 +41,11 @@
  *
  * Logs carry counts only.
  */
-import { Timestamp, type Firestore } from "firebase-admin/firestore";
+import { FieldPath, FieldValue, Timestamp, type Firestore } from "firebase-admin/firestore";
 import * as logger from "firebase-functions/logger";
 
 import { isEndedTimedSuspension, normaliseEndedTimedSuspension } from "../accountStatePolicy";
+import { SCHEDULER_CHECKPOINT_COLLECTION } from "../goodbyeAutoCompleteSweep";
 import {
   effectiveRestriction,
   findIdentityRefsByUid,
@@ -103,38 +104,90 @@ export type EndedSuspensionSweepStats = {
   failed: number;
 };
 
+/** `schedulerCheckpoints/{id}` of the sweep below (Admin SDK only). */
+export const ENDED_SUSPENSION_SWEEP_CHECKPOINT_ID = "endedSuspensionSweep";
+
+type SweepCheckpoint = { endsAt: Timestamp; id: string };
+
+/** A stored checkpoint, or null when there is none or it cannot be used. */
+function readSweepCheckpoint(data: Record<string, unknown> | undefined): SweepCheckpoint | null {
+  const endsAt = data?.cursorEndsAt;
+  const id = data?.cursorId;
+  if (!(endsAt instanceof Timestamp) || typeof id !== "string" || !SAFE_UID.test(id)) return null;
+  return { endsAt, id };
+}
+
 /**
  * Every account whose stored suspension end has passed (single-field index on
- * `users.suspensionEndsAt`; a restored document loses the field, so the query
- * only ever returns what is still to do). Bounded per run; the next run
- * continues.
+ * `users.suspensionEndsAt`), at most `limit` accounts per run.
+ *
+ * OWNER-Q-11: a restored document loses the field and leaves the query, but
+ * not every document does: a ban that kept a stale end time, a legacy flag,
+ * an account being deleted and an account whose transaction keeps failing
+ * stay in it. The run used to read the first `limit` documents every time, so
+ * `limit` such documents with the earliest end times hid every later account
+ * for good. Now the order is total (end time, then document id), a run that
+ * filled its bound stores where it stopped and the next run continues behind
+ * that account; a run that reached the end clears the checkpoint, so the next
+ * pass starts over and retries whatever failed or stayed. A run that dies
+ * before it stored the checkpoint is repeated from the previous one, which is
+ * harmless: the lift itself is a transaction that re-reads the document, so
+ * an account is restored once whatever is repeated or runs at the same time.
  */
 export async function runEndedSuspensionSweep(
   db: Firestore,
-  options: { nowMs?: number; limit?: number } = {}
+  options: {
+    nowMs?: number;
+    limit?: number;
+    /** Test seams. */
+    normalise?: typeof normaliseEndedSuspensionOf;
+    storeCheckpoint?: (checkpoint: Record<string, unknown>) => Promise<void>;
+  } = {}
 ): Promise<EndedSuspensionSweepStats> {
   const nowMs = options.nowMs ?? Date.now();
+  const limit = Math.min(Math.max(options.limit ?? 200, 1), 500);
+  const normalise = options.normalise ?? normaliseEndedSuspensionOf;
   const stats: EndedSuspensionSweepStats = { scanned: 0, restored: 0, stillRestricted: 0, failed: 0 };
-  const due = await db
+  const checkpointRef = db.collection(SCHEDULER_CHECKPOINT_COLLECTION).doc(ENDED_SUSPENSION_SWEEP_CHECKPOINT_ID);
+  const checkpoint = readSweepCheckpoint((await checkpointRef.get()).data());
+
+  let query = db
     .collection("users")
     .where("suspensionEndsAt", "<=", Timestamp.fromMillis(nowMs))
     .orderBy("suspensionEndsAt", "asc")
-    .limit(Math.min(Math.max(options.limit ?? 200, 1), 500))
-    .select()
-    .get();
+    .orderBy(FieldPath.documentId(), "asc")
+    .limit(limit)
+    .select("suspensionEndsAt");
+  if (checkpoint) query = query.startAfter(checkpoint.endsAt, checkpoint.id);
+  const due = await query.get();
+
   for (const doc of due.docs) {
     stats.scanned += 1;
     try {
-      const outcome = await normaliseEndedSuspensionOf(db, doc.id, { nowMs });
+      const outcome = await normalise(db, doc.id, { nowMs });
       if (outcome === "restored") stats.restored += 1;
       else if (outcome === "still_restricted") stats.stillRestricted += 1;
     } catch (error) {
       stats.failed += 1;
-      logger.warn("ended suspension sweep: one account not normalised (the next run retries)", {
+      logger.warn("ended suspension sweep: one account not normalised (a later pass retries)", {
         errorType: error instanceof Error ? error.name : typeof error,
       });
     }
   }
-  if (stats.scanned > 0) logger.info("ended suspension sweep", stats);
+
+  // A full page: there may be more behind it. Anything less is the end of the
+  // pass. Nothing is written when there was no checkpoint and nothing to do.
+  const last = due.docs.length === limit ? due.docs[due.docs.length - 1] : null;
+  const lastEndsAt = last?.get("suspensionEndsAt");
+  const next: Record<string, unknown> | null =
+    last && lastEndsAt instanceof Timestamp
+      ? { cursorEndsAt: lastEndsAt, cursorId: last.id, updatedAt: Timestamp.now() }
+      : checkpoint
+        ? { cursorEndsAt: FieldValue.delete(), cursorId: FieldValue.delete(), updatedAt: Timestamp.now() }
+        : null;
+  if (next) {
+    await (options.storeCheckpoint ?? ((value) => checkpointRef.set(value, { merge: true }).then(() => undefined)))(next);
+  }
+  if (stats.scanned > 0) logger.info("ended suspension sweep", { ...stats, passFinished: last === null });
   return stats;
 }

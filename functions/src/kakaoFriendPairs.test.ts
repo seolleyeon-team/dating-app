@@ -75,17 +75,19 @@ test("missing, not_started, failed, or malformed snapshot state acquires the lea
 });
 
 test("completed snapshot is idempotent and immutable — never re-acquired", () => {
+  // OWNER-Q-06 (replaces the former "pairCount: 7 is handed back" pin): a
+  // count stored by an older build is NOT part of the decision, so it cannot
+  // reach the callable's answer.
   assert.deepEqual(
     decideSnapshotLease({
       state: { status: "completed", pairCount: 7 },
       now: NOW,
     }),
-    { action: "alreadyCompleted", pairCount: 7 },
+    { action: "alreadyCompleted" },
   );
-  // Missing/invalid pairCount degrades to 0, still completed.
   assert.deepEqual(
     decideSnapshotLease({ state: { status: "completed" }, now: NOW }),
-    { action: "alreadyCompleted", pairCount: 0 },
+    { action: "alreadyCompleted" },
   );
 });
 
@@ -164,18 +166,27 @@ test("only the run that owns the lease may finalize", () => {
   assert.equal(snapshotRunOwnsLease(owned, ""), false);
 });
 
-test("completion update drops the lease and records pairCount", () => {
+// OWNER-Q-06 (replaces "… and records pairCount"): the map is written to the
+// member's own, client-readable document, so it carries no friend-set size —
+// not even one that an older build left in the previous state.
+test("completion update drops the lease and records NO pair count", () => {
   const update = buildSnapshotCompletionUpdate({
     previousState: {
       status: "in_progress",
       snapshotRunId: "run_1",
       startedAt: minutesBefore(NOW, 1),
+      pairCount: 12,
     },
-    pairCount: 12,
     now: NOW,
   });
   assert.equal(update.status, "completed");
-  assert.equal(update.pairCount, 12);
+  assert.equal("pairCount" in update, false);
+  assert.deepEqual(Object.keys(update).sort(), [
+    "completedAt",
+    "schemaVersion",
+    "startedAt",
+    "status",
+  ]);
   assert.equal(update.completedAt, NOW);
   assert.deepEqual(update.startedAt, minutesBefore(NOW, 1));
   assert.equal("snapshotRunId" in update, false);

@@ -693,6 +693,43 @@ jobs:
           npx --yes firebase-tools@15.30.2 emulators:exec --only firestore,auth,storage
           --project demo-data-ops
           "node --test --test-concurrency=1 functions/.ci-emulator-lib/opsCleanup20261222Accounts.emulator-test.js functions/.ci-emulator-lib/opsCleanup20261222Photos.emulator-test.js functions/.ci-emulator-lib/opsCleanup20261222FollowUp.emulator-test.js"
+      # RETAIN package (ledger 11): dispatch-log expiry back-fill, read-only
+      # default of the identity-ownership tool, Bamboo bulk hide without author
+      # inference, residual meeting / rights records on account deletion.
+      - name: OWNER-Q-09 dispatch-log expiry back-fill (Firestore emulator, own session)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-retain-ndl
+          "node --test functions/.ci-emulator-lib/notificationDispatchLogExpiryBackfill.emulator-test.js"
+      - name: OWNER-Q-10 identity-ownership tool is read-only by default (Firestore emulator, own session)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-retain-aio
+          "node --test functions/.ci-emulator-lib/adultIdentityOwnershipBackfillCli.emulator-test.js"
+      - name: T01 Bamboo bulk hide reveals no author (Firestore emulator, own session)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-retain-hide
+          "node --test functions/.ci-emulator-lib/communityContentHideAuthorInference.emulator-test.js"
+      - name: FND-MEETA-1 / FND-MEETB-1 residual records on account deletion (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-retain-del
+          "node --test functions/.ci-emulator-lib/accountDeletionResidualRecords.emulator-test.js"
+      # MATCH package (ledger 11): the Kakao-friend exclusion is applied by the
+      # server (no friend uid, pair or count reaches a client); the ended-
+      # suspension sweep pages past 200 accounts. The sweep suite clears the
+      # whole users collection of its project: a session of its own.
+      - name: OWNER-Q-06 Kakao-friend exclusion on the server (Firestore emulator)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-match-kakaofeed
+          "node --test functions/.ci-emulator-lib/kakaoFriendExclusionServerSide.emulator-test.js"
+      - name: OWNER-Q-11 ended-suspension sweep paging (Firestore emulator, own session)
+        run: >-
+          npx --yes firebase-tools@15.30.2 emulators:exec --only firestore
+          --project demo-match-sweep
+          "node --test functions/.ci-emulator-lib/safety/suspensionExpirySweep.emulator-test.js"
 
   rules-attack-suite:
     # The second rules suite (test/firestore_rules, 208 tests: account-takeover
@@ -1136,7 +1173,7 @@ jobs:
           # then checked explicitly so a silent install failure is visible.
           if [ -f recsys/requirements.txt ]; then pip install -r recsys/requirements.txt || true; fi
           pip install "httpx>=0.27.0,<1.0.0" "Flask>=3.0.0,<4.0.0"
-          python -c "import numpy, pandas, PIL, sklearn, httpx, flask; print('python-full dependencies ok')"
+          python -c "import numpy, pandas, scipy, implicit, PIL, sklearn, httpx, flask; print('python-full dependencies ok')"
       - run: pytest -q tests --junitxml=python-full-results.xml
         env:
           PYTHONPATH: .

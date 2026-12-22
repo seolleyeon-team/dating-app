@@ -85,6 +85,30 @@ export async function runAccountDeletionRetentionPurgeStages(
   };
 }
 
+/**
+ * OWNER-Q-09 (b): the head of an error message for the operations log, with
+ * everything that can name an account or a document taken out. A Firestore
+ * error text can end in a document path (a direct chat room id is built from
+ * two account ids), and this run handles withdrawn accounts: the text is cut
+ * before the first path or link, and any id-like token (six or more digits in
+ * a row, or a long token that contains a digit) is replaced.
+ * What stays is what an operator needs: the status and the fixed wording
+ * ("9 FAILED_PRECONDITION: The query requires an index.").
+ */
+export function safeErrorMessageHead(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  // (`[\w-]`, not the id allow-list class: these two patterns search free text
+  // and are deliberately unanchored.)
+  const cut = raw.search(/projects\/|documents\/|https?:|[\w-]+\/[\w-]+\//);
+  return (cut >= 0 ? raw.slice(0, cut) : raw)
+    .replace(/[\w-]*\d[\w-]*/g, (token) =>
+      /\d{6,}/.test(token) || token.length >= 12 ? "[id]" : token
+    )
+    .replace(/[^\x20-\x7E]/g, " ")
+    .slice(0, 120)
+    .trim();
+}
+
 function loggableError(error: unknown): {
   errorType: string;
   errorCode?: string | number;
@@ -97,7 +121,7 @@ function loggableError(error: unknown): {
   return {
     errorType: error instanceof Error ? error.name : typeof error,
     ...(typeof code === "string" || typeof code === "number" ? { errorCode: code } : {}),
-    errorMessageHead: (error instanceof Error ? error.message : String(error)).slice(0, 120),
+    errorMessageHead: safeErrorMessageHead(error),
   };
 }
 

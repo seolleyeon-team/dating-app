@@ -13,10 +13,13 @@ import {
 
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
+  limit,
+  orderBy,
   query,
   setDoc,
   Timestamp,
@@ -34,8 +37,10 @@ import {
 //   server-written only (callables); the owner's own session must not be
 //   able to forge them (e.g. faking a "completed" snapshot to skip the
 //   one-time snapshot gate).
-// - recommendationExclusions keeps its shape: owner-readable targets,
-//   never client-writable.
+// - OWNER-Q-06: recommendationExclusions is server-only for the owner too.
+//   A target id is the uid of a Kakao friend, a successful get is a
+//   membership test for a guessed uid, and a list is the size of the friend
+//   set. The exclusion is applied on the server, so no client reads it.
 // ---------------------------------------------------------------------------
 
 const ME = "app_user_1000";
@@ -197,21 +202,124 @@ test("owner sessions cannot forge kakaoFriendSnapshot or kakaoFriendAvoidanceEna
 });
 
 // ---------------------------------------------------------------------------
-// Regression — recommendationExclusions targets stay owner-readable and
-// never client-writable
+// OWNER-Q-06 — recommendationExclusions: no client read of any kind.
+//
+// Replaces "regression: recommendationExclusions targets are owner-readable,
+// never client-writable": the owner's read is what the owner decided against
+// (it handed the client the uids of the member's Kakao friends). The write
+// denials of that test are kept unchanged below.
 // ---------------------------------------------------------------------------
 
-test("regression: recommendationExclusions targets are owner-readable, never client-writable", async () => {
+/** Every way a client could try to learn a friend's uid, a pair or a count. */
+function exclusionProbes(db, viewer) {
+  const targets = collection(db, "recommendationExclusions", viewer, "targets");
+  const group = collectionGroup(db, "targets");
+  const pairId = [ME, OTHER].sort().join("_");
+  return {
+    "get of an existing target (membership test for a known uid)": () =>
+      getDoc(doc(db, "recommendationExclusions", viewer, "targets", OTHER)),
+    "get of a guessed target that does not exist": () =>
+      getDoc(doc(db, "recommendationExclusions", viewer, "targets", THIRD)),
+    "get of the parent document": () =>
+      getDoc(doc(db, "recommendationExclusions", viewer)),
+    "list of the targets (the friend set and its size)": () => getDocs(targets),
+    "list limited to one document (is the set empty?)": () =>
+      getDocs(query(targets, limit(1))),
+    "list of the parent collection": () =>
+      getDocs(collection(db, "recommendationExclusions")),
+    "where active == true": () =>
+      getDocs(query(targets, where("active", "==", true))),
+    "where source": () =>
+      getDocs(query(targets, where("source", "==", "kakao_friend_pair"))),
+    "where pairId (a testable id of the pair)": () =>
+      getDocs(query(targets, where("pairId", "==", pairId))),
+    "where userIds array-contains me": () =>
+      getDocs(query(targets, where("userIds", "array-contains", viewer))),
+    "where userIds array-contains the other member": () =>
+      getDocs(query(targets, where("userIds", "array-contains", OTHER))),
+    "where enabledBy.<me>": () =>
+      getDocs(query(targets, where(`enabledBy.${viewer}`, "==", true))),
+    "order by updatedAt": () =>
+      getDocs(query(targets, orderBy("updatedAt", "desc"), limit(5))),
+    "collection group over every targets collection": () => getDocs(group),
+    "collection group filtered to my own pairs": () =>
+      getDocs(query(group, where("userIds", "array-contains", viewer))),
+    "collection group filtered by pairId": () =>
+      getDocs(query(group, where("pairId", "==", pairId))),
+  };
+}
+
+test("Q-06: the owner cannot read its own recommendation exclusions in any way (get, list, where, collection group)", async () => {
+  await seed();
+
+  for (const [label, db] of [
+    ["kakao session", await kakaoSession(ME)],
+    ["app session", await appSession(ME)],
+    ["email-link session", await emailLinkSession(ME, MY_EMAIL)],
+  ]) {
+    for (const [probe, run] of Object.entries(exclusionProbes(db, ME))) {
+      await assertFails(run()).catch((error) => {
+        throw new Error(`${label}: ${probe} was allowed (${error.message})`);
+      });
+    }
+  }
+});
+
+test("Q-06: the other member, a third member and an anonymous client cannot read them either", async () => {
+  await seed();
+
+  for (const [label, db, viewer] of [
+    ["the other member of the pair", await appSession(OTHER), ME],
+    ["the other member, own path", await appSession(OTHER), OTHER],
+    ["a third member", await appSession(THIRD), ME],
+    ["anonymous", await anon(), ME],
+  ]) {
+    for (const [probe, run] of Object.entries(exclusionProbes(db, viewer))) {
+      await assertFails(run()).catch((error) => {
+        throw new Error(`${label}: ${probe} was allowed (${error.message})`);
+      });
+    }
+  }
+});
+
+test("Q-06: the same member still reads what a client is meant to read (the rule is not a blanket outage)", async () => {
+  await seed();
+  await withSeededFeed();
+
+  const db = await appSession(ME);
+  await assertSucceeds(getDoc(doc(db, "users", ME)));
+  await assertSucceeds(
+    getDoc(doc(db, "modelRecs", ME, "daily", "20261223", "sources", "rrf"))
+  );
+  await assertSucceeds(getDoc(doc(db, "dailyRecs", ME, "days", "20261223")));
+  // ... and nobody else's feed.
+  await assertFails(
+    getDoc(doc(db, "modelRecs", OTHER, "daily", "20261223", "sources", "rrf"))
+  );
+  await assertFails(getDoc(doc(db, "dailyRecs", OTHER, "days", "20261223")));
+});
+
+async function withSeededFeed() {
+  const env = await getTestEnv();
+  await env.withSecurityRulesDisabled(async (context) => {
+    const db = context.firestore();
+    for (const uid of [ME, OTHER]) {
+      await setDoc(
+        doc(db, "modelRecs", uid, "daily", "20261223", "sources", "rrf"),
+        { status: "ready", items: [{ uid: THIRD, rank: 1 }] }
+      );
+      await setDoc(doc(db, "dailyRecs", uid, "days", "20261223"), {
+        status: "ready",
+        items: [{ uid: THIRD, rank: 1 }],
+      });
+    }
+  });
+}
+
+test("recommendationExclusions targets are never client-writable", async () => {
   await seed();
 
   for (const db of [await kakaoSession(ME), await appSession(ME)]) {
-    // Owner get/list keep working (the client feed filter depends on this).
-    await assertSucceeds(
-      getDoc(doc(db, "recommendationExclusions", ME, "targets", OTHER))
-    );
-    await assertSucceeds(
-      getDocs(collection(db, "recommendationExclusions", ME, "targets"))
-    );
     // Create is denied even for the owner — writes belong to the callables.
     await assertFails(
       setDoc(doc(db, "recommendationExclusions", ME, "targets", THIRD), {
@@ -235,10 +343,4 @@ test("regression: recommendationExclusions targets are owner-readable, never cli
       deleteDoc(doc(db, "recommendationExclusions", ME, "targets", OTHER))
     );
   }
-
-  // A non-member cannot read someone else's targets.
-  const otherDb = await kakaoSession(OTHER);
-  await assertFails(
-    getDoc(doc(otherDb, "recommendationExclusions", ME, "targets", OTHER))
-  );
 });
