@@ -19,6 +19,7 @@ verification, merge, production deploy and real-behaviour verification are separ
 |---|---|
 | 2026-12-22 | Baseline: work tree on `19f0318d` with the owner's WIP intact (label, build 35, icons, `.backend-deploy/`, dotenv backup); PR #163 open, 1 file, 13 / 13 checks green on its head, base unchanged. Production re-read: 117 functions (55 updated 2026-12-12 UTC, 55 on 2026-12-06, 7 older), Rules `86537756`, Storage Rules `bc7c8aa0`, 11 `recs-*` jobs, avatar workers in `asia-southeast1`, no `severity>=ERROR` entry on any Cloud Run revision since 2026-12-13. Tooling: no Android device attached, no Xcode on this machine (Windows), default JDK 17 (emulators use the JDK 21 wrapper), Node 24, Flutter 3.47.2. |
 | 2026-12-22 | PR #163 merged (`c3f22e66`). Branch `release/readiness-execution-20261222` cut from it. Tally of ledger 10 §3.1 corrected here (§2). |
+| 2026-12-22 | Wave 1 started (three agents with disjoint files: rights / inquiry / sign-up + Rules; blind meeting; season meeting, promise, stamp). Lead: read-only production inventory for the approved clean-ups (§6) and the deploy-recovery facts (§10). No production write yet. |
 
 ## 1. Holds and partial deferrals (they stay in this ledger until the owner closes them)
 
@@ -148,7 +149,37 @@ not 62 independent defects.
 
 ## 6. Production data clean-up (inventory → dry run → apply → re-run)
 
-(filled per item)
+<!-- inventory-20261222 -->
+### 6.1 Inventory (read-only, 2026-12-22; counts only — identifiers stay in a local work file)
+
+Accounts: 61 Auth records, 23 `users` documents, 73 distinct ids; 8 confirmed mailbox bindings (8 holders).
+
+| Class | n | Evidence | Treatment |
+|---|---|---|---|
+| Store-review partition (1 reviewer + 8 fixtures) | 9 | `dataPartition` / `accountType` of the review contract | protected |
+| Verified mailbox + zone | 7 | binding + zones on the document; one of them is the long-standing `fake_user_1` (mailbox on the staging test domain, 7 rooms) | kept; `fake_user_1` is listed for the owner (not covered by the "no mailbox / no zone" rule) |
+| Verified mailbox, NO zone | 1 | created 2026-10, signed in within 90 days, onboarding not finished, 1 device token | **waits for the developer-account list** |
+| NO mailbox, NO zone, with Auth | 1 | older custom-auth id, adult-verified, refreshed within 90 days, 2 friendships | **waits for the developer-account list** |
+| NO mailbox, NO zone, document only (no Auth) | 5 | fixture-style ids, 7 fields; own residue: private media 5, public profile 5, avatar jobs 5, candidates 8 | test fixtures → delete |
+| Auth only, staging test domain | 29 | the domain documented in `docs/staging-bootstrap/seolleyeon-final-auth-test-users.md`; last sign-in > 90 days or never; residue: private media 23, avatar jobs 27, candidates 160, embeddings 6, retention states 6; no room | test accounts → delete |
+| Auth only, school domain, staging / canary / test local part | 14 | created 2026-05; residue: private media 11, avatar jobs 21, candidates 68; 2 rooms that only contain two of these accounts, no message | canary accounts → delete with their own rooms |
+| Auth only, school domain, ordinary-looking local part | 4 | created 2026-08-31, last sign-in > 90 days, no data anywhere (3 Auth-only school accounts share a mailbox with a live account) | **waits for the developer-account list** |
+| Auth only, no e-mail | 3 | one carries the `operations` claim (protected); the other two have old residue (rooms 6, friendships 3, interactions 8, a blind application, avatar jobs 7) | protected 1; 2 **wait for the developer-account list** |
+
+Blind meetings: exactly 2 — the 2026-08-31 test meeting (`awaitingAcceptance`, 6 seats: accepted ×4, cancelled, invited;
+2 seats without a `users` document; subcollections matchingResult / participants / publicProfiles) and the store-review
+meeting (6 review-partition seats; kept). `blindMeetingApplications`: 7 (2 of ids without a `users` document).
+
+Emptied teams: 14 `purge_pending`, all emptied 2026-12-12T21:29Z, `purgeAfter` 2027-01-11T21:29Z; 2 forming, 1 without
+status; `meetingGroups` 17 (13 closed, 4 draft). First date the purge can be observed: 2027-01-12 (KST).
+
+NEW-23: still 10 objects of 3 owners (2026-09-02 ×4, 2026-09-15 ×6; 7.2 MB), no object hold, none of the owners exists in
+Auth or `users`, none appears in the consent / QA evidence maps. Owner 3 (6 objects) has completed `account_deletion`
+media clean-up requests of 2026-09-15 → residue of a deleted account (the P1-5 gap). Owners 1 and 2 (2 + 2 objects):
+no account, one terminal-failed avatar job with a redacted source reference. → deletion targets confirmed (10), with
+generation preconditions. New observation: the same three owners still have avatar job / candidate / clean-up-request
+documents (4 / 4 / 3, one request `pending` since 2026-09-15), one retention state, one private-media document and one
+device-token document — recorded as LEAD-5 (not part of NEW-23; goes through the deletion pipeline, not by hand).
 
 ## 7. Deploy log
 
@@ -163,6 +194,18 @@ not 62 independent defects.
 | Field | Value |
 |---|---|
 | Branch / last verified commit | `release/readiness-execution-20261222` / `c3f22e66` |
-| Running | nothing |
-| Production writes of this round | none yet |
+| Running | wave 1 agents: rights, meeta, meetb (progress files under the work-tree tool directory `exec22/<tag>/`) |
+| Production writes of this round | none yet (inventory was read-only) |
 | Next | wave 1 agents (RIGHTS, MEET, MONEY); lead: read-only inventories of §7 of the task |
+
+## 10. Deploy recovery facts (read-only, 2026-12-22)
+
+- Log buckets: `_Default` 30 days, `_Required` 400 days (locked, audit); sinks: the two defaults only. The 30-day
+  operating default of OWNER-Q-09 for application logs is therefore already in force; nothing was shortened.
+- Artifact Registry `gcf-artifacts` carries the Firebase clean-up policy (DELETE, older than 1 day, any tag) and lists
+  0 images. **No function image older than a day exists in the registry.** The retired revisions written down as
+  rollback targets on 2026-12-13 (`getchatrealprofilephoto-00007-doq`, `approveavatarcandidate-00019-xir`, and every
+  "previous revision" of ledger 10 §9.1) are therefore NOT a rollback means. Rollback = guarded redeploy of the previous
+  commit (`7e951578` for the functions of round 10). The serving revisions keep running on Cloud Run's own copy.
+- Function source bucket: 118 live archives (650 MB), versioned, lifecycle keeps 3 newer versions; upload bucket empty
+  (1-day rule). Content check for environment files: see RES-13 row.
