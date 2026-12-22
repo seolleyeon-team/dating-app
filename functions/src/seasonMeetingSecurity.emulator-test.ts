@@ -56,7 +56,10 @@ const call = (fn: Runner, uid: string, data: Record<string, unknown>) =>
   fn.run({ data, auth: { uid, token: {} }, rawRequest: {} });
 
 let seq = 0;
-const fresh = (p: string) => `${p}${Date.now().toString(36)}${++seq}`;
+// The file tag keeps these ids apart from the ones of seasonMeetingScheduleLock.emulator-test,
+// which runs in the same emulator session as a separate process with the same
+// counter: two seeds in the same millisecond used to produce the same documents.
+const fresh = (p: string) => `${p}sc${Date.now().toString(36)}${++seq}`;
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;

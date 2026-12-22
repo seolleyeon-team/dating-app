@@ -26,7 +26,10 @@ type Runner = { run: (request: unknown) => Promise<unknown> };
 const noShowFn = createSeasonMeetingReportNoShowFunction(db, async (auth) => ({ userId: auth?.uid ?? "" })) as unknown as Runner;
 const trigger = createSeasonScheduleLockTrigger(db) as unknown as Runner;
 let seq = 0;
-const fresh = (p: string) => `${p}${Date.now().toString(36)}${++seq}`;
+// The file tag keeps these ids apart from the ones of seasonMeetingSecurity.emulator-test,
+// which runs in the same emulator session as a separate process with the same
+// counter: two seeds in the same millisecond used to produce the same documents.
+const fresh = (p: string) => `${p}lk${Date.now().toString(36)}${++seq}`;
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const DAY_MS = 24 * HOUR;
