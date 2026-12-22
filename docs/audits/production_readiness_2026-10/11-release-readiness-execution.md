@@ -27,6 +27,11 @@ verification, merge, production deploy and real-behaviour verification are separ
 | 2026-12-23 | Wave 1 committed (`88843221`, 99 files) and verified on a separate checkout of exactly that commit: type check clean, unit 1428 / 1428, Rules 531 / 531, Storage Rules 8 / 8, attack suite 215 / 215, Python 2438 passed / 17 skipped; emulator sweep 80 steps: 75 passed, 2 failed because of the lead's own change (stamp fixtures without the verified mailbox the new gate requires — fixed in `fbd96695`, fixture only), 1 failed with a transaction error in the chat-unread suite (re-run pending; not yet classified). Usage limit stopped the three running agents (~04:50 KST); resumed 06:20 KST. |
 | 2026-12-23 | Clean-up tools committed (`b720ed77`). **First production write of this round, 06:24 KST: the 2026-08-31 test meeting and its own dependants deleted (§6.2).** The five staging accounts that are the participants of the image-evaluation set were found on the deletion list and put on hold (§6.3). |
 
+| 2026-12-23 | `b720ed77` verified on its own checkout: type check clean, unit 1450 / 1450; the three suites that failed in the wave-1 sweep pass (chat unread 35 / 35 → the earlier failure was a load flake, stamp 14 / 14, stamp proximity 9 / 9); clean-up tools 12 / 12. |
+| 2026-12-23 | Wave 2 committed (`e67c4cae`): server-side friend exclusion with closed reads, zone gate on questions, paged suspension sweep, retention / log hygiene, residual records on account deletion (called from the deletion executor), 6 new CI steps (87 emulator steps). |
+| 2026-12-23 | **Production writes 2–5 (06:39–06:50 KST):** 34 test accounts deleted, 14 held (§6.3, §6.4); 10 ownerless onboarding photographs deleted (§6.5); 24 unreferenced avatar files of the deleted accounts deleted (§6.4); TTL policy on the dispatch log requested (§6.6). |
+| 2026-12-23 | GitHub run of `88843221` failed in two places. (1) Season schedule-lock suite, first test: the two season suites of one CI step built document ids from the millisecond clock plus a per-process counter and collided — fixed in `be807c78` (id namespaces only). (2) One Flutter test of the sanction monitor that already failed on the two commits before this round; it is in the client package's files (in progress). Full verification of `be807c78` started. |
+
 ## 1. Holds and partial deferrals (they stay in this ledger until the owner closes them)
 
 | ID | Held part | Reason | Resume condition | Needed input | Reach |
@@ -69,35 +74,35 @@ verification · merge · production · real behaviour · residual / next.
 
 | ID | Category | Owner input | Decision | Scope now / excluded | Package | Implementation | Verification | Merge | Production | Real behaviour | Residual / next |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| OWNER-Q-01 | ops decision | decided | Sessionless sanctioned account: purpose-bound one-use tickets for withdrawal, consent change, appeal result; general restriction stays | implement server + client; web / mail support stays | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |  |
+| OWNER-Q-01 | ops decision | decided | Sessionless sanctioned account: purpose-bound one-use tickets for withdrawal, consent change, appeal result; general restriction stays | implement server + client; web / mail support stays | RIGHTS, CLIENT | server done (`88843221`): purpose-bound one-use tickets `rightsTicketAction` / `claimRightsTickets`; client in progress (CLIENT) | committed tree: rights-access emulator suite 15 / 15 in the sweep; unit 1428 / 1428 | pending | not deployed | not verified (mail delivery and device not exercised) | client, deploy, add the two callables to the HMAC-key allowlist |
 | OWNER-Q-02 | ops decision | decided | The 2026-08-31 meeting is a test application: delete its records | delete exactly that meeting and its own dependants; nobody re-queued, no notification, no heart, no refund; Play review meeting kept | LEAD-DATA, MEET | tool `scripts/blind_test_meeting_cleanup.mjs` (`88843221`) | emulator 16 / 16 on the committed tree | pending | applied 2026-12-23 06:24 KST: 31 documents deleted, re-run `nothing_to_do` (§6.2) | read-only count after the apply: only the store-review meeting is left; `users` 23 unchanged | none |
-| OWNER-Q-03 | ops decision | decided | Recommendation must already respect the zone; a mutual choice without a shared zone opens no room; neutral message | audit every path, final-transaction re-check, wording without the other person's zones; existing rooms untouched | MATCH, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-04 | ops decision | decided | Per-item optional-consent view / change in privacy settings; rights inquiry stays open under a sanction | implement; existing consent history not rewritten, terms version not bumped | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-05 | ops decision | decided | Old direct blocks are test data: no recovery | no back-fill, no bulk removal; new direct blocks shown, contact / unknown-origin never | RIGHTS (check), CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-06 | ops decision | decided | Friend exclusion on the server; the app never receives the friend's app uid | remove the client-readable dependency (ids, paths, fields, cache, responses) with Rules; exclusion kept | MATCH, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-07 | ops decision | decided | No verified mailbox → no completed sign-up; existing mail-less accounts are test accounts: delete, except developer accounts | harden the sign-up path; clean-up per §7 with protected sets | RIGHTS, LEAD-DATA | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-08 | ops decision | decided | Keep the support path, control who files and how often; show "checking" until the server decides | implement (with AUD-13, T02, T05, T06) | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-09 | ops decision | decided | Minimal uid allowed; operational logs 30 days, dispatch records 90 days as operating default; verify the automatic destruction | apply and verify; final period and legal review stay with the owner | RETAIN, LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-10 | ops decision | decided | Trace the raw phone number, plan the clean-up, count ownership gaps first | investigation + read-only aggregate + plan; no re-assignment, no bulk destruction | RETAIN | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-11 | ops decision | decided / part later | Zone-less accounts are test accounts: delete; check whether the zone is mandatory at sign-up | check + clean-up + unmatched exclusion + sweep limit test; automatic zone handling LATER | MATCH, LEAD-DATA | `NOT_STARTED` |  |  |  |  |  |
+| OWNER-Q-03 | ops decision | decided | Recommendation must already respect the zone; a mutual choice without a shared zone opens no room; neutral message | audit every path, final-transaction re-check, wording without the other person's zones; existing rooms untouched | MATCH, CLIENT | server done (`e67c4cae`): every 1:1 path audited, one gap closed (`onAskCreated` had no zone check); final-transaction re-check already present (`88843221` stamp / match) | committed tree pending (wave-2 sweep); agent: unit 1495 / 1496 (1 skip = wiring pin, now wired), zone pin 4 / 4, scale suite 0 violations at 100 / 1,000 / 10,000 | pending | not deployed | not verified | client wording; FND-MATCH-3 (create rules accept a cross-zone question document; no notification) open |
+| OWNER-Q-04 | ops decision | decided | Per-item optional-consent view / change in privacy settings; rights inquiry stays open under a sanction | implement; existing consent history not rewritten, terms version not bumped | RIGHTS, CLIENT | server done (`88843221`): `getMyConsentState`, `updateMyOptionalConsents`, `submitPrivacyRightsInquiry`; consent history not rewritten; client in progress | committed tree: emulator suites green in the sweep | pending | not deployed | not verified | client, deploy |
+| OWNER-Q-05 | ops decision | decided | Old direct blocks are test data: no recovery | no back-fill, no bulk removal; new direct blocks shown, contact / unknown-origin never | RIGHTS (check), CLIENT | `OK_ALREADY` — no source change, one test added (`88843221`); no back-fill, no bulk removal | committed tree: suite green | pending | n/a (test only) | n/a | client list check (CLIENT) |
+| OWNER-Q-06 | ops decision | decided | Friend exclusion on the server; the app never receives the friend's app uid | remove the client-readable dependency (ids, paths, fields, cache, responses) with Rules; exclusion kept | MATCH, CLIENT | server + Rules done (`e67c4cae`): exclusion applied by the server (3 triggers, callables prune before answering, paid-refresh replay filtered); targets closed to clients; pair counts neither stored nor returned; client in progress | committed tree pending; agent: emulator 9 / 9, Rules 534 / 534, attack 215 / 215 | pending | not deployed | not verified (triggers never ran on the platform) | Rules must go out WITH the client (an old build's feed fails closed); pair-count scrub dry run; FND-MATCH-1 (same-department exclusion still owner-readable) = owner question |
+| OWNER-Q-07 | ops decision | decided | No verified mailbox → no completed sign-up; existing mail-less accounts are test accounts: delete, except developer accounts | harden the sign-up path; clean-up per §7 with protected sets | RIGHTS, LEAD-DATA | done (`88843221`): Rules + shared resolvers require the verified mailbox; four more callables gated by the lead (`participationGate.ts`); stamp fixtures `fbd96695` | committed tree: verified-mailbox suite 7 / 7; stamp suites 14 / 14 and proximity re-run on `b720ed77` | pending | functions / Rules not deployed; account clean-up APPLIED 2026-12-23: 34 deleted, 14 held, failed 0, re-run nothing to do, invariance checked (§6.4) | not verified (device sign-up → DEVICE-AUTH) | deploy; before the Rules release re-count kept accounts without a verified mailbox; owner answer on the 14 held accounts (§6.3) |
+| OWNER-Q-08 | ops decision | decided | Keep the support path, control who files and how often; show "checking" until the server decides | implement (with AUD-13, T02, T05, T06) | RIGHTS, CLIENT | server done (`88843221`): server-decided restriction state, intake limits; client in progress | committed tree: support-intake / account-state suites green | pending | not deployed | not verified | client, deploy |
+| OWNER-Q-09 | ops decision | decided | Minimal uid allowed; operational logs 30 days, dispatch records 90 days as operating default; verify the automatic destruction | apply and verify; final period and legal review stay with the owner | RETAIN, LEAD-OPS | done in source (`e67c4cae`): `expireAt` = creation + 90 d (was present), back-fill tool for old records, push logs without recipient / notification id for community and blind-meeting types, no raw error text; log bucket already 30 d (§10) | committed tree pending; agent: back-fill emulator 6 / 6, log scans 9 + 3 | pending | TTL policy on the dispatch log requested 2026-12-23 06:43 KST (state CREATING, §6.6); back-fill not run yet; functions not deployed | `EXPIRY_OBSERVATION_PENDING` — automatic destruction not observed (policy ACTIVE + back-fill + 24–72 h) | enable the TTL policy, back-fill dry run → apply, observe; FND-RETAIN-1 (47 log calls with a raw error in other modules; ratchet stops growth) |
+| OWNER-Q-10 | ops decision | decided | Trace the raw phone number, plan the clean-up, count ownership gaps first | investigation + read-only aggregate + plan; no re-assignment, no bulk destruction | RETAIN | trace + plan delivered (work file `PHONE_NUMBER_PLAN.md`), `phoneLast4` neither written nor returned (`e67c4cae`), ownership tool read-only by default | committed tree pending; agent: 5 / 5, 4 / 4, emulator 4 / 4 | pending | read-only aggregate not run yet | n/a | run the read-only audit; owner: may the stored raw number / stored last-4 values be destroyed? |
+| OWNER-Q-11 | ops decision | decided / part later | Zone-less accounts are test accounts: delete; check whether the zone is mandatory at sign-up | check + clean-up + unmatched exclusion + sweep limit test; automatic zone handling LATER | MATCH, LEAD-DATA | done in source (`e67c4cae`): sweep pages with a checkpoint (starvation reproduced on the old build); zone is NOT mandatory on the server at sign-up (reported, nothing assigned); automatic handling LATER (§1) | committed tree pending; agent: sweep emulator 9 / 9 | pending | functions not deployed; zone-less test accounts on the list deleted 2026-12-23 (§6.4) | not verified | deploy `checkCommunityModerationDeadlines`; backlog count tool (read-only) |
 | OWNER-LEGAL-01 | privacy review | HOLD | — | excluded (final wording by the owner); technically wrong permission texts are corrected under T07 | — | `OWNER_HOLD` | — | — | — | — | see §1 |
 | OWNER-LEGAL-02 | privacy review | HOLD | — | excluded (legal judgement) | — | `OWNER_HOLD` | — | — | — | — | see §1 |
-| OWNER-LEGAL-03 | privacy review | decided | Per-category retention table: start event, expiry formula, exceptions, destruction check; serious-incident classification proposal | deliverable document; undecided figures kept apart from operating settings | RETAIN | `NOT_STARTED` |  |  |  |  |  |
+| OWNER-LEGAL-03 | privacy review | decided | Per-category retention table: start event, expiry formula, exceptions, destruction check; serious-incident classification proposal | deliverable document; undecided figures kept apart from operating settings | RETAIN | deliverable written (work file `RETENTION_TABLE.md`: one row per category, start event, expiry, exceptions, destruction check; serious-incident proposal); eight fixed periods pinned by test (`e67c4cae`) | committed tree pending; agent: 6 / 6 | pending | n/a | n/a | copy the table into the ledger; six owner questions (Q-R1 … Q-R6) |
 | OWNER-LEGAL-04 | privacy review | HOLD | — | excluded (notice / renewed consent) | — | `OWNER_HOLD` | — | — | — | — | see §1 |
 | OWNER-LEGAL-05 | privacy review | HOLD | — | excluded (long-term sanction review procedure); existing queue kept | — | `OWNER_HOLD` | — | — | — | — | see §1 |
-| AUD-02 | meeting policy | decided / part later | After the chat room opens: no cancel, no leaving the room | implement the lock; no-show compensation LATER | MEET, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| AUD-03 | meeting policy | decided | Dissolve the friend party after end / cancel / no-show closure; eligibility before deduction | implement | MEET | `NOT_STARTED` |  |  |  |  |  |
-| AUD-04 | meeting policy | decided / part later | No-show = no stamp after the deadline or a no-show report; inputs of a procedure | record inputs, close overdue meetings, keep re-application possible; compensation and penalty LATER | MEET | `NOT_STARTED` |  |  |  |  |  |
-| AUD-10 | meeting policy | decided | Separate reporter protection from per-person sanction; refund by actual deduction minus refunds made | implement, verify, deploy | MEET, MONEY | `NOT_STARTED` |  |  |  |  |  |
-| AUD-07 | meeting policy | decided | Either party proposes a schedule change; old schedule holds until accepted | implement | MEET, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| AUD-13 | meeting policy | decided / part later | A joint inquiry-handling page comes later | fix intake reliability and unread counts now; page and assignment policy LATER | RIGHTS | `NOT_STARTED` |  |  |  |  |  |
-| AUD-15 | meeting policy | decided | Test purchases only for server-designated developer / review accounts, on a separate test balance | implement, verify, deploy | MONEY | `NOT_STARTED` |  |  |  |  |  |
-| NEW-12 | ops approval | decided | Check the upload key and access; signed AAB update check on the existing internal test resource | check + allowed preparation; no key reset request beyond earlier approval | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
+| AUD-02 | meeting policy | decided / part later | After the chat room opens: no cancel, no leaving the room | implement the lock; no-show compensation LATER | MEET, CLIENT | server done (`88843221`): no cancel / leave / hide / delete after the room opens (blind, season, team); client in progress | committed tree: exit suites green (blind 6 / 6, season in the sweep) | pending | not deployed | not verified | client, deploy; compensation LATER (§1) |
+| AUD-03 | meeting policy | decided | Dissolve the friend party after end / cancel / no-show closure; eligibility before deduction | implement | MEET | done (`88843221`): party released at end / cancel / no-show closure; eligibility before the deduction | committed tree: party-release suite 7 / 7 (old build 4 / 7) | pending | not deployed | not verified | deploy |
+| AUD-04 | meeting policy | decided / part later | No-show = no stamp after the deadline or a no-show report; inputs of a procedure | record inputs, close overdue meetings, keep re-application possible; compensation and penalty LATER | MEET | done (`88843221`): no-show inputs after the attendance deadline (blind + season), overdue closure `closeOverdueSeasonMeetingAttendance`, re-application possible; no penalty / compensation written | committed tree: no-show suites green (blind 8 / 8) | pending | not deployed | not verified | deploy; meetings older than 72 h (residual, MEET-A report); FND-RETAIN-5 season no-show reports have no closing path |
+| AUD-10 | meeting policy | decided | Separate reporter protection from per-person sanction; refund by actual deduction minus refunds made | implement, verify, deploy | MEET, MONEY | done (`88843221`): a report restricts nobody collectively; refund = actual deduction minus refunds made | committed tree: refund suite 7 / 7 (old 3 / 7), reporter suite 3 / 3 (old 1 / 3) | pending | not deployed | not verified (no real refund made) | deploy |
+| AUD-07 | meeting policy | decided | Either party proposes a schedule change; old schedule holds until accepted | implement | MEET, CLIENT | server done (`88843221`): `proposePromiseScheduleChange` / `respondPromiseScheduleChange`, old schedule holds until accepted; client in progress | committed tree: schedule-change suite green | pending | not deployed | not verified | client, deploy |
+| AUD-13 | meeting policy | decided / part later | A joint inquiry-handling page comes later | fix intake reliability and unread counts now; page and assignment policy LATER | RIGHTS | intake done (`88843221`): de-duplication by `clientRequestId`, own unread count; joint page LATER (§1) | committed tree: support-intake suite green | pending | not deployed | not verified | deploy together with the client (`clientRequestId` is required); operator account type = owner question |
+| AUD-15 | meeting policy | decided | Test purchases only for server-designated developer / review accounts, on a separate test balance | implement, verify, deploy | MONEY | done (`88843221`): server designation list, separate test balance and ledgers, real ledger untouched; runtime refusal of `storekit_local` on a deployed revision | committed tree: settlement suite 36 / 36 (old build 8 / 34), designation tool green | pending | not deployed; designation list empty (owner names accounts) | not verified (store sandbox) | deploy; owner: designate the store-review account before the next submission |
+| NEW-12 | ops approval | decided | Check the upload key and access; signed AAB update check on the existing internal test resource | check + allowed preparation; no key reset request beyond earlier approval | LEAD-OPS | local check done: keystore copies identical, properties complete, alias matches, files ignored by Git | keytool exit 0; fingerprint equals the one Play refused on 2026-08-31 | n/a | n/a | update install NOT verified | external: whether Play activated the upload-key reset is visible only in Play Console (owner) |
 | NEW-11 | ops approval | HOLD | — | excluded (alert owner / channel); user push and reminder tests proceed | — | `OWNER_HOLD` | — | — | — | — | see §1 |
 | RES-19 | ops approval | HOLD | — | excluded (debug registrations); normal App Check verification proceeds | — | `OWNER_HOLD` | — | — | — | — | see §1 |
-| RES-13 | ops approval | decided | Confirm builds and rollback images first; reduce unneeded access; remove only archives not needed for recovery | investigate, then minimal change | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
-| OPS-03 | ops approval | decided | Clean test accounts and their links after confirming test / review use | per §7 with protected sets | LEAD-DATA | `NOT_STARTED` |  |  |  |  |  |
-| NEW-23 | ops approval | decided | Confirm what is left and why; remove only the confirmed part | inventory, then generation-conditioned delete of confirmed objects | LEAD-DATA | `NOT_STARTED` |  |  |  |  |  |
+| RES-13 | ops approval | decided | Confirm builds and rollback images first; reduce unneeded access; remove only archives not needed for recovery | investigate, then minimal change | LEAD-OPS | investigation done (§10): 248 archive versions read, 80 with an environment file before 2026-12-06 (8 live, 72 noncurrent), none after | reference check against the 117 functions: 7 live ones serve a function, 73 unreferenced | n/a | nothing deleted, no IAM change yet | n/a | after this round's deploys: re-run the reference check, delete the unreferenced versions by exact generation; bucket access review; bucket-level access read 2026-12-23: default convenience bindings only, nothing bucket-specific to remove (§10); project-level membership not read (restricted in the session) |
+| OPS-03 | ops approval | decided | Clean test accounts and their links after confirming test / review use | per §7 with protected sets | LEAD-DATA | tool `scripts/ops_cleanup_20261222/test_accounts.mjs` (`b720ed77`) | committed tree: unit 1450 / 1450 incl. 22 of the tools; emulator step in progress | pending | dry run: 43 would be removed, 5 held; after the second hold 34 proceed (§6.3) | pending | apply, re-run, reach scan |
+| NEW-23 | ops approval | decided | Confirm what is left and why; remove only the confirmed part | inventory, then generation-conditioned delete of confirmed objects | LEAD-DATA | tool `orphan_onboarding_photos.mjs` (`b720ed77`), generation precondition on every delete | emulator 12 / 12 on `b720ed77`; against the real service: all 10 deletes accepted with the recorded generation | pending | APPLIED 2026-12-23 06:41 KST: 10 deleted (7.2 MB), failed 0; re-run: nothing to do (§6.5) | verified by the re-run; soft-deleted copies expire 2026-12-30 | LEAD-5 documents of the same owners: observe the daily purge after 2026-12-24 04:30 KST |
 | AUD-19 | ops approval | decided | Check tracking and history; move evidence to restricted storage; untrack | T10 (no history rewrite) | HYGIENE | `NOT_STARTED` |  |  |  |  |  |
 | AUD-20 | ops approval | decided | Remove only confirmed generated files / duplicates | T09 | HYGIENE | `NOT_STARTED` |  |  |  |  |  |
 | AUD-21 | ops approval | decided | Remove only what is proven unused, with tests | T08 | HYGIENE | `NOT_STARTED` |  |  |  |  |  |
@@ -109,31 +114,31 @@ verification · merge · production · real behaviour · residual / next.
 | G4·RES-15 | dev / verify | to do | Stamp and BLE device matrix | needs devices of both platforms | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
 | SETTLEMENT | dev / verify | to do | Purchase → join → cancel → refund end to end | store test environment; no real charge or refund | MONEY, LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
 | iOS·RES-14 | dev / verify | to do | iOS build, backup exclusion, symbol upload | needs macOS / Xcode | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
-| RECS·G8 | dev / verify | to do | Re-verify recommendation and matching with enough candidates | synthetic 100 / 1,000 / 10,000 offline; production audit separately | MATCH | `NOT_STARTED` |  |  |  |  |  |
-| BAMBOO | dev / verify | to do | Hide / restore as the user sees it | T01 + device check | RETAIN, CLIENT | `NOT_STARTED` |  |  |  |  |  |
+| RECS·G8 | dev / verify | to do | Re-verify recommendation and matching with enough candidates | synthetic 100 / 1,000 / 10,000 offline; production audit separately | MATCH | synthetic scale suite (`e67c4cae`): real svd / knn / rrf / daily code on an in-memory store; operations accounts no longer get a feed (bug found at 100 users) | agent: 100 and 1,000 users × 3 zone mixes, 10,000 × 1: 0 hard-rule violations; CLIP source and the 3:3 pipeline NOT run | pending | job image not rebuilt | production audit not done | rebuild the recommender image (billable: report cost first); FND-MATCH-4 / -5 |
+| BAMBOO | dev / verify | to do | Hide / restore as the user sees it | T01 + device check | RETAIN, CLIENT | `OK_ALREADY` for stored values — a bulk hide writes two flags and nothing that names the author; test added (`e67c4cae`) | agent: emulator 4 / 4 | pending | n/a (test only) | live client listener not verified | device check; owner: is simultaneous disappearance accepted? |
 | PUSH·CHAT | dev / verify | to do | Real delivery and multi-device chat sync | needs devices | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
-| LEGACY-MEETING-CODE | dev / verify | to do | Remove the old acceptance clean-up code | T03 → data delete → T04 | MEET, LEAD-DATA | `NOT_STARTED` |  |  |  |  |  |
-| OPS-DATA | dev / verify | to do | Follow-up of the periodic destruction | 14 teams due date, recurrence checks | LEAD-DATA | `NOT_STARTED` |  |  |  |  |  |
+| LEGACY-MEETING-CODE | dev / verify | to do | Remove the old acceptance clean-up code | T03 → data delete → T04 | MEET, LEAD-DATA | T03 done (`88843221`); data delete done (§6.2); T04 removal in progress (HYGIENE) | T03: FSM suite 77 / 77 (old 73 / 77) | pending | test meeting deleted 2026-12-23 | count after the delete: no legacy document | T04 verification, deploy |
+| OPS-DATA | dev / verify | to do | Follow-up of the periodic destruction | 14 teams due date, recurrence checks | LEAD-DATA | read-only follow-up tool `followup_checks.mjs` (`b720ed77`) | emulator 1 / 1 (in the step) | pending | not run yet | the 14 emptied teams cannot be observed before 2027-01-13 04:30 KST | run the read-only check; observe on 2027-01-13 |
 | DEPLOY-RECOVERY | dev / verify | to do | Rollback targets and environment residue | with RES-13, T13 | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
-| TEST-HARDENING | dev / verify | to do | Dedicated regression tests and the Rules warning | T11, T12, T14 | MEET, CLIENT, HYGIENE | `NOT_STARTED` |  |  |  |  |  |
+| TEST-HARDENING | dev / verify | to do | Dedicated regression tests and the Rules warning | T11, T12, T14 | MEET, CLIENT, HYGIENE | FND-BLINDX-2 test and Rules warning fixed (`88843221`); skip inventory pinned (`e67c4cae`); FND-C3-2 test = CLIENT; ids without text = HYGIENE | committed tree: transaction-read suite 4 / 4 (old 1 / 4) | pending | n/a | n/a | CLIENT, HYGIENE |
 | RELEASE-CHECK | dev / verify | to do | Review accounts and the real build candidates | what can be checked without a store submission | LEAD-OPS | `NOT_STARTED` |  |  |  |  |  |
 
 ## 4. Technical tasks (14 rows)
 
 | ID | Task | Package | Implementation | Verification | Merge | Production | Residual / next |
 |---|---|---|---|---|---|---|---|
-| T01 | Bamboo bulk hide and author inference | RETAIN, CLIENT | `NOT_STARTED` |  |  |  |  |
-| T02 | No device-clock dependency | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |
-| T03 | Legacy meeting zone check | MEET | `NOT_STARTED` |  |  |  |  |
-| T04 | Legacy removal after the meeting clean-up | MEET, LEAD-DATA | `NOT_STARTED` |  |  |  |  |
-| T05 | Inquiry de-duplication | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |
-| T06 | Own-inquiry unread count | RIGHTS | `NOT_STARTED` |  |  |  |  |
+| T01 | Bamboo bulk hide and author inference | RETAIN, CLIENT | `OK_ALREADY`, test added (`e67c4cae`) | agent: emulator 4 / 4; committed tree pending | pending | n/a | client part (CLIENT) |
+| T02 | No device-clock dependency | RIGHTS, CLIENT | server done (`88843221`); client in progress | committed tree: account-state suite green | pending | not deployed | CLIENT |
+| T03 | Legacy meeting zone check | MEET | done (`88843221`) | FSM suite 77 / 77 (old build 73 / 77) | pending | not deployed (code is removed by T04) | superseded by T04 |
+| T04 | Legacy removal after the meeting clean-up | MEET, LEAD-DATA | precondition met 2026-12-23 (§6.2); removal in progress (HYGIENE) | pending | pending | pending | verify, deploy the changed schedulers |
+| T05 | Inquiry de-duplication | RIGHTS, CLIENT | done (`88843221`): `clientRequestId` de-duplication; client in progress | committed tree: suite green | pending | not deployed | deploy with the client |
+| T06 | Own-inquiry unread count | RIGHTS | done (`88843221`) | committed tree: suite green | pending | not deployed | deploy |
 | T07 | Permission texts vs behaviour | CLIENT | `NOT_STARTED` |  |  |  |  |
 | T08 | AUD-21 unused code | HYGIENE | `NOT_STARTED` |  |  |  |  |
 | T09 | AUD-20 temporary / duplicate files | HYGIENE | `NOT_STARTED` |  |  |  |  |
 | T10 | AUD-19 personal data in Git history (review only) | HYGIENE | `NOT_STARTED` |  |  |  |  |
-| T11 | Dedicated regression tests (FND-C3-2, FND-BLINDX-2, Rules warning) | CLIENT, MEET, RIGHTS | `NOT_STARTED` |  |  |  |  |
-| T12 | 17 skipped Python tests | MATCH | `NOT_STARTED` |  |  |  |  |
+| T11 | Dedicated regression tests (FND-C3-2, FND-BLINDX-2, Rules warning) | CLIENT, MEET, RIGHTS | FND-BLINDX-2 test + Rules warning done (`88843221`); FND-C3-2 = CLIENT | 4 / 4; Rules suite without the warning | pending | n/a | CLIENT |
+| T12 | 17 skipped Python tests | MATCH | classified one by one (`e67c4cae`): 16 run on CI Linux (platform condition), 1 depends on a removed file and has a running equivalent; inventory test pins every skip | agent: 3 / 3; CI run of `a0589207`: 2249 passed, 2 skipped | pending | n/a | none |
 | T13 | Environment check of new / changed functions | LEAD-OPS | `NOT_STARTED` |  |  |  |  |
 | T14 | 11 audit ids without a description | HYGIENE | `NOT_STARTED` |  |  |  |  |
 
@@ -219,6 +224,47 @@ delete their source photographs in the production bucket; the local evaluation c
 server-side consent record. That is a new decision: the five are skipped (listed as protected in the local work file,
 the listed count stays 48) until the owner answers. The other 43 proceed.
 
+<!-- edit-20261223c -->
+Second cross-check, same method: 9 more of the 48 targets (staging-domain Auth records) are named in the consent map
+of the small calibration set kept in the main checkout. Same reasoning, same treatment: held. **Held in total: 14**
+(5 + 9); the listed count stays 48, the protected list of the work file is 34 (20 + 14). The remaining 34 proceeded.
+None of the three administrator collections names a target (all three are empty).
+
+### 6.4 Test accounts (OWNER-Q-07, OWNER-Q-11) — applied 2026-12-23 06:39–06:45 KST (2026-12-22T21:39Z–21:45Z)
+
+Tool `scripts/ops_cleanup_20261222/test_accounts.mjs` at `b720ed77` (suite 12 / 12 on that commit); every target goes
+through the account-deletion pipeline with the request id of the daily purge.
+
+| Step | Observed |
+|---|---|
+| Dry run (inventory instant 2026-12-22 16:40 KST) | listed 48; would delete 34; skipped 14 (`LIST_PROTECTED`); failed 0. Planned: Auth 34 (29 records + 5 fixtures without one), Storage operations 250, candidates cleaned 188, avatar jobs cancelled 6, 1 room of two targets, 9,436 documents of the targets' own recommendation lists |
+| Apply (`--expect 48`) | deleted 34, skipped 14, failed 0, exit 0 |
+| Dry run again | `nothing_to_do`: already complete 34, skipped 14 |
+| Files no document referenced | 24 objects left under the deleted accounts' own prefixes: all approved-avatar images of 2026-05, 20 owners, 29.1 MB. They belong to the deleted accounts → removed with the tool's sweep option: dry run 24, apply 24 deleted with generation preconditions, failed 0; dry run again 0 |
+| Invariance (read-only) | Auth 61 → 32 (= 61 − 29); `users` 23 → 18 (= 23 − 5 fixtures). Of the 39 inventory ids that were not targets or were held: Auth lost 0, document lost 0. The 14 held accounts all exist. No id outside the inventory appeared. `blindMeetings` 1, applications 2, questionnaires 4 unchanged |
+
+Left on purpose (what every withdrawal leaves): emptied private-media and candidate documents, `avatarJobs` with their
+cost ledger (89 documents in the collection), clean-up request and audit record per account. No backup copy was made.
+
+### 6.5 Ownerless onboarding photographs (NEW-23) — applied 2026-12-23 06:41 KST (2026-12-22T21:41Z)
+
+| Step | Observed |
+|---|---|
+| Dry run | would delete 10 (3 owners, 7,180,154 bytes), skipped 0 |
+| Apply (`--expect 10`) | deleted 10, 7,180,154 bytes, failed 0, exit 0. First deletes with an object-generation precondition against the real service (the emulator does not enforce it): all 10 accepted with the generation recorded in the inventory |
+| Dry run again | `nothing_to_do`, already gone 10 |
+
+The bucket keeps deleted objects restorable for 7 days (soft delete); after 2026-12-30 they are gone. The documents
+of the same three owners (LEAD-5) were not touched; they go through the deletion pipeline, not by hand.
+
+### 6.6 Dispatch-log expiry (OWNER-Q-09, AUD-25) — TTL policy requested 2026-12-23 06:43 KST (2026-12-22T21:43Z)
+
+Before: no TTL policy on any collection group of the project. Requested: TTL on `notificationDispatchLog.expireAt`
+(state `CREATING` right after the request). The three facts stay separate: (1) the field is written by the current
+code — true; (2) a policy is active — requested, to be re-read until `ACTIVE`; (3) deletion observed — not yet;
+records written before the field existed need the back-fill tool (dry run → apply with the printed count), then an
+observation 24–72 hours later.
+
 ## 7. Deploy log
 
 (filled per batch)
@@ -231,10 +277,11 @@ the listed count stays 48) until the owner answers. The other 43 proceed.
 
 | Field | Value |
 |---|---|
-| Branch / last verified commit | `release/readiness-execution-20261222` / `88843221` verified (two emulator suites fixed afterwards in `fbd96695`); `b720ed77` verification in progress |
-| Running | rights, meeta, money resumed 2026-12-23 after the outage; meetb finished (uncommitted, lead verification pending). Progress files under the work-tree tool directory `exec22/<tag>/` |
-| Production writes of this round | 1: test meeting of 2026-08-31 deleted on 2026-12-23 06:24 KST (§6.2). Do not re-run the apply; the dry run is harmless |
-| Next | read the three final reports, integrate and re-verify, commit per unit; then DATA, MATCH, RETAIN, CLIENT, HYGIENE |
+| Branch / last verified commit | `release/readiness-execution-20261222`; `b720ed77` verified (targeted); `e67c4cae` + `be807c78` full verification in progress |
+| Running | client package (all Flutter files) and hygiene package (legacy meeting code removal first); progress files under the work-tree tool directory `exec22/<tag>/` |
+| Production writes of this round | 5, all on 2026-12-23 KST: test meeting (§6.2), 34 test accounts (§6.4), 10 photographs (§6.5), 24 avatar files of deleted accounts (§6.4), TTL policy request (§6.6). None is to be applied again; every dry run is harmless |
+| Not deployed | no function, no Rules release, no Hosting release of this round yet |
+| Next | finish verification of wave 2; integrate client and hygiene; PR → CI → merge; guarded deploy of changed functions; Rules; back-fill of dispatch-log expiry; archive clean-up of RES-13 after the deploys |
 
 ## 10. Deploy recovery facts (read-only, 2026-12-22)
 
@@ -247,3 +294,8 @@ the listed count stays 48) until the owner answers. The other 43 proceed.
   commit (`7e951578` for the functions of round 10). The serving revisions keep running on Cloud Run's own copy.
 - Function source bucket: 118 live archives (650 MB), versioned, lifecycle keeps 3 newer versions; upload bucket empty
   (1-day rule). Content check for environment files: see RES-13 row.
+- RES-13, bucket-level access of the two function source buckets (read-only, 2026-12-23): only the default
+  convenience bindings (project owners and editors as bucket / object owner, project viewers as reader), uniform
+  bucket-level access on, public access prevention inherited, soft delete 7 days. There is no bucket-specific grant
+  to remove. Who holds the project-level roles was not read in this round (identity-and-access commands are restricted
+  in the session); no IAM change was made.
