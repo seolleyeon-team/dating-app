@@ -80,7 +80,8 @@ const EVIDENCE_REQUIRED = { code: "failed-precondition", reason: "proximity_evid
 
 async function seedUsers(uids: string[]) {
   await Promise.all(uids.map((uid) =>
-    db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production" })));
+    // OWNER-Q-07: an account in good standing has the server-written verified school mailbox.
+    db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production", isStudentVerified: true, studentEmail: `${uid}@yonsei.ac.kr` })));
 }
 
 async function seedPromiseIn(roomId: string, by: string, to: string, startOffsetMs = 2 * MINUTE, status = "confirmed") {

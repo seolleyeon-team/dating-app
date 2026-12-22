@@ -116,7 +116,8 @@ async function seedPromise(params: {
   const room = db.collection("chat_rooms").doc(roomId);
   // NEW-24: the callable reads the caller's account state on every call.
   await Promise.all(
-    [A, B, OUTSIDER].map((uid) => db.collection("users").doc(uid).set({ status: "active", isActive: true })),
+    // OWNER-Q-07: an account in good standing has the server-written verified school mailbox.
+    [A, B, OUTSIDER].map((uid) => db.collection("users").doc(uid).set({ status: "active", isActive: true, isStudentVerified: true, studentEmail: `${uid}@yonsei.ac.kr` })),
   );
   await room.set({
     roomId,
@@ -296,7 +297,7 @@ test("NEW-24: a suspended, banned or withdrawn participant cannot stamp, even in
   assert.equal(((await p.ref.get()).data() ?? {}).safetyStamp, undefined, "a refused stamp wrote nothing");
 
   // The state is read per call: restoring the account restores the callable.
-  await db.collection("users").doc(A).set({ status: "active", isActive: true });
+  await db.collection("users").doc(A).set({ status: "active", isActive: true, isStudentVerified: true, studentEmail: `${A}@yonsei.ac.kr` });
   assert.equal((await stamp(A, { roomId: p.roomId, promiseId: p.promiseId, phase: "meetup" })).ok, true);
 
   await db.collection("users").doc(B).delete();
@@ -338,7 +339,7 @@ async function seedSeasonPending(params: {
   const left = [fresh("sl"), fresh("sl"), fresh("sl")];
   const right = [fresh("sr"), fresh("sr"), fresh("sr")];
   const all = [...left, ...right].sort();
-  await Promise.all([...all, OUTSIDER].map((uid) => db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production" })));
+  await Promise.all([...all, OUTSIDER].map((uid) => db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production", isStudentVerified: true, studentEmail: `${uid}@yonsei.ac.kr` })));
   await db.collection("eventThreeVsThreeMatches").doc(matchId).set({
     leftMemberUids: left, rightMemberUids: right, participantUids: all,
     eventType: "season_meeting", seasonPhase: "matched", chatRoomId: roomId, status: "active",
