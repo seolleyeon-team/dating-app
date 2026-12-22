@@ -3,6 +3,7 @@
 // no friend uid and no copy of a previous list, and lists only the block
 // edges the server marks visible to their owner.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -61,6 +62,189 @@ void main() {
         expect(servedCandidatesChanged(const [], const []), isFalse);
       },
     );
+  });
+
+  group('the served document is followed', () {
+    late Map<String, StreamController<List<String>>> documents;
+    late List<String> opened;
+    late int reloads;
+    late int errors;
+    late ServedFeedFollower follower;
+
+    setUp(() {
+      documents = <String, StreamController<List<String>>>{};
+      opened = <String>[];
+      reloads = 0;
+      errors = 0;
+      follower = ServedFeedFollower(
+        watch: ({required uid, required dateKey, required source}) {
+          final path = '$uid/$dateKey/$source';
+          opened.add(path);
+          return (documents[path] = StreamController<List<String>>()).stream;
+        },
+        onCandidatesChanged: () => reloads += 1,
+        onError: () => errors += 1,
+      );
+      addTearDown(() async {
+        follower.dispose();
+        for (final controller in documents.values) {
+          await controller.close();
+        }
+      });
+    });
+
+    Future<void> flush() => Future<void>.delayed(Duration.zero);
+
+    test('a candidate excluded by the server while the screen is open '
+        'leaves the screen: the cards are cleared and the feed is read '
+        'again, once', () async {
+      // The screen as wired: `onCandidatesChanged` clears the cards and
+      // reloads; the reload follows the document again with what it read.
+      var shown = <String>['friend', 'b', 'c'];
+      var server = <String>['friend', 'b', 'c'];
+      late ServedFeedFollower screen;
+      final docs = <StreamController<List<String>>>[];
+      void load() {
+        shown = List<String>.of(server);
+        screen.follow(
+          uid: 'viewer',
+          dateKey: '20261223',
+          source: 'rrf',
+          loaded: List<String>.of(server),
+        );
+      }
+
+      var loads = 0;
+      screen = ServedFeedFollower(
+        watch: ({required uid, required dateKey, required source}) {
+          docs.add(StreamController<List<String>>());
+          return docs.last.stream;
+        },
+        onCandidatesChanged: () {
+          shown = <String>[];
+          loads += 1;
+          load();
+        },
+        onError: () => shown = <String>[],
+      );
+      addTearDown(() async {
+        screen.dispose();
+        for (final doc in docs) {
+          await doc.close();
+        }
+      });
+
+      load();
+      // The listener's first snapshot is what was just loaded: no reload.
+      docs.last.add(['friend', 'b', 'c']);
+      await flush();
+      expect(loads, 0);
+      expect(shown, ['friend', 'b', 'c']);
+
+      // The server excludes the friend and rewrites the document.
+      server = ['b', 'c'];
+      docs.last.add(['b', 'c']);
+      await flush();
+      expect(loads, 1);
+      expect(shown, ['b', 'c'], reason: 'shorter, not back-filled');
+      expect(shown, isNot(contains('friend')));
+
+      // The new listener reports the same document: nothing loops.
+      docs.last.add(['b', 'c']);
+      await flush();
+      expect(loads, 1);
+      // The first document is no longer listened to.
+      expect(docs.first.hasListener, isFalse);
+      expect(docs, hasLength(2));
+    });
+
+    test('the same candidates change nothing; a removed, added or reordered '
+        'candidate asks for a reload', () async {
+      follower.follow(
+        uid: 'viewer',
+        dateKey: '20261223',
+        source: 'rrf',
+        loaded: const ['a', 'b', 'c'],
+      );
+      expect(opened, ['viewer/20261223/rrf']);
+      final doc = documents['viewer/20261223/rrf']!;
+
+      doc.add(['a', 'b', 'c']);
+      await flush();
+      expect(reloads, 0);
+      doc.add(['a', 'c']);
+      await flush();
+      expect(reloads, 1);
+      doc.add(['a', 'c', 'b']);
+      await flush();
+      expect(reloads, 2);
+      doc.add(<String>[]);
+      await flush();
+      expect(reloads, 3);
+      expect(errors, 0);
+    });
+
+    test('following another feed ends the previous listener; dispose ends '
+        'the last one', () async {
+      follower.follow(
+        uid: 'viewer',
+        dateKey: '20261222',
+        source: 'rrf',
+        loaded: const ['a'],
+      );
+      follower.follow(
+        uid: 'viewer',
+        dateKey: '20261223',
+        source: 'rrf',
+        loaded: const ['a'],
+      );
+      expect(documents['viewer/20261222/rrf']!.hasListener, isFalse);
+      expect(documents['viewer/20261223/rrf']!.hasListener, isTrue);
+      expect(follower.isFollowing, isTrue);
+
+      follower.dispose();
+      expect(documents['viewer/20261223/rrf']!.hasListener, isFalse);
+      expect(follower.isFollowing, isFalse);
+    });
+
+    test('a feed that was not built from a served document is not followed '
+        '(and ends an earlier listener)', () async {
+      follower.follow(
+        uid: 'viewer',
+        dateKey: '20261223',
+        source: 'rrf',
+        loaded: const ['a'],
+      );
+      for (final (dateKey, source, loaded)
+          in <(String?, String?, List<String>?)>[
+            (null, 'rrf', const ['a']),
+            ('20261223', null, const ['a']),
+            ('20261223', 'play_review', null),
+          ]) {
+        follower.follow(
+          uid: 'viewer',
+          dateKey: dateKey,
+          source: source,
+          loaded: loaded,
+        );
+        expect(follower.isFollowing, isFalse);
+      }
+      expect(opened, ['viewer/20261223/rrf']);
+      expect(documents['viewer/20261223/rrf']!.hasListener, isFalse);
+    });
+
+    test('a listener error empties the surface; it is not a reload', () async {
+      follower.follow(
+        uid: 'viewer',
+        dateKey: '20261223',
+        source: 'rrf',
+        loaded: const ['a'],
+      );
+      documents['viewer/20261223/rrf']!.addError(StateError('permission'));
+      await flush();
+      expect(errors, 1);
+      expect(reloads, 0);
+    });
   });
 
   group('a shorter list is rendered as it is', () {
@@ -124,7 +308,18 @@ void main() {
         screen.indexOf('void _watchServedFeed('),
         screen.indexOf('void _invalidateRecommendations()'),
       );
-      expect(watch, contains('_invalidateAndReloadRecommendations()'));
+      // CHANGED (review, served-feed seam). Before: the screen's own stream
+      // listener called `_invalidateAndReloadRecommendations()`. The
+      // listener is `ServedFeedFollower` now (driven by the tests of the
+      // group "the served document is followed" below); the screen gives
+      // it the same reload and the same error handling.
+      expect(
+        watch,
+        contains('onCandidatesChanged: _invalidateAndReloadRecommendations'),
+      );
+      expect(watch, contains('onError: _invalidateRecommendations'));
+      expect(watch, contains('loaded: feed.servedCandidateUids'));
+      expect(screen, contains('_servedFeed?.dispose();'));
       final invalidate = screen.substring(
         screen.indexOf('void _invalidateAndReloadRecommendations()'),
         screen.indexOf('void _watchRecommendationPrivacy('),

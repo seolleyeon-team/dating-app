@@ -473,30 +473,163 @@ void main() {
       expect(calls.sentTickets, List.filled(3, consentChangeTicket));
     });
 
-    test('the inquiry may be re-sent with the SAME id (lost answer); another '
-        'inquiry is refused on the device', () async {
+    // REPLACED (review F1 / F3). Before: "the inquiry may be re-sent with the
+    // SAME id (lost answer); another inquiry is refused on the device" — the
+    // gateway recorded the id BEFORE the call, kept the ticket after a
+    // receipt and refused every other id locally (`ticketInvalid`, 2
+    // requests). That made an unspent ticket useless after a network failure
+    // and kept the row after a receipt. Now: the device never decides that a
+    // ticket is spent while it is in hand; a receipt ends the ticket.
+    Future<PrivacyInquiryReceipt> sendInquiry(
+      String id, {
+      String content = '열람을 요청합니다.',
+    }) => gateway.submitPrivacyInquiry(
+      clientRequestId: id,
+      category: PrivacyInquiryCategory.access,
+      content: content,
+    );
+
+    List<Object?> sentRequestIds() => [
+      for (final request in calls.requests) request.payload['clientRequestId'],
+    ];
+
+    test('a lost answer: the identical inquiry is re-sent with the SAME id '
+        'and gets its receipt; the receipt ends the ticket', () async {
       calls.answers.addAll([
-        <String, Object?>{'receiptNumber': 'PR-7', 'duplicate': false},
+        StateError('timeout'),
         <String, Object?>{'receiptNumber': 'PR-7', 'duplicate': true},
       ]);
-      Future<PrivacyInquiryReceipt> send(String id) =>
-          gateway.submitPrivacyInquiry(
-            clientRequestId: id,
-            category: PrivacyInquiryCategory.access,
-            content: '열람을 요청합니다.',
-          );
-
-      final first = await send('inquiry-id-0123456789');
-      final again = await send('inquiry-id-0123456789');
-      expect(first.receiptNumber, again.receiptNumber);
-      expect(again.duplicate, isTrue);
 
       expect(
-        await failureOf(() => send('another-id-0123456789')),
+        await failureOf(() => sendInquiry('inquiry-id-0123456789')),
+        RightsFailure.retryLater,
+      );
+      expect(gateway.canSendPrivacyInquiry, isTrue);
+      final receipt = await sendInquiry('inquiry-id-0123456789');
+      expect(receipt.receiptNumber, 'PR-7');
+      expect(sentRequestIds(), [
+        'inquiry-id-0123456789',
+        'inquiry-id-0123456789',
+      ]);
+
+      // F3: a receipt was given — the ticket is over and the row goes.
+      expect(gateway.canSendPrivacyInquiry, isFalse);
+      expect(
+        await failureOf(() => sendInquiry('another-id-0123456789')),
+        RightsFailure.ticketInvalid,
+      );
+      expect(calls.requests, hasLength(2), reason: 'no ticket in hand');
+    });
+
+    test('F1: a network failure, then a CHANGED text — the server IS asked '
+        'again, with the new id', () async {
+      calls.answers.addAll([
+        StateError('offline'),
+        <String, Object?>{'receiptNumber': 'PR-8', 'duplicate': false},
+      ]);
+
+      expect(
+        await failureOf(() => sendInquiry('first-id-0123456789ab')),
+        RightsFailure.retryLater,
+      );
+      final receipt = await sendInquiry(
+        'second-id-0123456789a',
+        content: '열람을 요청합니다. 사본도 부탁드립니다.',
+      );
+      expect(receipt.receiptNumber, 'PR-8');
+      expect(sentRequestIds(), [
+        'first-id-0123456789ab',
+        'second-id-0123456789a',
+      ]);
+      expect(calls.sentTickets, List.filled(2, privacyInquiryTicket));
+    });
+
+    test('F1: an input refusal does not spend the ticket — the corrected '
+        'inquiry goes out with its own id', () async {
+      calls.answers.addAll([
+        rightsError('invalid-argument', 'privacy_inquiry_invalid'),
+        <String, Object?>{'receiptNumber': 'PR-9', 'duplicate': false},
+      ]);
+
+      expect(
+        await failureOf(() => sendInquiry('first-id-0123456789ab')),
+        RightsFailure.invalidInput,
+      );
+      expect(gateway.canSendPrivacyInquiry, isTrue);
+      await sendInquiry('second-id-0123456789a', content: '고친 내용입니다.');
+      expect(sentRequestIds(), [
+        'first-id-0123456789ab',
+        'second-id-0123456789a',
+      ]);
+    });
+
+    test('F1: a re-opened form (new id, SAME text) after a lost answer still '
+        'sends the first id, so the server answers the same receipt', () async {
+      calls.answers.addAll([
+        StateError('timeout'),
+        <String, Object?>{'receiptNumber': 'PR-7', 'duplicate': true},
+      ]);
+
+      expect(
+        await failureOf(() => sendInquiry('first-id-0123456789ab')),
+        RightsFailure.retryLater,
+      );
+      final receipt = await sendInquiry('reopened-id-0123456789');
+      expect(receipt.duplicate, isTrue);
+      expect(sentRequestIds(), [
+        'first-id-0123456789ab',
+        'first-id-0123456789ab',
+      ]);
+    });
+
+    test('F1: the server\'s rights_ticket_invalid still ends the inquiry '
+        'ticket', () async {
+      calls.answers.addAll([
+        StateError('timeout'),
+        rightsError('permission-denied', 'rights_ticket_invalid'),
+      ]);
+
+      expect(
+        await failureOf(() => sendInquiry('first-id-0123456789ab')),
+        RightsFailure.retryLater,
+      );
+      // The first request did reach the server: it bound the ticket, and
+      // the changed inquiry is refused BY THE SERVER.
+      expect(
+        await failureOf(
+          () => sendInquiry('second-id-0123456789a', content: '다른 문의입니다.'),
+        ),
+        RightsFailure.ticketInvalid,
+      );
+      expect(calls.requests, hasLength(2));
+      expect(gateway.canSendPrivacyInquiry, isFalse);
+      expect(
+        await failureOf(() => sendInquiry('third-id-0123456789ab')),
         RightsFailure.ticketInvalid,
       );
       expect(calls.requests, hasLength(2));
     });
+
+    test(
+      'an answer that is not a receipt keeps the ticket and the id',
+      () async {
+        calls.answers.addAll([
+          <String, Object?>{'unexpected': true},
+          <String, Object?>{'receiptNumber': 'PR-7', 'duplicate': true},
+        ]);
+
+        expect(
+          await failureOf(() => sendInquiry('first-id-0123456789ab')),
+          RightsFailure.retryLater,
+        );
+        expect(gateway.canSendPrivacyInquiry, isTrue);
+        await sendInquiry('reopened-id-0123456789');
+        expect(sentRequestIds(), [
+          'first-id-0123456789ab',
+          'first-id-0123456789ab',
+        ]);
+      },
+    );
 
     test('the withdrawal re-sends the same id after a lost answer and needs '
         'the "deleted" answer', () async {
@@ -529,6 +662,88 @@ void main() {
         RightsFailure.ticketInvalid,
       );
       expect(calls.requests, hasLength(3));
+    });
+
+    test('F1 / F3: a withdrawal that failed offline is asked again from a '
+        're-opened screen (new id from the screen) with the FIRST id — the '
+        'server is asked, nothing is refused on the device', () async {
+      calls.answers.addAll([
+        StateError('offline'),
+        <String, Object?>{'status': 'deleted', 'repeated': false},
+      ]);
+
+      expect(
+        await failureOf(
+          () =>
+              gateway.withdrawAccount(clientRequestId: 'first-id-0123456789ab'),
+        ),
+        RightsFailure.retryLater,
+      );
+      expect(gateway.canWithdrawAccount, isTrue);
+      await gateway.withdrawAccount(clientRequestId: 'reopened-id-0123456789');
+      expect(sentRequestIds(), [
+        'first-id-0123456789ab',
+        'first-id-0123456789ab',
+      ]);
+      expect(calls.sentTickets, List.filled(2, withdrawalTicket));
+      expect(gateway.canWithdrawAccount, isFalse);
+      expect(gateway.canSendPrivacyInquiry, isFalse, reason: 'all dropped');
+    });
+
+    test('F3: a withdrawal whose answer was lost — the re-entry gets the '
+        'server\'s "repeated" answer for the SAME id', () async {
+      calls.answers.addAll([
+        StateError('timeout'),
+        <String, Object?>{'status': 'deleted', 'repeated': true},
+      ]);
+
+      expect(
+        await failureOf(
+          () =>
+              gateway.withdrawAccount(clientRequestId: 'first-id-0123456789ab'),
+        ),
+        RightsFailure.retryLater,
+      );
+      await gateway.withdrawAccount(clientRequestId: 'second-id-0123456789a');
+      expect(sentRequestIds().toSet(), {'first-id-0123456789ab'});
+      expect(gateway.canWithdrawAccount, isFalse);
+    });
+
+    test('a withdrawal refused for its input may use a new id; the server\'s '
+        'rights_ticket_invalid ends the ticket', () async {
+      calls.answers.addAll([
+        rightsError('invalid-argument', 'client_request_id_invalid'),
+        rightsError('permission-denied', 'rights_ticket_invalid'),
+      ]);
+
+      expect(
+        await failureOf(
+          () =>
+              gateway.withdrawAccount(clientRequestId: 'first-id-0123456789ab'),
+        ),
+        RightsFailure.invalidInput,
+      );
+      expect(gateway.canWithdrawAccount, isTrue);
+      expect(
+        await failureOf(
+          () =>
+              gateway.withdrawAccount(clientRequestId: 'second-id-0123456789a'),
+        ),
+        RightsFailure.ticketInvalid,
+      );
+      expect(sentRequestIds(), [
+        'first-id-0123456789ab',
+        'second-id-0123456789a',
+      ]);
+      expect(gateway.canWithdrawAccount, isFalse);
+      expect(
+        await failureOf(
+          () =>
+              gateway.withdrawAccount(clientRequestId: 'third-id-0123456789ab'),
+        ),
+        RightsFailure.ticketInvalid,
+      );
+      expect(calls.requests, hasLength(2));
     });
 
     test('an expired set sends nothing', () async {

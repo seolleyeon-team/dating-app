@@ -88,9 +88,25 @@ class SupportDraftStore {
   // A UUID (36 characters of [0-9a-f-]) fits the server's pattern.
   static String _uuid() => const Uuid().v4();
 
-  String get _key => 'support_draft_v1_${kind.storageName}';
+  static String _keyOf(SupportDraftKind kind) =>
+      'support_draft_v1_${kind.storageName}';
+
+  String get _key => _keyOf(kind);
 
   ProtectedLocalStore get _protected => ProtectedLocalStore.instance;
+
+  /// Removes the stored draft of every form, whoever wrote it. Called when
+  /// the session of this device ends (sign-out, account withdrawal): the
+  /// text and the uid it is bound to must not stay behind.
+  static Future<void> clearAllDrafts() async {
+    for (final kind in SupportDraftKind.values) {
+      try {
+        await ProtectedLocalStore.instance.delete(_keyOf(kind));
+      } catch (_) {
+        // The other draft is still removed.
+      }
+    }
+  }
 
   /// The draft whose submission was not confirmed yet, or null.
   Future<SupportDraft?> load() async {

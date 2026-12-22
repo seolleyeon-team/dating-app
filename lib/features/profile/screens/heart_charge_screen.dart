@@ -113,6 +113,12 @@ class _HeartChargeScreenState extends State<HeartChargeScreen> {
                   ),
                   isError: false,
                 )
+              else if (_iapService.lastPurchaseWasReplay)
+                // A replay added nothing: never "hearts were charged".
+                const _PurchaseNotice(
+                  message: replayedPurchaseNoticeText,
+                  isError: false,
+                )
               else if (_iapService.lastSuccessProductId != null)
                 const _PurchaseNotice(
                   message: '하트가 성공적으로 충전됐어요.',

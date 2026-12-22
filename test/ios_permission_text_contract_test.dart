@@ -22,7 +22,18 @@ Iterable<File> _dartFiles() => Directory('lib')
 void main() {
   final plist = File('ios/Runner/Info.plist').readAsStringSync();
 
-  test('contacts: hashed on the device, not "encrypted"; hashes are sent', () {
+  // CHANGED (review F6). Before: 'contacts: hashed on the device, not
+  // "encrypted"; hashes are sent' pinned 해시 / 전화번호만 / 전송 and forbade
+  // 암호화 — and let "a hash that cannot be reversed is sent and stored"
+  // through. That was inaccurate twice: the value sent is an unsalted
+  // SHA-256 of the normalised number (enumerable; the server calls it "NOT
+  // protection"), and the server never stores the value it receives, only
+  // an id made again with a server-side key. The earlier assertions stay;
+  // the two inaccurate claims are now forbidden and the server-side
+  // conversion is pinned.
+  test('contacts: only phone numbers, converted on the device before '
+      'sending; the server stores a value converted again with its own '
+      'key; no claim of irreversibility or encryption', () {
     final text = _usage(plist, 'NSContactsUsageDescription');
     // lib/utils/phone_hash_utils.dart: SHA-256 of the normalised number;
     // lib/services/contact_block_service.dart sends `contactHashes` only.
@@ -30,12 +41,28 @@ void main() {
     expect(text, contains('전화번호만'));
     expect(text, contains('전송'));
     expect(text, isNot(contains('암호화')));
+    // Not a protection claim: nothing says the value cannot be reversed.
+    expect(text, isNot(contains('되돌릴 수 없')));
+    expect(text, isNot(contains('복원할 수 없')));
+    // What the server keeps is not the value that was sent.
+    expect(text, contains('그대로 저장하지 않'));
+    expect(text, contains('서버 전용 키'));
+    expect(text, contains('한 번 더 변환'));
+    // Names and other contact fields are not sent.
+    expect(text, contains('이름 등 다른 연락처 정보는 전송하지 않'));
 
     final service = File(
       'lib/services/contact_block_service.dart',
     ).readAsStringSync();
     expect(service, contains('properties: {ContactProperty.phone}'));
     expect(service, contains("{'contactHashes': hashes}"));
+    // The code facts behind the two server statements.
+    final hashUtils = File(
+      'lib/utils/phone_hash_utils.dart',
+    ).readAsStringSync();
+    expect(hashUtils, contains('sha256'));
+    final server = File('functions/src/contactBlocks.ts').readAsStringSync();
+    expect(server, contains('phoneHashKeyring'));
   });
 
   test('Bluetooth: the device scans AND advertises for the safety stamp', () {

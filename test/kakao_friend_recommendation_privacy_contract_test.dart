@@ -100,7 +100,15 @@ void main() {
       'lib/features/matching/screens/mystery_card_screen.dart',
     );
     expect(screen, contains('_watchServedFeed(userId, feedResult)'));
-    expect(screen, contains('servedCandidatesChanged(loaded, served)'));
+    // CHANGED (review, served-feed seam). Before: the comparison
+    // `servedCandidatesChanged(loaded, served)` was asserted to be in the
+    // screen. It moved, unchanged, into `ServedFeedFollower` (so that the
+    // wiring can be driven by a test: test/recommendation_served_feed_test
+    // .dart "a candidate excluded by the server while the screen is open
+    // leaves the screen"); the screen hands it its own reload.
+    expect(watcher, contains('servedCandidatesChanged(loaded, served)'));
+    expect(screen, contains('ServedFeedFollower('));
+    expect(screen, contains('watch: _aiService.watchServedCandidateUids'));
     // Filter-then-take with backfill: iterate rank order, skip excluded,
     // stop at limit. The take-then-filter shortcut stays banned because it
     // caps the scan window before exclusions are applied and produces short

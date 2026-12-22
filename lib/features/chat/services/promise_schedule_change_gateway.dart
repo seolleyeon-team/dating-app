@@ -2,6 +2,7 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../services/firebase_runtime.dart';
+import '../../account_sanction/services/account_sanction_monitor.dart';
 import '../models/promise_schedule_change.dart';
 
 typedef ScheduleChangeCallable =
@@ -14,9 +15,17 @@ class PromiseScheduleChangeGateway {
   PromiseScheduleChangeGateway({
     FirebaseFunctions? functions,
     ScheduleChangeCallable? call,
-  }) : _call = call ?? _firebaseCall(functions);
+    void Function(Object? error)? reportDeniedCall,
+  }) : _call = call ?? _firebaseCall(functions),
+       _reportDeniedCall =
+           reportDeniedCall ?? AccountSanctionMonitor.reportDeniedCall;
 
   final ScheduleChangeCallable _call;
+
+  /// Every failed call is shown to the sanction monitor, like the other
+  /// gated callables: it ignores anything that is not the account-state
+  /// refusal and asks the server once for that one.
+  final void Function(Object? error) _reportDeniedCall;
 
   // The same region as `sendChatText`.
   static ScheduleChangeCallable _firebaseCall(FirebaseFunctions? functions) {
@@ -87,6 +96,7 @@ class PromiseScheduleChangeGateway {
     try {
       data = await _call(name, payload);
     } catch (error) {
+      _reportDeniedCall(error);
       throw ScheduleChangeException.fromError(error);
     }
     final answer = ScheduleChangeAnswer.fromCallable(data);

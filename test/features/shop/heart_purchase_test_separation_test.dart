@@ -222,6 +222,73 @@ void main() {
       expect(h.service.lastHeldNotice, isNull);
     });
 
+    // Review F7: `{granted: false, alreadyGranted: true}` — a purchase the
+    // server had processed before (MONEY-C1 replay, MONEY-C4 redelivery).
+    // It is finished like a grant, but nothing was added by this delivery,
+    // so the "hearts were charged" banner must not appear.
+    test('a replay that added nothing is finished but NOT reported as a '
+        'charge', () async {
+      final h = await _start([
+        const HeartGrantResult(
+          granted: false,
+          alreadyGranted: true,
+          heartBalance: 40,
+        ),
+      ]);
+      final purchase = _purchase();
+      await h.deliver(purchase);
+
+      expect(h.gateway.grantedTransactionIds, ['tx-1']);
+      expect(h.store.completed, [purchase], reason: 'finished as today');
+      expect(h.service.lastSuccessProductId, isNull);
+      expect(h.service.lastPurchaseWasReplay, isTrue);
+      expect(h.service.lastPurchaseWasTest, isFalse);
+      expect(h.service.lastError, isNull);
+      expect(h.service.lastHeldNotice, isNull);
+
+      // Delivered again by the store: not asked again.
+      await h.deliver(purchase);
+      expect(h.gateway.grantedTransactionIds, ['tx-1']);
+    });
+
+    test('a grant is still reported; it is not a replay', () async {
+      final h = await _start([
+        const HeartGrantResult(
+          granted: true,
+          alreadyGranted: false,
+          heartBalance: 40,
+        ),
+      ]);
+      await h.deliver(_purchase());
+      expect(h.service.lastSuccessProductId, _productId);
+      expect(h.service.lastPurchaseWasReplay, isFalse);
+    });
+
+    test('the replay notice names no balance and no charge; the screen '
+        'shows it instead of the success banner', () {
+      expect(replayedPurchaseNoticeText, isNot(contains('충전됐')));
+      expect(RegExp(r'\d').hasMatch(replayedPurchaseNoticeText), isFalse);
+
+      final screen = File(
+        'lib/features/profile/screens/heart_charge_screen.dart',
+      ).readAsStringSync();
+      final replay = screen.indexOf('_iapService.lastPurchaseWasReplay');
+      final success = screen.indexOf(
+        '_iapService.lastSuccessProductId != null',
+      );
+      expect(replay, greaterThan(0));
+      expect(success, greaterThan(replay), reason: 'the replay is asked first');
+      final service = File(
+        'lib/features/shop/services/iap_service.dart',
+      ).readAsStringSync();
+      expect(
+        service,
+        contains(
+          '_lastSuccessProductId = result.granted ? purchase.productID : null;',
+        ),
+      );
+    });
+
     test(
       'a test purchase is finished but never reported as a charge',
       () async {

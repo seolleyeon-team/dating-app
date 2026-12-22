@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../../providers/auth_provider.dart';
 import '../../../router/route_names.dart';
 import '../../../services/auth_service.dart';
+import '../../../services/support_draft_store.dart';
 import '../../compatibility/required_update_screen.dart';
 import '../models/account_sanction.dart';
 import '../services/account_sanction_monitor.dart';
@@ -284,10 +285,14 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
         // Memory only: a later refusal without details can still use it.
         SignInRefusalMemory.remember(refusal);
       }
-      final rightsTickets = widget.refusedWithoutDetails
-          ? null
-          : refusal?.rightsTickets;
-      if (rightsTickets != null) {
+      // With [refusedWithoutDetails] the refusal is an EARLIER one that is
+      // still held in memory: its rights tickets stay usable exactly like
+      // its appeal ticket (a second tap of the same mail link is refused
+      // without details because the link is spent). Nothing is offered for
+      // a held set that has no ticket left.
+      final rightsTickets = refusal?.rightsTickets;
+      if (rightsTickets != null &&
+          (!widget.refusedWithoutDetails || rightsTickets.hasAny)) {
         _ticketRights = TicketRightsGateway(
           tickets: rightsTickets,
           call: widget.rightsCall,
@@ -678,9 +683,12 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     if (!mounted) return;
     switch (exit) {
       case TicketWithdrawalExit.deleted:
-        // Nothing of the account is left: no ticket, no notice to act on.
+        // Nothing of the account is left: no ticket, no notice to act on,
+        // and no inquiry draft that was composed on this device.
         SignInRefusalMemory.clear();
         setState(() => _withdrawn = true);
+        await SupportDraftStore.clearAllDrafts();
+        if (!mounted) return;
         await _leaveToStart();
       case TicketWithdrawalExit.reconfirmMailbox:
         await _leaveToStart();
@@ -1257,11 +1265,15 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
       ];
     }
     return [
-      const Text(
-        '학교 이메일 확인을 마쳤어요. 아래 요청은 확인 후 30분 동안, 각각 한 번씩 할 수 '
-        '있어요. 다시 하려면 학교 이메일 인증을 한 번 더 진행해 주세요.',
-        key: ValueKey('account-sanction-ticket-rights-intro'),
-        style: TextStyle(
+      Text(
+        widget.refusedWithoutDetails
+            ? '앞서 학교 이메일 확인을 마쳤을 때 받은 요청은 아직 할 수 있어요. 그 확인 후 '
+                  '30분 동안, 각각 한 번씩 할 수 있어요. 다시 하려면 학교 이메일 인증을 한 번 '
+                  '더 진행해 주세요.'
+            : '학교 이메일 확인을 마쳤어요. 아래 요청은 확인 후 30분 동안, 각각 한 번씩 할 수 '
+                  '있어요. 다시 하려면 학교 이메일 인증을 한 번 더 진행해 주세요.',
+        key: const ValueKey('account-sanction-ticket-rights-intro'),
+        style: const TextStyle(
           fontSize: 14,
           height: 1.5,
           fontWeight: FontWeight.w500,

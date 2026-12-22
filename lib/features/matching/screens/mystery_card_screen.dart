@@ -390,7 +390,7 @@ class _LockerRecommendationContentState
   RecommendationReloadGate _reloadGate = RecommendationReloadGate();
   final _unreadAsksStream = KeyedStream<String, int>();
   StreamSubscription<void>? _candidateSubscription;
-  StreamSubscription<List<String>>? _servedFeedSubscription;
+  ServedFeedFollower? _servedFeed;
   Timer? _privacyReloadDebounce;
   String _watchedCandidateKey = '';
 
@@ -543,20 +543,19 @@ class _LockerRecommendationContentState
   /// ones that were loaded. Nothing of the previous list is kept or merged
   /// back, and a shorter list is rendered as it is.
   void _watchServedFeed(String userId, RecommendationFeedResult feed) {
-    _servedFeedSubscription?.cancel();
-    _servedFeedSubscription = null;
-    final dateKey = feed.dateKey;
-    final source = feed.source;
-    final loaded = feed.servedCandidateUids;
-    if (dateKey == null || source == null || loaded == null) return;
-    _servedFeedSubscription = _aiService
-        .watchServedCandidateUids(uid: userId, dateKey: dateKey, source: source)
-        .listen((served) {
-          if (!servedCandidatesChanged(loaded, served)) return;
-          // The cards go at once: a removed candidate must not stay
-          // tappable while the reload is in flight.
-          _invalidateAndReloadRecommendations();
-        }, onError: (_) => _invalidateRecommendations());
+    final follower = _servedFeed ??= ServedFeedFollower(
+      watch: _aiService.watchServedCandidateUids,
+      // The cards go at once: a removed candidate must not stay tappable
+      // while the reload is in flight.
+      onCandidatesChanged: _invalidateAndReloadRecommendations,
+      onError: _invalidateRecommendations,
+    );
+    follower.follow(
+      uid: userId,
+      dateKey: feed.dateKey,
+      source: feed.source,
+      loaded: feed.servedCandidateUids,
+    );
   }
 
   void _invalidateRecommendations() {
@@ -616,7 +615,7 @@ class _LockerRecommendationContentState
     _privacyReloadDebounce?.cancel();
     _privacySubscription?.cancel();
     _candidateSubscription?.cancel();
-    _servedFeedSubscription?.cancel();
+    _servedFeed?.dispose();
     super.dispose();
   }
 

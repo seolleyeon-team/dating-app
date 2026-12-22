@@ -8,6 +8,8 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:seolleyeon/features/account_sanction/models/account_sanction.dart'
+    show isAccountStateDenial;
 import 'package:seolleyeon/features/chat/models/promise_schedule_change.dart';
 import 'package:seolleyeon/features/chat/services/chat_service.dart'
     show PromiseEditRefusal, promiseInPlaceEditRefusal;
@@ -429,7 +431,136 @@ void main() {
         );
       }
       expect(messages, hasLength(table.length));
-      expect(table, hasLength(ScheduleChangeFailure.values.length - 2));
+      // CHANGED (review F5). Before: `values.length - 2` — every failure but
+      // `studentVerificationRequired` and `retryLater` is a `details.reason`
+      // of the table. Two more failures that are not reasons were added
+      // (`accountRestricted`, `conditionNotMet`); the table still has to
+      // cover every other value.
+      expect(table, hasLength(ScheduleChangeFailure.values.length - 4));
+      expect(
+        {for (final (_, _, failure) in table) failure},
+        ScheduleChangeFailure.values.toSet().difference({
+          ScheduleChangeFailure.studentVerificationRequired,
+          ScheduleChangeFailure.accountRestricted,
+          ScheduleChangeFailure.conditionNotMet,
+          ScheduleChangeFailure.retryLater,
+        }),
+      );
+    });
+
+    // Review F5: refusals of the account itself are answers, not "not
+    // answered" — no retry is offered and the sanction monitor is told.
+    test('an account-state refusal is not retryable and has its own '
+        'message', () {
+      const generic = ScheduleChangeException(ScheduleChangeFailure.retryLater);
+      for (final detail in [
+        'account_suspended',
+        'account_banned',
+        'account_withdrawn',
+        'account_inactive',
+      ]) {
+        final mapped = ScheduleChangeException.fromError(
+          FirebaseFunctionsException(
+            code: 'permission-denied',
+            message: 'server text that is never shown',
+            details: <String, Object?>{'detail': detail},
+          ),
+        );
+        expect(
+          mapped.failure,
+          ScheduleChangeFailure.accountRestricted,
+          reason: detail,
+        );
+        expect(mapped.canRetry, isFalse, reason: detail);
+        expect(mapped.userMessage, isNot(generic.userMessage));
+        expect(mapped.userMessage, isNot(contains(detail)));
+        expect(mapped.userMessage, isNot(contains('server text')));
+      }
+      // The same code with a reason of the table keeps its own meaning.
+      expect(
+        ScheduleChangeException.fromError(
+          _refusal('permission-denied', 'not_promise_party'),
+        ).failure,
+        ScheduleChangeFailure.notPromiseParty,
+      );
+    });
+
+    test('the adult-verification refusal (failed-precondition, a sentence, '
+        'no details) is not retryable', () {
+      final mapped = ScheduleChangeException.fromError(
+        FirebaseFunctionsException(
+          code: 'failed-precondition',
+          message: '본인인증(성인 인증)을 완료한 뒤 이용할 수 있어요.',
+        ),
+      );
+      expect(mapped.failure, ScheduleChangeFailure.conditionNotMet);
+      expect(mapped.canRetry, isFalse);
+      expect(
+        mapped.userMessage,
+        isNot(
+          const ScheduleChangeException(
+            ScheduleChangeFailure.retryLater,
+          ).userMessage,
+        ),
+      );
+      // Decided by the shape (no code at all), never by the sentence.
+      expect(
+        ScheduleChangeException.fromError(
+          FirebaseFunctionsException(
+            code: 'failed-precondition',
+            message: 'Any other sentence of the server.',
+          ),
+        ).failure,
+        ScheduleChangeFailure.conditionNotMet,
+      );
+      final source = File(
+        'lib/features/chat/models/promise_schedule_change.dart',
+      ).readAsStringSync();
+      expect(source, isNot(contains('본인인증(성인 인증)을 완료한')));
+    });
+
+    test('the gateway shows every failed call to the sanction monitor and '
+        'still throws the mapped failure', () async {
+      final denial = FirebaseFunctionsException(
+        code: 'permission-denied',
+        message: 'x',
+        details: const <String, Object?>{'detail': 'account_suspended'},
+      );
+      final reported = <Object?>[];
+      final calls = _Calls()..answer = (_) => denial;
+      final gateway = PromiseScheduleChangeGateway(
+        call: calls.call,
+        reportDeniedCall: reported.add,
+      );
+
+      await expectLater(
+        gateway.respond(
+          roomId: 'room1',
+          promiseId: 'p1',
+          proposalId: 'prop1',
+          action: ScheduleChangeAction.accept,
+        ),
+        throwsA(
+          isA<ScheduleChangeException>()
+              .having(
+                (e) => e.failure,
+                'failure',
+                ScheduleChangeFailure.accountRestricted,
+              )
+              .having((e) => e.canRetry, 'canRetry', isFalse),
+        ),
+      );
+      expect(reported, [same(denial)]);
+      expect(isAccountStateDenial(reported.single), isTrue);
+
+      // Without a seam the monitor itself is the receiver.
+      final source = File(
+        'lib/features/chat/services/promise_schedule_change_gateway.dart',
+      ).readAsStringSync();
+      expect(
+        source,
+        contains('reportDeniedCall ?? AccountSanctionMonitor.reportDeniedCall'),
+      );
     });
 
     test('a missing verified school mailbox has its own message', () {

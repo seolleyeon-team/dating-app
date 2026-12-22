@@ -65,6 +65,7 @@ SanctionSignInRefusal _refusal({
   bool withTicket = true,
   String ticket = _ticketValue,
   DateTime? expiresAt,
+  bool withRights = false,
 }) {
   return SanctionSignInRefusal.fromDetails(<String, Object?>{
     'detail': 'rejoin_restricted',
@@ -80,8 +81,23 @@ SanctionSignInRefusal _refusal({
             (expiresAt ?? _serverNow.add(const Duration(minutes: 30)))
                 .millisecondsSinceEpoch,
       },
+    if (withRights)
+      'rights': <String, Object?>{
+        'expiresAtMs': _serverNow
+            .add(const Duration(minutes: 30))
+            .millisecondsSinceEpoch,
+        'tickets': <String, Object?>{
+          'privacy_inquiry': _inquiryTicketValue,
+          'account_withdrawal': _withdrawalTicketValue,
+        },
+      },
   })!;
 }
+
+const String _inquiryTicketValue =
+    'PrivacyInquiry0123456789-_abcdefghijklmnopq';
+const String _withdrawalTicketValue =
+    'Withdrawal0123456789-_abcdefghijklmnopqrstu';
 
 void main() {
   setUp(SignInRefusalMemory.clear);
@@ -534,6 +550,86 @@ void main() {
       );
       SignInRefusalMemory.remember(second);
       expect(SignInRefusalMemory.held(), same(second));
+    });
+
+    // Review F4: the rights tickets of a refusal are held like its appeal
+    // ticket (memory only, the same 30 monotonic minutes).
+    test('a refusal that carries only rights tickets is held', () {
+      final refusal = _refusal(withTicket: false, withRights: true);
+      expect(refusal.appealTicket, isNull);
+      SignInRefusalMemory.remember(refusal);
+
+      final held = SignInRefusalMemory.held();
+      expect(held, isNotNull);
+      expect(held!.appealTicket, isNull);
+      expect(held.rightsTickets, same(refusal.rightsTickets));
+    });
+
+    test('the appeal ticket was used: the rights tickets stay held, the used '
+        'appeal ticket is not handed out again', () {
+      final refusal = _refusal(withRights: true);
+      SignInRefusalMemory.remember(refusal);
+      expect(SignInRefusalMemory.held(), same(refusal));
+
+      SignInRefusalMemory.markTicketUsed(refusal.appealTicket!);
+      final held = SignInRefusalMemory.held();
+      expect(held, isNotNull);
+      expect(held!.appealTicket, isNull);
+      expect(held.rightsTickets, same(refusal.rightsTickets));
+      expect(
+        held.rightsTickets!.has(RightsTicketPurpose.accountWithdrawal),
+        isTrue,
+      );
+    });
+
+    test('held rights tickets end with their last ticket and with the 30 '
+        'monotonic minutes', () {
+      var monotonic = Duration.zero;
+      sanctionMonotonicNow = () => monotonic;
+      addTearDown(resetSanctionMonotonicNow);
+
+      final spent = _refusal(withTicket: false, withRights: true);
+      SignInRefusalMemory.remember(spent);
+      spent.rightsTickets!
+        ..discard(RightsTicketPurpose.privacyInquiry)
+        ..discard(RightsTicketPurpose.accountWithdrawal);
+      expect(SignInRefusalMemory.held(), isNull);
+
+      final aged = _refusal(withTicket: false, withRights: true);
+      SignInRefusalMemory.remember(aged);
+      monotonic = const Duration(minutes: 29);
+      expect(SignInRefusalMemory.held(), isNotNull);
+      monotonic = const Duration(minutes: 30);
+      expect(SignInRefusalMemory.held(), isNull);
+      monotonic = Duration.zero;
+      expect(SignInRefusalMemory.held(), isNull, reason: 'gone for good');
+    });
+
+    test('a refusal with rights tickets but no appeal ticket keeps a usable '
+        'appeal ticket that is already held', () {
+      final first = _refusal();
+      SignInRefusalMemory.remember(first);
+      final second = _refusal(withTicket: false, withRights: true);
+      SignInRefusalMemory.remember(second);
+
+      final held = SignInRefusalMemory.held()!;
+      expect(held.appealTicket, same(first.appealTicket));
+      expect(held.rightsTickets, same(second.rightsTickets));
+    });
+
+    test('no string form of what is held shows a ticket', () {
+      final refusal = _refusal(withRights: true);
+      SignInRefusalMemory.remember(refusal);
+      final text =
+          '${SignInRefusalMemory.held()} '
+          '${SignInRefusalMemory.held()!.rightsTickets}';
+      for (final value in [
+        _ticketValue,
+        _inquiryTicketValue,
+        _withdrawalTicketValue,
+      ]) {
+        expect(text, isNot(contains(value)));
+      }
     });
 
     test('one error object is presented once', () {

@@ -161,3 +161,61 @@ bool servedCandidatesChanged(List<String> loaded, List<String> served) {
   }
   return false;
 }
+
+/// Opens the live view of one served source document: its candidate uids
+/// on every server-confirmed snapshot
+/// (`AiRecommendationService.watchServedCandidateUids`).
+typedef ServedCandidateUidsWatcher =
+    Stream<List<String>> Function({
+      required String uid,
+      required String dateKey,
+      required String source,
+    });
+
+/// Follows the served document the displayed feed was built from (MATCH-C1).
+///
+/// One document at a time: [follow] ends the previous subscription. When
+/// the document no longer holds the candidates the feed was loaded with —
+/// the server removed one — [onCandidatesChanged] runs (the screen clears
+/// its cards and reads the feed again from the server). Nothing of the
+/// loaded list is kept here beyond the comparison. A listener error runs
+/// [onError] (the screen empties the surface).
+class ServedFeedFollower {
+  ServedFeedFollower({
+    required this.watch,
+    required this.onCandidatesChanged,
+    required this.onError,
+  });
+
+  final ServedCandidateUidsWatcher watch;
+  final void Function() onCandidatesChanged;
+  final void Function() onError;
+
+  StreamSubscription<List<String>>? _subscription;
+
+  bool get isFollowing => _subscription != null;
+
+  /// [loaded] is null when the feed was not built from a served document
+  /// (signed out, the review feed, nothing generated): nothing is followed.
+  void follow({
+    required String uid,
+    required String? dateKey,
+    required String? source,
+    required List<String>? loaded,
+  }) {
+    _subscription?.cancel();
+    _subscription = null;
+    if (dateKey == null || source == null || loaded == null) return;
+    _subscription = watch(uid: uid, dateKey: dateKey, source: source).listen((
+      served,
+    ) {
+      if (!servedCandidatesChanged(loaded, served)) return;
+      onCandidatesChanged();
+    }, onError: (Object _) => onError());
+  }
+
+  void dispose() {
+    _subscription?.cancel();
+    _subscription = null;
+  }
+}

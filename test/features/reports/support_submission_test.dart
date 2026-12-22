@@ -14,6 +14,7 @@ import 'package:seolleyeon/router/route_names.dart';
 import 'package:seolleyeon/services/inquiry_service.dart';
 import 'package:seolleyeon/services/issue_report_service.dart';
 import 'package:seolleyeon/services/protected_local_store.dart';
+import 'package:seolleyeon/services/storage_service.dart';
 import 'package:seolleyeon/services/support_draft_store.dart';
 import 'package:seolleyeon/services/support_submission_result.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -402,6 +403,76 @@ void main() {
         );
         expect(retry.clientRequestId, first.clientRequestId);
       });
+    });
+
+    // Review F2: a draft is free text bound to a uid; it leaves the device
+    // with the session (sign-out, account withdrawal).
+    test('clearUserScopedSession removes the draft of BOTH forms', () async {
+      await store().prepare(
+        category: '채팅',
+        content: '보내지 못한 문의',
+        allowOperationsFollowUp: true,
+      );
+      await store(SupportDraftKind.issueReport).prepare(
+        category: '오류',
+        content: '보내지 못한 신고',
+        allowOperationsFollowUp: false,
+      );
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getKeys(), {
+        'support_draft_v1_inquiry',
+        'support_draft_v1_issue_report',
+      });
+
+      await StorageService().clearUserScopedSession('account-a');
+
+      expect(
+        prefs.getKeys().where((key) => key.startsWith('support_draft')),
+        isEmpty,
+      );
+      expect(await store().load(), isNull);
+      expect(await store(SupportDraftKind.issueReport).load(), isNull);
+    });
+
+    test('where user defaults are backed up, clearUserScopedSession removes '
+        'the drafts from the protected store', () async {
+      final backend = _ProtectedBackend();
+      ProtectedLocalStore.instance = ProtectedLocalStore(backend: backend);
+      addTearDown(ProtectedLocalStore.resetInstance);
+      await store().prepare(
+        category: '채팅',
+        content: '보내지 못한 문의',
+        allowOperationsFollowUp: true,
+      );
+      await store(SupportDraftKind.issueReport).prepare(
+        category: '오류',
+        content: '보내지 못한 신고',
+        allowOperationsFollowUp: false,
+      );
+      expect(backend.files.keys.toSet(), {
+        'support_draft_v1_inquiry',
+        'support_draft_v1_issue_report',
+      });
+
+      await StorageService().clearUserScopedSession('account-a');
+
+      expect(
+        backend.files.keys.where((key) => key.startsWith('support_draft')),
+        isEmpty,
+      );
+    });
+
+    test('a draft of account A is not offered to account B (and is dropped '
+        'when B opens the form)', () async {
+      await store().prepare(
+        category: '채팅',
+        content: 'A 의 문의',
+        allowOperationsFollowUp: true,
+      );
+      uid = 'account-b';
+      expect(await store().load(), isNull);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getKeys(), isEmpty);
     });
 
     test('the draft store names no SharedPreferences', () {

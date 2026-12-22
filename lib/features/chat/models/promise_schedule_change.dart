@@ -2,6 +2,9 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 import 'package:cloud_functions/cloud_functions.dart'
     show FirebaseFunctionsException;
 
+import '../../account_sanction/models/account_sanction.dart'
+    show isAccountStateDenial;
+
 /// The chat message type of a schedule-change proposal card
 /// (`messages/sc_<proposalId>`).
 const String scheduleChangeMessageType = 'schedule_change_request';
@@ -180,6 +183,17 @@ enum ScheduleChangeFailure {
   /// RIGHTS-C6: a verified school mailbox is required.
   studentVerificationRequired,
 
+  /// The account itself is restricted (`permission-denied` with an
+  /// `account_*` detail, the refusal of every gated callable). The same
+  /// request can never succeed; the sanction monitor is told.
+  accountRestricted,
+
+  /// A standard precondition of the chat callables is not met and the
+  /// server named no reason code — today the adult verification
+  /// (`failed-precondition` with a sentence, no `details`). Sending the
+  /// same request again cannot succeed.
+  conditionNotMet,
+
   /// Not answered, or failed. The same request id may be sent again.
   retryLater,
 }
@@ -203,9 +217,24 @@ class ScheduleChangeException implements Exception {
         ScheduleChangeFailure.studentVerificationRequired,
       );
     }
+    if (isAccountStateDenial(error)) {
+      return const ScheduleChangeException(
+        ScheduleChangeFailure.accountRestricted,
+      );
+    }
     final reason = details is Map
         ? details['reason']?.toString()
         : error.message?.trim();
+    // A precondition refusal that carries no code at all (no `details`, and
+    // a message that is a sentence rather than a reason token): the server
+    // answered, and it refused. It is not "not answered".
+    if (error.code == 'failed-precondition' &&
+        details is! Map &&
+        !_reasonToken.hasMatch(reason ?? '')) {
+      return const ScheduleChangeException(
+        ScheduleChangeFailure.conditionNotMet,
+      );
+    }
     return ScheduleChangeException(switch (reason) {
       'schedule_change_args_invalid' => ScheduleChangeFailure.argsInvalid,
       'promise_missing' => ScheduleChangeFailure.promiseMissing,
@@ -226,6 +255,10 @@ class ScheduleChangeException implements Exception {
       _ => ScheduleChangeFailure.retryLater,
     });
   }
+
+  /// The shape of a stable reason (`schedule_locked`, …). Text is never
+  /// matched: this only tells a code from a sentence.
+  static final RegExp _reasonToken = RegExp(r'^[A-Za-z][A-Za-z0-9_]*$');
 
   /// A later attempt with the SAME request may work.
   bool get canRetry => failure == ScheduleChangeFailure.retryLater;
@@ -254,6 +287,11 @@ class ScheduleChangeException implements Exception {
     ScheduleChangeFailure.blocked => '차단한 상대와는 일정 변경을 제안하거나 수락할 수 없어요.',
     ScheduleChangeFailure.studentVerificationRequired =>
       '학교 이메일 인증을 완료한 뒤 이용할 수 있어요.',
+    ScheduleChangeFailure.accountRestricted =>
+      '계정 이용이 제한되어 일정 변경을 제안하거나 응답할 수 없어요.',
+    ScheduleChangeFailure.conditionNotMet =>
+      '지금은 일정 변경을 제안하거나 응답할 수 없어요. 본인인증(성인 인증) 등 이용 조건을 '
+          '확인해 주세요.',
     ScheduleChangeFailure.retryLater => '요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요.',
   };
 

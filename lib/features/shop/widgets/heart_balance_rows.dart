@@ -33,6 +33,12 @@ String testPurchaseNoticeText(int? testHeartBalance) {
   return testHeartBalance == null ? base : '$base (테스트 하트 $testHeartBalance개)';
 }
 
+/// What the charge screen says when the server answered that a purchase had
+/// been processed before and that this delivery added nothing. It names no
+/// number: the balance on screen is the server's.
+const String replayedPurchaseNoticeText =
+    '이미 처리된 결제예요. 이번에는 하트가 새로 추가되지 않았어요. 보유 하트를 확인해 주세요.';
+
 /// The test balance, labelled as such and apart from the real balance.
 class TestHeartBalanceRow extends StatelessWidget {
   const TestHeartBalanceRow({super.key, required this.balance});

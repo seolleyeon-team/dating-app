@@ -177,6 +177,83 @@ void main() {
     }
   });
 
+  // Review F4: a second tap of the same mail link is refused WITHOUT
+  // details (the link is spent) and replaces the stack. The tickets of the
+  // first tap are still valid and must stay usable, like the appeal ticket.
+  group('a second tap of the same link (refused without details)', () {
+    testWidgets('the rights tickets of the first refusal are carried into '
+        'the "without details" screen and are still sent', (tester) async {
+      final first = refusalWithRights();
+      // What the first presentation does.
+      SignInRefusalMemory.remember(first);
+      calls.answers.add(<String, Object?>{
+        'receiptNumber': 'PR-20261223-0043',
+        'duplicate': false,
+      });
+
+      await pump(
+        tester,
+        refusal: SignInRefusalMemory.held(),
+        refusedWithoutDetails: true,
+      );
+
+      expect(_key('account-sanction-refused-retry-later'), findsOneWidget);
+      // The notice of the earlier refusal is not repeated.
+      expect(_key('account-sanction-headline'), findsNothing);
+      expect(_key('account-sanction-ticket-rights-intro'), findsOneWidget);
+      expect(_key('account-sanction-consents'), findsOneWidget);
+      expect(_key('account-sanction-privacy-inquiry'), findsOneWidget);
+      expect(_key('account-sanction-ticket-withdrawal'), findsOneWidget);
+      expect(calls.requests, isEmpty);
+      for (final value in allTicketValues) {
+        expect(find.textContaining(value), findsNothing);
+      }
+
+      await tapKey(tester, 'account-sanction-privacy-inquiry');
+      await tester.enterText(
+        _key('privacy-inquiry-content'),
+        '제재 사유를 알고 싶습니다.',
+      );
+      await tester.pump();
+      await tapKey(tester, 'privacy-inquiry-submit');
+      expect(calls.requests.single.payload['ticket'], privacyInquiryTicket);
+      expect(find.textContaining('PR-20261223-0043'), findsOneWidget);
+    });
+
+    testWidgets('a ticket that was spent on the first screen is not offered '
+        'again on the second', (tester) async {
+      final first = refusalWithRights();
+      SignInRefusalMemory.remember(first);
+      first.rightsTickets!.discard(RightsTicketPurpose.privacyInquiry);
+
+      await pump(
+        tester,
+        refusal: SignInRefusalMemory.held(),
+        refusedWithoutDetails: true,
+      );
+      expect(_key('account-sanction-privacy-inquiry'), findsNothing);
+      expect(_key('account-sanction-ticket-withdrawal'), findsOneWidget);
+    });
+
+    testWidgets('30 minutes after the first refusal nothing is carried over', (
+      tester,
+    ) async {
+      SignInRefusalMemory.remember(refusalWithRights());
+      monotonic += const Duration(minutes: 31);
+
+      expect(SignInRefusalMemory.held(), isNull);
+      await pump(
+        tester,
+        refusal: SignInRefusalMemory.held(),
+        refusedWithoutDetails: true,
+      );
+      expect(_key('account-sanction-refused-retry-later'), findsOneWidget);
+      expect(_key('account-sanction-ticket-rights-intro'), findsNothing);
+      expect(_key('account-sanction-ticket-withdrawal'), findsNothing);
+      expect(_key('account-sanction-appeal'), findsNothing);
+    });
+  });
+
   testWidgets('a deleted account (re-join restriction): only the appeal '
       'result and the inquiry', (tester) async {
     await pump(tester, refusal: refusalWithRights(accountExists: false));
@@ -292,6 +369,15 @@ void main() {
     );
     expect(find.textContaining('PR-20261223-0042'), findsOneWidget);
     expect(pushedRoutes, isEmpty);
+
+    // Review F3: the receipt was shown — back on the sanction screen the
+    // inquiry row is gone (no second inquiry is composed and then refused);
+    // the other rights stay.
+    await tapKey(tester, 'privacy-inquiry-done');
+    expect(find.byType(PrivacyRightsInquiryScreen), findsNothing);
+    expect(_key('account-sanction-privacy-inquiry'), findsNothing);
+    expect(_key('account-sanction-ticket-withdrawal'), findsOneWidget);
+    expect(calls.requests, hasLength(1));
   });
 
   testWidgets('withdrawal with the ticket: confirmed twice, then nothing of '
@@ -299,6 +385,11 @@ void main() {
     calls.answers.add(<String, Object?>{
       'status': 'deleted',
       'repeated': false,
+    });
+    // Review F2: an inquiry draft that was left on this device goes too.
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'support_draft_v1_inquiry': 'a draft that was never confirmed',
+      'support_draft_v1_issue_report': 'another one',
     });
     final refusal = refusalWithRights();
     SignInRefusalMemory.remember(refusal);
@@ -315,7 +406,10 @@ void main() {
     expect(calls.requests.single.payload['confirm'], 'DELETE_MY_ACCOUNT');
 
     await tapKey(tester, 'ticket-withdrawal-close');
+    await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+    await settle(tester);
     expect(SignInRefusalMemory.held(), isNull);
+    expect((await SharedPreferences.getInstance()).getKeys(), isEmpty);
     expect(env.refusedSessionDrops, 1);
     expect(pushedRoutes, [RouteNames.terms]);
     expect(routeArguments, [null]);

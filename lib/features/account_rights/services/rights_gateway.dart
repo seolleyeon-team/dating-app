@@ -240,8 +240,14 @@ class TicketAppealResult {
 /// `rightsTicketAction` with the one ticket of its purpose.
 ///
 /// The tickets live in [tickets] (memory only). A ticket is discarded as
-/// soon as it is spent or refused, so it is never sent twice; a request
-/// refused for its INPUT keeps the ticket. Nothing here logs.
+/// soon as the server answered its request or refused the ticket; a request
+/// refused for its INPUT, or not answered at all, keeps the ticket.
+///
+/// The device never decides that a ticket is spent: while a ticket is in
+/// hand every request goes to the server, which binds the ticket to the
+/// request id it saw first. So that a lost answer can be asked for again,
+/// a request whose answer is unknown keeps its id with the tickets (memory
+/// only) and the same request is sent with that id again. Nothing here logs.
 class TicketRightsGateway implements RightsGateway {
   TicketRightsGateway({
     required this.tickets,
@@ -257,10 +263,16 @@ class TicketRightsGateway implements RightsGateway {
   final RightsTickets tickets;
   final RightsCallable _call;
 
-  /// The inquiry / withdrawal request a ticket was spent on: the SAME
-  /// request may be sent again after a lost response.
-  String? _privacyInquiryRequestId;
-  String? _withdrawalRequestId;
+  // The request whose answer is unknown is kept WITH the tickets
+  // ([RightsTickets.unansweredInquiryId] and the two fields next to it), so
+  // that another screen over the same tickets repeats the same request:
+  //  - an inquiry that was sent but not answered (no answer, or a failure
+  //    that is not a refusal of the input or of the ticket) keeps its id
+  //    and what it said; the same inquiry is sent with that id again,
+  //    whatever id the caller made for it meanwhile (a re-opened form);
+  //  - a withdrawal is one request: until the server answered it or refused
+  //    the ticket, every further attempt sends the first id, so the server
+  //    finishes or repeats the SAME deletion.
 
   @override
   bool get usesTickets => true;
@@ -280,15 +292,17 @@ class TicketRightsGateway implements RightsGateway {
   bool get canWithdrawAccount =>
       tickets.has(RightsTicketPurpose.accountWithdrawal);
 
-  /// Runs one ticket action.
+  /// Runs one ticket action. The ticket is discarded when the server
+  /// answered (it is spent) or refused the ticket itself.
   ///
-  /// [keepOnSuccess]: the ticket stays in hand after a success because the
-  /// same request may have to be re-sent (inquiry, withdrawal).
+  /// [isAnswer]: for a request that may be repeated (inquiry, withdrawal),
+  /// whether the data is the expected answer. Anything else leaves the
+  /// ticket in hand so that the same request can be sent again.
   Future<Object?> _run(
     RightsTicketPurpose purpose,
     String action,
     Map<String, dynamic> extra, {
-    bool keepOnSuccess = false,
+    bool Function(Object? data)? isAnswer,
   }) async {
     final ticket = tickets.valueFor(purpose);
     if (ticket == null) {
@@ -302,7 +316,7 @@ class TicketRightsGateway implements RightsGateway {
           ...extra,
         }),
       );
-      if (!keepOnSuccess) tickets.discard(purpose);
+      if (isAnswer == null || isAnswer(data)) tickets.discard(purpose);
       return data;
     } on RightsException catch (failure) {
       // Refused for the ticket itself: it is over. Refused for the input, or
@@ -346,27 +360,55 @@ class TicketRightsGateway implements RightsGateway {
     required PrivacyInquiryCategory category,
     required String content,
   }) async {
-    // One ticket, one request: another inquiry needs a new confirmation.
-    final spentOn = _privacyInquiryRequestId;
-    if (spentOn != null && spentOn != clientRequestId) {
-      throw const RightsException(RightsFailure.ticketInvalid);
+    // The same inquiry as the unanswered one keeps that one's id.
+    final composition = '${category.wireValue}\u0000$content';
+    final requestId =
+        tickets.unansweredInquiryId != null &&
+            tickets.unansweredInquiryContent == composition
+        ? tickets.unansweredInquiryId!
+        : clientRequestId;
+    final Object? data;
+    try {
+      data = await _run(
+        RightsTicketPurpose.privacyInquiry,
+        'privacy_inquiry',
+        <String, dynamic>{
+          'clientRequestId': requestId,
+          'category': category.wireValue,
+          'content': content,
+          'platform': _platformName(),
+        },
+        isAnswer: (data) => PrivacyInquiryReceipt.fromCallable(data) != null,
+      );
+    } on RightsException catch (failure) {
+      if (_requestWasNotTaken(failure.failure)) {
+        tickets.unansweredInquiryId = null;
+        tickets.unansweredInquiryContent = null;
+      } else {
+        tickets.unansweredInquiryId = requestId;
+        tickets.unansweredInquiryContent = composition;
+      }
+      rethrow;
     }
-    _privacyInquiryRequestId = clientRequestId;
-    final data = await _run(
-      RightsTicketPurpose.privacyInquiry,
-      'privacy_inquiry',
-      <String, dynamic>{
-        'clientRequestId': clientRequestId,
-        'category': category.wireValue,
-        'content': content,
-        'platform': _platformName(),
-      },
-      keepOnSuccess: true,
-    );
     final receipt = PrivacyInquiryReceipt.fromCallable(data);
-    if (receipt == null) throw const RightsException(RightsFailure.retryLater);
+    if (receipt == null) {
+      // Not a receipt: the answer is still unknown.
+      tickets.unansweredInquiryId = requestId;
+      tickets.unansweredInquiryContent = composition;
+      throw const RightsException(RightsFailure.retryLater);
+    }
+    // A receipt: the ticket is spent (discarded by [_run]) and the row goes.
+    tickets.unansweredInquiryId = null;
+    tickets.unansweredInquiryContent = null;
     return receipt;
   }
+
+  /// True when the server said that it did NOT take the request: it refused
+  /// the input (the ticket is unspent, a corrected request gets a new id)
+  /// or the ticket itself (nothing is left to repeat).
+  static bool _requestWasNotTaken(RightsFailure failure) =>
+      failure == RightsFailure.invalidInput ||
+      failure == RightsFailure.ticketInvalid;
 
   /// The state of the caller's own newest appeal. Spends the ticket.
   Future<TicketAppealResult> readAppealResult() async {
@@ -383,26 +425,37 @@ class TicketRightsGateway implements RightsGateway {
 
   /// Deletes the account of the ticket. Cannot be undone; the caller shows
   /// the same confirmation as the in-app withdrawal BEFORE calling this.
-  /// [clientRequestId] is re-sent unchanged when the answer was lost.
-  /// After a success every ticket is dropped.
+  ///
+  /// [clientRequestId] is used for the first attempt. While that attempt is
+  /// unanswered every further call sends the SAME id (see
+  /// [RightsTickets.unansweredWithdrawalId]): the server repeats the answer of a finished
+  /// deletion and finishes an interrupted one. After the "deleted" answer
+  /// every ticket is dropped.
   Future<void> withdrawAccount({required String clientRequestId}) async {
-    final spentOn = _withdrawalRequestId;
-    if (spentOn != null && spentOn != clientRequestId) {
-      throw const RightsException(RightsFailure.ticketInvalid);
+    final requestId = tickets.unansweredWithdrawalId ?? clientRequestId;
+    tickets.unansweredWithdrawalId = requestId;
+    bool deleted(Object? data) => data is Map && data['status'] == 'deleted';
+    final Object? data;
+    try {
+      data = await _run(
+        RightsTicketPurpose.accountWithdrawal,
+        'account_withdrawal',
+        <String, dynamic>{
+          'clientRequestId': requestId,
+          'confirm': withdrawalConfirmation,
+        },
+        isAnswer: deleted,
+      );
+    } on RightsException catch (failure) {
+      if (_requestWasNotTaken(failure.failure)) {
+        tickets.unansweredWithdrawalId = null;
+      }
+      rethrow;
     }
-    _withdrawalRequestId = clientRequestId;
-    final data = await _run(
-      RightsTicketPurpose.accountWithdrawal,
-      'account_withdrawal',
-      <String, dynamic>{
-        'clientRequestId': clientRequestId,
-        'confirm': withdrawalConfirmation,
-      },
-      keepOnSuccess: true,
-    );
-    if (data is! Map || data['status'] != 'deleted') {
+    if (!deleted(data)) {
       throw const RightsException(RightsFailure.retryLater);
     }
+    tickets.unansweredWithdrawalId = null;
     tickets.discardAll();
   }
 }

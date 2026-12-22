@@ -56,7 +56,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>프로필 사진을 등록하기 위해 사진 보관함 접근 권한이 필요합니다.</string>
 	<key>NSContactsUsageDescription</key>
-	<string>연락처에 저장된 지인이 설레연에서 추천되지 않도록 차단하기 위해 연락처 접근 권한이 필요합니다. 연락처에서는 전화번호만 읽으며, 기기에서 되돌릴 수 없는 해시값으로 바꾼 값만 서버로 전송해 저장합니다. 이름 등 연락처 원본은 전송하지 않습니다.</string>
+	<string>연락처에 저장된 지인이 설레연에서 추천되지 않도록 차단하기 위해 연락처 접근 권한이 필요합니다. 연락처에서는 전화번호만 읽고, 기기에서 해시값으로 변환해 전송합니다. 서버는 받은 값을 그대로 저장하지 않고 서버 전용 키로 한 번 더 변환한 값만 저장합니다. 이름 등 다른 연락처 정보는 전송하지 않습니다.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>안전도장에서 상대방 기기가 가까이에 있는지 확인하고, 상대방 기기가 내 기기를 찾을 수 있도록 블루투스 신호를 보내기 위해 블루투스 권한이 필요합니다.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

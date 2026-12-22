@@ -291,6 +291,17 @@ class RightsTickets {
   bool get isExpired =>
       sanctionMonotonicNow() - _receivedAt >= sanctionTicketLifetime;
 
+  /// At least one ticket is in hand and not known to be over.
+  bool get hasAny => !isExpired && _values.isNotEmpty;
+
+  /// Requests that were sent with a ticket of this set and whose answer is
+  /// not known (memory only, like the tickets): the SAME request is sent
+  /// with the same id again, whichever screen asks. Only the rights gateway
+  /// reads and writes them.
+  String? unansweredInquiryId;
+  String? unansweredInquiryContent;
+  String? unansweredWithdrawalId;
+
   /// A ticket for [purpose] is in hand and not known to be over.
   bool has(RightsTicketPurpose purpose) =>
       !isExpired && _values.containsKey(purpose);
@@ -304,7 +315,12 @@ class RightsTickets {
   void discard(RightsTicketPurpose purpose) => _values.remove(purpose);
 
   /// After an account withdrawal nothing is left to use.
-  void discardAll() => _values.clear();
+  void discardAll() {
+    _values.clear();
+    unansweredInquiryId = null;
+    unansweredInquiryContent = null;
+    unansweredWithdrawalId = null;
+  }
 
   @override
   String toString() => 'RightsTickets(redacted)';

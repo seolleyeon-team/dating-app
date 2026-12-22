@@ -47,6 +47,7 @@ class IapService extends ChangeNotifier {
   String? _lastHeldNotice;
   int? _lastTestHeartBalance;
   bool _lastPurchaseWasTest = false;
+  bool _lastPurchaseWasReplay = false;
   List<ProductDetails> _products = const <ProductDetails>[];
   Set<String> _notFoundProductIds = const <String>{};
 
@@ -78,6 +79,12 @@ class IapService extends ChangeNotifier {
   /// MONEY-C1: the last purchase was credited to the TEST wallet (decided by
   /// the server). It is never reported as purchased hearts.
   bool get lastPurchaseWasTest => _lastPurchaseWasTest;
+
+  /// The server answered that this purchase had been processed before and
+  /// that THIS delivery added nothing (`granted: false`,
+  /// `alreadyGranted: true`). It is finished like a grant, but it is not
+  /// reported as a charge.
+  bool get lastPurchaseWasReplay => _lastPurchaseWasReplay;
 
   /// The test balance the server returned with that test purchase, if any.
   int? get lastTestHeartBalance => _lastTestHeartBalance;
@@ -286,6 +293,7 @@ class IapService extends ChangeNotifier {
     _lastSuccessProductId = null;
     _lastHeldNotice = null;
     _lastPurchaseWasTest = false;
+    _lastPurchaseWasReplay = false;
     _lastTestHeartBalance = null;
     notifyListeners();
     _debugLog(
@@ -432,12 +440,17 @@ class IapService extends ChangeNotifier {
         // A test credit is not a purchase of hearts: no success banner of a
         // real charge, and the real balance did not change.
         _lastPurchaseWasTest = true;
+        _lastPurchaseWasReplay = false;
         _lastTestHeartBalance = result.testHeartBalance;
         _lastSuccessProductId = null;
       } else {
         _lastPurchaseWasTest = false;
         _lastTestHeartBalance = null;
-        _lastSuccessProductId = purchase.productID;
+        // The success banner says that hearts were charged: only for a
+        // delivery that did add them. A replay (`granted: false`) is
+        // finished the same way but added nothing now.
+        _lastPurchaseWasReplay = !result.granted;
+        _lastSuccessProductId = result.granted ? purchase.productID : null;
       }
       notifyListeners();
     } catch (error) {
@@ -474,6 +487,7 @@ class IapService extends ChangeNotifier {
     );
     _lastSuccessProductId = null;
     _lastPurchaseWasTest = false;
+    _lastPurchaseWasReplay = false;
     _lastTestHeartBalance = null;
     if (!refusal.finishesTransaction) {
       // Held until verified: the transaction stays unfinished and is NOT
