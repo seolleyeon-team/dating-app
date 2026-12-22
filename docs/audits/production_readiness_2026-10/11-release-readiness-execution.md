@@ -24,6 +24,8 @@ verification, merge, production deploy and real-behaviour verification are separ
 | 2026-12-22 | Season / team meeting, schedule-change and stamp package reported finished by its agent (not yet re-verified by the lead on the integrated tree; nothing committed). Test-purchase package started. |
 | 2026-12-22 | ~19:15 KST: network failure (DNS) stopped the three running agents and 62 of the read-only archive downloads. No production write was in flight; the emulator lock was free afterwards; work files and progress notes intact. |
 | 2026-12-23 | ~01:30 KST: the three agents resumed from their progress notes (rights / inquiry / sign-up + Rules; blind meeting; test purchases). The archive check was rewritten as a resumable run. |
+| 2026-12-23 | Wave 1 committed (`88843221`, 99 files) and verified on a separate checkout of exactly that commit: type check clean, unit 1428 / 1428, Rules 531 / 531, Storage Rules 8 / 8, attack suite 215 / 215, Python 2438 passed / 17 skipped; emulator sweep 80 steps: 75 passed, 2 failed because of the lead's own change (stamp fixtures without the verified mailbox the new gate requires — fixed in `fbd96695`, fixture only), 1 failed with a transaction error in the chat-unread suite (re-run pending; not yet classified). Usage limit stopped the three running agents (~04:50 KST); resumed 06:20 KST. |
+| 2026-12-23 | Clean-up tools committed (`b720ed77`). **First production write of this round, 06:24 KST: the 2026-08-31 test meeting and its own dependants deleted (§6.2).** The five staging accounts that are the participants of the image-evaluation set were found on the deletion list and put on hold (§6.3). |
 
 ## 1. Holds and partial deferrals (they stay in this ledger until the owner closes them)
 
@@ -68,7 +70,7 @@ verification · merge · production · real behaviour · residual / next.
 | ID | Category | Owner input | Decision | Scope now / excluded | Package | Implementation | Verification | Merge | Production | Real behaviour | Residual / next |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | OWNER-Q-01 | ops decision | decided | Sessionless sanctioned account: purpose-bound one-use tickets for withdrawal, consent change, appeal result; general restriction stays | implement server + client; web / mail support stays | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |  |
-| OWNER-Q-02 | ops decision | decided | The 2026-08-31 meeting is a test application: delete its records | delete exactly that meeting and its own dependants; nobody re-queued, no notification, no heart, no refund; Play review meeting kept | LEAD-DATA, MEET | `NOT_STARTED` |  |  |  |  |  |
+| OWNER-Q-02 | ops decision | decided | The 2026-08-31 meeting is a test application: delete its records | delete exactly that meeting and its own dependants; nobody re-queued, no notification, no heart, no refund; Play review meeting kept | LEAD-DATA, MEET | tool `scripts/blind_test_meeting_cleanup.mjs` (`88843221`) | emulator 16 / 16 on the committed tree | pending | applied 2026-12-23 06:24 KST: 31 documents deleted, re-run `nothing_to_do` (§6.2) | read-only count after the apply: only the store-review meeting is left; `users` 23 unchanged | none |
 | OWNER-Q-03 | ops decision | decided | Recommendation must already respect the zone; a mutual choice without a shared zone opens no room; neutral message | audit every path, final-transaction re-check, wording without the other person's zones; existing rooms untouched | MATCH, CLIENT | `NOT_STARTED` |  |  |  |  |  |
 | OWNER-Q-04 | ops decision | decided | Per-item optional-consent view / change in privacy settings; rights inquiry stays open under a sanction | implement; existing consent history not rewritten, terms version not bumped | RIGHTS, CLIENT | `NOT_STARTED` |  |  |  |  |  |
 | OWNER-Q-05 | ops decision | decided | Old direct blocks are test data: no recovery | no back-fill, no bulk removal; new direct blocks shown, contact / unknown-origin never | RIGHTS (check), CLIENT | `NOT_STARTED` |  |  |  |  |  |
@@ -192,6 +194,31 @@ generation preconditions. New observation: the same three owners still have avat
 documents (4 / 4 / 3, one request `pending` since 2026-09-15), one retention state, one private-media document and one
 device-token document — recorded as LEAD-5 (not part of NEW-23; goes through the deletion pipeline, not by hand).
 
+<!-- edit-20261223b -->
+### 6.2 Test meeting of 2026-08-31 (OWNER-Q-02) — applied 2026-12-23 06:24 KST (2026-12-22T21:24Z)
+
+Tool `scripts/blind_test_meeting_cleanup.mjs` at `b720ed77`; its emulator suite 16 / 16 in the sweep of the wave-1 commit.
+
+| Step | Observed |
+|---|---|
+| Dry run | `would_delete`, no refusal; 31 documents: meeting 1, matching result 1, participants 6, public profiles 5, applications tied to it 5, ops review 1, members' notifications naming it 12. Kept: users 4, questionnaires 4, the store-review meeting |
+| Apply (`--expect-meetings 1`) | `deleted`, the same 31, exit 0 |
+| Dry run again | `nothing_to_do` (meeting not found) |
+| Read-only count afterwards | `blindMeetings` 1 (store review, `chat_open`); documents with a legacy-repair flag 0; applications 2 (was 7: 1 cancelled without a `users` document, 1 of the review fixture); deposits, replacement offers, ops reviews, slot locks, safety flags, parties 0; questionnaires 4; `users` 23 (unchanged) |
+
+Nobody was re-queued or notified; no heart moved; no refund; no backup copy. The precondition of T04 (no production
+document in a legacy status) holds as of this count.
+
+### 6.3 Hold inside the account list: participants of the image-evaluation set
+
+A local cross-check (identifiers never printed) shows that 5 of the 48 targets — the five `staging-*` Auth records of
+the staging test domain — are the participants of the image-evaluation set of 2026-08 whose 28 images the owner
+approved for evaluation use on 2026-09-11 with the instruction not to delete them. Removing these accounts through the
+deletion pipeline would empty their private-media documents (where the consent flags of that set are recorded) and
+delete their source photographs in the production bucket; the local evaluation copies would stay, without the
+server-side consent record. That is a new decision: the five are skipped (listed as protected in the local work file,
+the listed count stays 48) until the owner answers. The other 43 proceed.
+
 ## 7. Deploy log
 
 (filled per batch)
@@ -204,9 +231,9 @@ device-token document — recorded as LEAD-5 (not part of NEW-23; goes through t
 
 | Field | Value |
 |---|---|
-| Branch / last verified commit | `release/readiness-execution-20261222` / `c3f22e66` |
+| Branch / last verified commit | `release/readiness-execution-20261222` / `88843221` verified (two emulator suites fixed afterwards in `fbd96695`); `b720ed77` verification in progress |
 | Running | rights, meeta, money resumed 2026-12-23 after the outage; meetb finished (uncommitted, lead verification pending). Progress files under the work-tree tool directory `exec22/<tag>/` |
-| Production writes of this round | none yet (inventory was read-only) |
+| Production writes of this round | 1: test meeting of 2026-08-31 deleted on 2026-12-23 06:24 KST (§6.2). Do not re-run the apply; the dry run is harmless |
 | Next | read the three final reports, integrate and re-verify, commit per unit; then DATA, MATCH, RETAIN, CLIENT, HYGIENE |
 
 ## 10. Deploy recovery facts (read-only, 2026-12-22)
