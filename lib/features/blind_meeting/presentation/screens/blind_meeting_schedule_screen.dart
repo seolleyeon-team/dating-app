@@ -24,6 +24,7 @@ import '../../domain/blind_meeting_dna.dart';
 import '../../domain/blind_meeting_enums.dart';
 import '../blind_meeting_error_message.dart';
 import '../blind_meeting_route_args.dart';
+import '../blind_meeting_stable_refusal.dart';
 import '../blind_meeting_navigation.dart';
 import '../theme/blind_meeting_palette.dart';
 import '../widgets/blind_meeting_common.dart';
@@ -322,13 +323,15 @@ class _BlindMeetingScheduleScreenState
         );
         return;
       }
+      final refusal = meetingStableRefusalOf(error);
       setState(() {
         _submitting = false;
-        // 우선순위: 하트 부족 안내 → 서버 guard 문구(예: 진행 중 미팅
-        // 재신청 차단) → 일반 안내.
-        _error =
-            error is FirebaseFunctionsException &&
-                error.code == 'resource-exhausted'
+        // 우선순위: stable refusal (MEET-A-C3 재신청 차단 — 하트 차감 전에
+        // 거절된다, RIGHTS-C6) → 하트 부족 안내 → 서버 guard 문구 → 일반 안내.
+        _error = refusal != null
+            ? meetingStableRefusalMessage(refusal)
+            : error is FirebaseFunctionsException &&
+                  error.code == 'resource-exhausted'
             ? '하트가 부족해요. 3:3 블라인드 신청에는 ${HeartFeatureCosts.label(HeartFeatureCosts.blindMeeting)}가 필요해요.'
             : serverMessage.isNotEmpty
             ? serverMessage

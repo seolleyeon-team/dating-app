@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 
 import '../../../services/storage_service.dart';
+import '../../../shared/utils/student_verification_refusal.dart';
 import '../models/safety_stamp_follow_up_args.dart';
 import '../services/safety_stamp_follow_up_service.dart';
 
@@ -113,8 +114,12 @@ class _SafetyStampFollowUpScreenState extends State<SafetyStampFollowUpScreen> {
       await _showAlert('사유가 저장되었어요.');
       if (!mounted) return;
       Navigator.of(context).maybePop();
-    } catch (_) {
-      await _showAlert('사유를 저장하지 못했어요. 잠시 후 다시 시도해주세요.');
+    } catch (error) {
+      await _showAlert(
+        isStudentVerificationRequired(error)
+            ? studentVerificationRequiredMessage
+            : '사유를 저장하지 못했어요. 잠시 후 다시 시도해주세요.',
+      );
     } finally {
       if (mounted) {
         setState(() {

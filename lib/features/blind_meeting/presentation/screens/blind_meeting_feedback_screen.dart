@@ -9,6 +9,7 @@ import '../../data/blind_meeting_analytics.dart';
 import '../../data/blind_meeting_repository.dart';
 import '../../domain/blind_meeting_feedback.dart';
 import '../blind_meeting_route_args.dart';
+import '../blind_meeting_stable_refusal.dart';
 import '../theme/blind_meeting_palette.dart';
 import '../widgets/blind_meeting_common.dart';
 
@@ -74,7 +75,9 @@ class _BlindMeetingFeedbackScreenState
       setState(() => _done = true);
     } catch (error) {
       if (!mounted) return;
-      setState(() => _error = '$error');
+      setState(
+        () => _error = meetingActionErrorMessage(error, fallback: '$error'),
+      );
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
@@ -233,7 +236,12 @@ class _BlindMeetingFeedbackScreenState
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '체크하시면 운영팀이 별도로 확인하고, 관련 참가자와의 후속 연결을 막아요.',
+                      // MEET-A-C4: says what the report does now. No sanction of
+                      // anybody is automatic, so none is promised.
+                      '체크하면 신고가 접수되고, 이 미팅의 다른 참가자와는 후속 대화 선택이나 '
+                      '다음 매칭으로 다시 연결되지 않아요. 접수된 내용은 운영팀이 확인하며, '
+                      '상대에 대한 조치가 자동으로 이루어지지는 않아요.',
+                      key: const ValueKey('blind-feedback-safety-report-note'),
                       style: BlindMeetingText.caption(palette.inkSoft),
                     ),
                   ],

@@ -26,12 +26,13 @@ class SignInRefusalMemory {
     _heldTicketUsed = false;
   }
 
-  /// The last refusal whose ticket is neither used nor expired, or null.
-  static SanctionSignInRefusal? held(DateTime now) {
+  /// The last refusal whose ticket is neither used nor over (its age on the
+  /// monotonic clock), or null.
+  static SanctionSignInRefusal? held() {
     final held = _held;
     final ticket = held?.appealTicket;
     if (held == null || ticket == null) return null;
-    if (_heldTicketUsed || ticket.isExpired(now)) {
+    if (_heldTicketUsed || ticket.isExpired) {
       _held = null;
       _heldTicketUsed = false;
       return null;

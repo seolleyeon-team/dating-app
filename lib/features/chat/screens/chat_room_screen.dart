@@ -7,17 +7,20 @@ import 'package:flutter/material.dart' show Brightness, Theme;
 import 'package:flutter/services.dart';
 
 import '../models/promise_place.dart';
+import '../models/promise_schedule_change.dart';
 import '../data/promise_campus_places.dart';
 import '../services/chat_send_controller.dart';
 import '../services/chat_service.dart';
 import '../services/message_page_merger.dart';
 import '../services/promise_place_service.dart';
+import '../services/promise_schedule_change_gateway.dart';
 import '../services/safety_stamp_season_schedule_service.dart';
 import '../utils/expired_safety_stamp_cancel_gate.dart';
 import '../utils/safety_stamp_availability.dart';
 import '../utils/safety_stamp_season_pending.dart';
 import '../widgets/chat_report_block_flow.dart';
 import '../widgets/promise_place_picker_sheet.dart';
+import '../widgets/schedule_change_proposal_card.dart';
 import 'safety_stamp_screen.dart';
 import '../../../services/chat_profile_photo_service.dart';
 import '../../../services/storage_service.dart';
@@ -60,6 +63,9 @@ enum MessageType {
   promiseConfirmed,
   promiseInProgress,
   promiseCompleted,
+
+  /// A proposal to change a confirmed promise (`schedule_change_request`).
+  scheduleChange,
 }
 
 double? _readFirestoreDouble(dynamic v) {
@@ -106,6 +112,9 @@ class _ChatMessage {
   final bool isEdited;
   final DateTime? editedAt;
 
+  /// Set for [MessageType.scheduleChange] only.
+  final PromiseScheduleChange? scheduleChange;
+
   const _ChatMessage({
     required this.type,
     required this.text,
@@ -126,6 +135,7 @@ class _ChatMessage {
     this.promiseStatus,
     this.isEdited = false,
     this.editedAt,
+    this.scheduleChange,
   });
 
   bool get isExpired {
@@ -184,6 +194,7 @@ class _ChatMessage {
       promiseStatus: promiseStatus ?? this.promiseStatus,
       isEdited: isEdited ?? this.isEdited,
       editedAt: editedAt ?? this.editedAt,
+      scheduleChange: scheduleChange,
     );
   }
 }
@@ -253,6 +264,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   bool _isReady = false;
   bool _isGroupRoom = false;
   bool _isBlindMeetingRoom = false;
+  final PromiseScheduleChangeGateway _scheduleChanges =
+      PromiseScheduleChangeGateway();
+  // One schedule-change request at a time from this screen.
+  bool _scheduleChangeBusy = false;
   String? _blindMeetingId;
   bool _isSending = false;
   bool _isPartnerBlocked = false;
@@ -694,63 +709,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     }
   }
 
-  Future<void> _confirmLeaveBlindMeeting() async {
-    final meetingId = _blindMeetingId;
-    if (!_isBlindMeetingRoom || meetingId == null || meetingId.isEmpty) return;
-    final confirmed = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (dialogContext) => CupertinoAlertDialog(
-        title: const Text('미팅을 불참하고 나가시겠습니까?'),
-        content: const Padding(
-          padding: EdgeInsets.only(top: 8),
-          child: Column(
-            children: [
-              Text('하트는 다시 환불받으실 수 없습니다.'),
-              SizedBox(height: 8),
-              Text(
-                '대타는 설레연이 대신 구할게요',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: CupertinoColors.systemGrey,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('취소'),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('확인했고 나갈게요'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    try {
-      await _chatService.leaveBlindMeeting(meetingId: meetingId);
-      if (mounted) Navigator.of(context).pop();
-    } catch (_) {
-      if (!mounted) return;
-      await showCupertinoDialog<void>(
-        context: context,
-        builder: (context) => CupertinoAlertDialog(
-          content: const Text('나가기를 처리하지 못했어요. 잠시 후 다시 시도해주세요.'),
-          actions: [
-            CupertinoDialogAction(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('확인'),
-            ),
-          ],
-        ),
-      );
-    }
-  }
-
   void _showBlindParticipants(Map<String, dynamic> roomData) {
     final meetingId =
         roomData['meetingId']?.toString() ?? _blindMeetingId ?? '';
@@ -980,6 +938,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
     try {
       if (editingPromiseId != null) {
+        // Only the author's edit of a promise that is still `requested`
+        // (the service refuses anything else before it writes).
         await _chatService.updatePromise(
           roomId: _roomId,
           promiseId: editingPromiseId,
@@ -1007,24 +967,163 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         placeLat: result.placeLat,
         placeLng: result.placeLng,
       );
-    } catch (e) {
+    } catch (error) {
       if (!mounted) return;
-      await showCupertinoDialog<void>(
-        context: context,
-        builder: (context) => CupertinoAlertDialog(
-          title: const Text('약속 요청을 보내지 못했어요'),
-          content: Text(
-            '저장 중 문제가 생겼어요. Firestore 규칙과 네트워크 상태를 확인한 뒤 다시 시도해주세요.\n\n$e',
-          ),
-          actions: [
-            CupertinoDialogAction(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('확인'),
-            ),
-          ],
-        ),
+      // Never the raw error: it can carry paths and ids.
+      await _showPromiseNotice(
+        title: editingPromiseId != null ? '약속을 수정하지 못했어요' : '약속 요청을 보내지 못했어요',
+        message: error is PromiseEditNotAllowed
+            ? error.userMessage
+            : '네트워크 상태를 확인한 뒤 다시 시도해 주세요.',
       );
     }
+  }
+
+  Future<void> _showPromiseNotice({
+    required String title,
+    required String message,
+  }) {
+    return showCupertinoDialog<void>(
+      context: context,
+      builder: (context) => CupertinoAlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// MEET-B-C3: a CONFIRMED promise is changed by a proposal the other party
+  /// accepts. Nothing of the confirmed schedule is written here — until the
+  /// server records `accepted`, the banner, the stamp entry and the reminder
+  /// keep the confirmed time.
+  Future<void> _proposeScheduleChange(_ChatMessage message) async {
+    final promiseId = message.promiseId;
+    if (promiseId == null || _currentUserId == null || _roomId.isEmpty) return;
+    if (_scheduleChangeBusy) return;
+
+    final result = await showCupertinoModalPopup<_PromiseFormResult>(
+      context: context,
+      builder: (context) => _PromiseCreateBottomSheet(
+        initialDateTime: message.promiseDateTime,
+        initialCategory: message.promiseCategory,
+        initialPlace: message.promisePlace,
+        initialPlaceId: message.promisePlaceId,
+        campusLifeZones: _currentUserCampusLifeZones,
+      ),
+    );
+    if (result == null || !mounted) return;
+
+    // One request id for this user action: "try again" sends the same one,
+    // so a request that did reach the server is answered, not repeated.
+    final clientRequestId = PromiseScheduleChangeGateway.newClientRequestId();
+    while (mounted) {
+      setState(() => _scheduleChangeBusy = true);
+      ScheduleChangeException? failure;
+      try {
+        await _scheduleChanges.propose(
+          roomId: _roomId,
+          promiseId: promiseId,
+          clientRequestId: clientRequestId,
+          dateTime: result.dateTime,
+          place: result.place,
+          placeCategory: result.placeCategory,
+          placeId: result.placeId,
+          placeAddress: result.placeAddress,
+          placeLat: result.placeLat,
+          placeLng: result.placeLng,
+        );
+      } catch (error) {
+        failure = ScheduleChangeException.fromError(error);
+      } finally {
+        if (mounted) setState(() => _scheduleChangeBusy = false);
+      }
+      if (!mounted) return;
+      if (failure == null) {
+        await _showPromiseNotice(
+          title: '일정 변경을 제안했어요',
+          message: '상대방이 수락하면 일정이 바뀌어요. 그 전까지는 확정된 일정이 그대로 유지돼요.',
+        );
+        return;
+      }
+      final retry = await _showScheduleChangeFailure(
+        title: '일정 변경을 제안하지 못했어요',
+        failure: failure,
+      );
+      if (!retry) return;
+    }
+  }
+
+  Future<void> _respondScheduleChange(
+    PromiseScheduleChange proposal,
+    ScheduleChangeAction action,
+  ) async {
+    if (_roomId.isEmpty || _scheduleChangeBusy) return;
+    setState(() => _scheduleChangeBusy = true);
+    ScheduleChangeAnswer? answer;
+    ScheduleChangeException? failure;
+    try {
+      answer = await _scheduleChanges.respond(
+        roomId: _roomId,
+        promiseId: proposal.promiseId,
+        proposalId: proposal.proposalId,
+        action: action,
+      );
+    } catch (error) {
+      failure = ScheduleChangeException.fromError(error);
+    } finally {
+      if (mounted) setState(() => _scheduleChangeBusy = false);
+    }
+    if (!mounted) return;
+    if (failure != null) {
+      await _showScheduleChangeFailure(
+        title: '처리하지 못했어요',
+        failure: failure,
+        offerRetry: false,
+      );
+      return;
+    }
+    // `expired` is an answer, not an error: nothing changed.
+    if (answer?.status == ScheduleChangeStatus.expired) {
+      await _showPromiseNotice(
+        title: '제안의 유효 시간이 지났어요',
+        message: '이 제안은 더 이상 적용할 수 없어요. 확정된 일정은 그대로예요.',
+      );
+    }
+  }
+
+  /// Shows the message of a stable refusal. True when the user asked to send
+  /// the same request again (only offered when the request may not have been
+  /// answered).
+  Future<bool> _showScheduleChangeFailure({
+    required String title,
+    required ScheduleChangeException failure,
+    bool offerRetry = true,
+  }) async {
+    final retry = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (context) => CupertinoAlertDialog(
+        title: Text(title),
+        content: Text(failure.userMessage),
+        actions: [
+          if (offerRetry && failure.canRetry)
+            CupertinoDialogAction(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('다시 시도'),
+            ),
+          CupertinoDialogAction(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+    return retry == true;
   }
 
   /// 약속 동작 실패를 조용히 삼키지 않는다.
@@ -1150,6 +1249,20 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
 
     final isEdited = data['isEdited'] == true;
     final promiseStatus = data['status']?.toString();
+
+    final scheduleChange = PromiseScheduleChange.fromMessage(data);
+    if (scheduleChange != null) {
+      // A proposal card. It is NOT a promise message: it never merges into
+      // the promise card and never moves the confirmed time shown there.
+      return _ChatMessage(
+        type: MessageType.scheduleChange,
+        text: text,
+        time: '',
+        sortDateTime: createdAt,
+        senderId: senderId,
+        scheduleChange: scheduleChange,
+      );
+    }
 
     if (type == 'promise_request') {
       return _ChatMessage(
@@ -1458,6 +1571,17 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                               final allMessages = _mergeMessages(
                                 mappedMessages,
                               );
+                              // Promises with a proposal the card still shows
+                              // as pending: their "change schedule" entry is
+                              // hidden, the pending card is shown instead.
+                              final pendingScheduleChangePromiseIds = <String>{
+                                for (final message in allMessages)
+                                  if (message.scheduleChange?.shownStatus(
+                                        _currentNow,
+                                      ) ==
+                                      ScheduleChangeStatus.pending)
+                                    message.scheduleChange!.promiseId,
+                              };
 
                               if (allMessages.isEmpty) {
                                 return const SliverToBoxAdapter(
@@ -1498,9 +1622,36 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                                       index,
                                     ) {
                                       final message = allMessages[index];
+                                      final confirmedPromiseId =
+                                          message.type ==
+                                              MessageType.promiseConfirmed
+                                          ? message.promiseId
+                                          : null;
 
                                       return _MessageItem(
                                         message: message,
+                                        viewerId: _currentUserId ?? '',
+                                        displayNow: _currentNow,
+                                        scheduleChangeBusy: _scheduleChangeBusy,
+                                        onScheduleChangeAction:
+                                            _respondScheduleChange,
+                                        onProposeScheduleChange:
+                                            showScheduleChangeEntry(
+                                              confirmedDateTime:
+                                                  confirmedPromiseId == null
+                                                  ? null
+                                                  : message.promiseDateTime,
+                                              hasPendingProposal:
+                                                  pendingScheduleChangePromiseIds
+                                                      .contains(
+                                                        confirmedPromiseId,
+                                                      ),
+                                              displayNow: _currentNow,
+                                            )
+                                            ? () => _proposeScheduleChange(
+                                                message,
+                                              )
+                                            : null,
                                         avatarUrl: isBlindMeeting
                                             ? ''
                                             : _partnerDisplayAvatarUrl ??
@@ -1577,7 +1728,6 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           'blind_meeting_group',
                       onBlindParticipants: () =>
                           _showBlindParticipants(roomData ?? const {}),
-                      onLeaveBlindMeeting: _confirmLeaveBlindMeeting,
                       onPromiseTap: _isGroupRoom
                           ? null
                           : () => _openPromiseSheet(),
@@ -1758,7 +1908,6 @@ class _Header extends StatelessWidget {
   final VoidCallback? onProfileTap;
   final bool showBlindMeetingActions;
   final VoidCallback? onBlindParticipants;
-  final VoidCallback? onLeaveBlindMeeting;
 
   const _Header({
     required this.name,
@@ -1769,7 +1918,6 @@ class _Header extends StatelessWidget {
     this.onProfileTap,
     this.showBlindMeetingActions = false,
     this.onBlindParticipants,
-    this.onLeaveBlindMeeting,
   });
 
   @override
@@ -1933,26 +2081,6 @@ class _Header extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (showBlindMeetingActions) ...[
-                  const SizedBox(width: 8),
-                  CupertinoButton(
-                    padding: EdgeInsets.zero,
-                    onPressed: onLeaveBlindMeeting,
-                    child: Container(
-                      width: 40,
-                      height: 40,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: buttonBg,
-                      ),
-                      child: Icon(
-                        CupertinoIcons.escape,
-                        size: 22,
-                        color: CupertinoColors.systemRed.resolveFrom(context),
-                      ),
-                    ),
-                  ),
-                ],
               ],
             ),
           ),
@@ -2022,15 +2150,30 @@ class _MessageItem extends StatelessWidget {
   final VoidCallback? onDeletePromise;
   final VoidCallback? onOpenProfile;
 
+  /// The signed-in user and the screen's display clock (proposal cards).
+  final String viewerId;
+  final DateTime displayNow;
+  final bool scheduleChangeBusy;
+  final void Function(PromiseScheduleChange, ScheduleChangeAction)?
+  onScheduleChangeAction;
+
+  /// Null when the "change schedule" entry is not offered.
+  final VoidCallback? onProposeScheduleChange;
+
   const _MessageItem({
     required this.message,
     required this.avatarUrl,
+    required this.viewerId,
+    required this.displayNow,
     this.isBlindMeeting = false,
     this.onApprovePromise,
     this.onRejectPromise,
     this.onEditPromise,
     this.onDeletePromise,
     this.onOpenProfile,
+    this.scheduleChangeBusy = false,
+    this.onScheduleChangeAction,
+    this.onProposeScheduleChange,
   });
 
   @override
@@ -2062,12 +2205,9 @@ class _MessageItem extends StatelessWidget {
       case MessageType.promiseConfirmed:
         return _PromiseConfirmedBanner(
           message: message,
-          // 수정은 약속 문서와 이 카드 메시지를 한 트랜잭션으로 고친다. 수락한
-          // 쪽이 고치면 카드의 senderId 가 바뀌는데, 메시지 규칙
-          // (onlyPromiseMessageLifecycleUpdate)은 senderId 변경을 거부하므로
-          // 그 트랜잭션은 항상 실패한다. 규칙이 그 경로를 열기 전까지는
-          // 실패할 수밖에 없는 버튼을 제안자에게만 활성화한다.
-          onEdit: message.isMineRequest ? onEditPromise : null,
+          // AUD-07: a confirmed schedule is never edited in place. Either
+          // party PROPOSES a change; it applies when the other one accepts.
+          onProposeChange: onProposeScheduleChange,
           // 약속 삭제(취소)는 제안한 사람만 할 수 있다.
           // 규칙(promiseStatusTransitionOk)과 같은 조건이어야 상대에게
           // 눌러도 아무 일이 안 일어나는 버튼을 보여주지 않는다.
@@ -2077,6 +2217,15 @@ class _MessageItem extends StatelessWidget {
         return _PromiseInProgressBanner(message: message);
       case MessageType.promiseCompleted:
         return _PromiseCompletedBanner(message: message);
+      case MessageType.scheduleChange:
+        final proposal = message.scheduleChange!;
+        return ScheduleChangeProposalCard(
+          proposal: proposal,
+          viewerId: viewerId,
+          displayNow: displayNow,
+          busy: scheduleChangeBusy,
+          onAction: (action) => onScheduleChangeAction?.call(proposal, action),
+        );
     }
   }
 }
@@ -2534,12 +2683,15 @@ class _PromiseRequestMessage extends StatelessWidget {
 
 class _PromiseConfirmedBanner extends StatelessWidget {
   final _ChatMessage message;
-  final VoidCallback? onEdit;
+
+  /// Opens the schedule-change proposal. Null: no entry (a proposal is
+  /// pending, or the confirmed time is 15 minutes away or closer).
+  final VoidCallback? onProposeChange;
   final VoidCallback? onDelete;
 
   const _PromiseConfirmedBanner({
     required this.message,
-    this.onEdit,
+    this.onProposeChange,
     this.onDelete,
   });
 
@@ -2626,19 +2778,21 @@ class _PromiseConfirmedBanner extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  CupertinoButton(
-                    padding: EdgeInsets.zero,
-                    onPressed: onEdit,
-                    child: const Text(
-                      '약속 수정',
-                      style: TextStyle(
-                        fontFamily: 'Pretendard',
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: _AppColors.primary,
+                  if (onProposeChange != null)
+                    CupertinoButton(
+                      key: const ValueKey('promise-propose-schedule-change'),
+                      padding: EdgeInsets.zero,
+                      onPressed: onProposeChange,
+                      child: const Text(
+                        '일정 변경 제안',
+                        style: TextStyle(
+                          fontFamily: 'Pretendard',
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: _AppColors.primary,
+                        ),
                       ),
                     ),
-                  ),
                   CupertinoButton(
                     padding: EdgeInsets.zero,
                     onPressed: onDelete,

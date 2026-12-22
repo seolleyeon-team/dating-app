@@ -111,14 +111,6 @@ class ChatService {
     return _firestore.collection('chat_rooms').doc(roomId).snapshots();
   }
 
-  /// 블라인드 3:3 미팅 전용 이탈. 멤버십과 대타 충원은 서버만 변경한다.
-  Future<void> leaveBlindMeeting({required String meetingId}) async {
-    await _functions.httpsCallable('blindMeetingAction').call<dynamic>({
-      'action': 'leaveBlindMeeting',
-      'meetingId': meetingId,
-    });
-  }
-
   Future<bool> cancelExpiredIncompleteSafetyStamp({
     required String roomId,
     required String promiseId,
@@ -348,6 +340,13 @@ class ChatService {
     return promiseRef.id;
   }
 
+  /// The author's in-place edit of a promise that is still `requested`.
+  ///
+  /// AUD-07 / RIGHTS-C7: `requestedBy` / `requestedTo` never change through
+  /// a client and a `confirmed` promise is never written back to
+  /// `requested`. A confirmed schedule is changed only by a PROPOSAL the
+  /// other party accepts (`PromiseScheduleChangeGateway`); this method
+  /// refuses it with [PromiseEditNotAllowed] before any write.
   Future<void> updatePromise({
     required String roomId,
     required String promiseId,
@@ -370,22 +369,13 @@ class ChatService {
       }
 
       final oldData = promiseSnap.data()!;
+      final refusal = promiseInPlaceEditRefusal(oldData, editedBy: editedBy);
+      if (refusal != null) throw refusal;
+
       final messageId = oldData['messageId']?.toString();
       final messageRef = messageId != null && messageId.isNotEmpty
           ? roomRef.collection('messages').doc(messageId)
           : null;
-
-      final oldRequestedBy = oldData['requestedBy']?.toString() ?? '';
-      final oldRequestedTo = oldData['requestedTo']?.toString() ?? '';
-
-      String newRequestedTo;
-      if (editedBy == oldRequestedBy) {
-        newRequestedTo = oldRequestedTo;
-      } else if (editedBy == oldRequestedTo) {
-        newRequestedTo = oldRequestedBy;
-      } else {
-        throw Exception('수정 권한이 없는 사용자입니다.');
-      }
 
       final extras = _promisePlaceExtras(
         placeId: placeId,
@@ -394,30 +384,24 @@ class ChatService {
         placeLng: placeLng,
       );
 
+      // Neither the author pair nor the status is written.
       tx.update(promiseRef, {
-        'requestedBy': editedBy,
-        'requestedTo': newRequestedTo,
         'dateTime': Timestamp.fromDate(dateTime),
         'place': place,
         'placeCategory': placeCategory,
         ...extras,
-        'status': 'requested',
-        'acceptedAt': null,
         'updatedAt': FieldValue.serverTimestamp(),
         'isEdited': true,
         'editedAt': FieldValue.serverTimestamp(),
       });
 
       if (messageRef != null) {
+        // The card keeps its author (`senderId`) and its type.
         tx.update(messageRef, {
-          'senderId': editedBy,
-          'type': 'promise_request',
-          'text': '약속 요청',
           'dateTime': Timestamp.fromDate(dateTime),
           'place': place,
           'placeCategory': placeCategory,
           ...extras,
-          'status': 'requested',
           'updatedAt': FieldValue.serverTimestamp(),
           'isEdited': true,
           'editedAt': FieldValue.serverTimestamp(),
@@ -425,7 +409,6 @@ class ChatService {
       }
 
       tx.set(roomRef, {
-        'activePromise': FieldValue.delete(),
         'lastMessage': '약속이 수정되었어요',
         'lastMessageAt': FieldValue.serverTimestamp(),
         'updatedAt': FieldValue.serverTimestamp(),
@@ -624,4 +607,45 @@ class ChatService {
       return null;
     }
   }
+}
+
+/// Why a promise cannot be edited in place by this caller.
+enum PromiseEditRefusal {
+  /// The promise is confirmed (or further): its schedule changes only by a
+  /// proposal the other party accepts.
+  notRequested,
+
+  /// Only the author of a requested promise edits it in place.
+  notAuthor,
+}
+
+class PromiseEditNotAllowed implements Exception {
+  const PromiseEditNotAllowed(this.refusal);
+
+  final PromiseEditRefusal refusal;
+
+  String get userMessage => switch (refusal) {
+    PromiseEditRefusal.notRequested =>
+      '확정된 약속은 바로 수정할 수 없어요. 일정 변경을 제안하고 상대방이 수락하면 바뀌어요.',
+    PromiseEditRefusal.notAuthor => '아직 수락되지 않은 약속은 제안한 사람만 수정할 수 있어요.',
+  };
+
+  @override
+  String toString() => 'PromiseEditNotAllowed(${refusal.name})';
+}
+
+/// The check `updatePromise` makes on the stored promise before it writes.
+/// Null when [editedBy] is the author of a promise that is still requested.
+PromiseEditNotAllowed? promiseInPlaceEditRefusal(
+  Map<String, dynamic> promise, {
+  required String editedBy,
+}) {
+  if (promise['status']?.toString() != 'requested') {
+    return const PromiseEditNotAllowed(PromiseEditRefusal.notRequested);
+  }
+  final requestedBy = promise['requestedBy']?.toString() ?? '';
+  if (editedBy.isEmpty || editedBy != requestedBy) {
+    return const PromiseEditNotAllowed(PromiseEditRefusal.notAuthor);
+  }
+  return null;
 }

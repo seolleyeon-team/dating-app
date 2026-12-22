@@ -23,6 +23,7 @@ Map<String, Object?> _response({
   Object? appeal,
   bool normalised = false,
   bool storedStatusActive = false,
+  Object? restriction = _derived,
 }) {
   return <String, Object?>{
     'serverNow': _serverNow.millisecondsSinceEpoch,
@@ -30,9 +31,27 @@ Map<String, Object?> _response({
     'normalised': normalised,
     'storedStatusActive': storedStatusActive,
     'sanction': sanction,
+    // The server's decision (RIGHTS / OWNER-Q-08): only an active account
+    // whose stored status is active is "not in force".
+    'restriction': identical(restriction, _derived)
+        ? <String, Object?>{
+            'inForce': !(state == 'active' && storedStatusActive),
+            'kind': switch (state) {
+              'active' => storedStatusActive ? 'none' : 'pending_restore',
+              'banned' => 'permanent_ban',
+              'suspended' => 'timed_suspension',
+              'withdrawn' => 'deletion_pending',
+              _ => 'inactive',
+            },
+            'endsAtMs': state == 'suspended' ? 1797000000000 : null,
+            'remainingMs': state == 'suspended' ? 90000 : null,
+          }
+        : restriction,
     'appeal': appeal,
   };
 }
+
+const Object _derived = Object();
 
 FirebaseFunctionsException _error(String code, [Object? details]) {
   return FirebaseFunctionsException(
@@ -80,6 +99,61 @@ void main() {
       expect(parsed.sanction!.categoryCode, 'harassment');
       expect(parsed.sanction!.endsAt!.millisecondsSinceEpoch, 1797000000000);
       expect(parsed.appeal, isNull);
+      expect(parsed.restriction.inForce, isTrue);
+      expect(parsed.restriction.kind, AccountRestrictionKind.timedSuspension);
+      expect(parsed.restriction.endsAt!.millisecondsSinceEpoch, 1797000000000);
+      expect(parsed.restriction.remaining, const Duration(seconds: 90));
+    });
+
+    test('the restriction is the decision; an answer without it is no '
+        'answer', () {
+      // No `restriction`, or one without a boolean `inForce`: never "active".
+      for (final restriction in <Object?>[
+        null,
+        'none',
+        <String, Object?>{},
+        <String, Object?>{'inForce': 'false', 'kind': 'none'},
+        <String, Object?>{'kind': 'none'},
+      ]) {
+        expect(
+          AccountStateRefresh.fromCallable(
+            _response(
+              state: 'active',
+              sanction: null,
+              storedStatusActive: true,
+              restriction: restriction,
+            ),
+          ),
+          isNull,
+          reason: '$restriction',
+        );
+      }
+
+      // `inForce` wins over what `state` alone would suggest.
+      final pendingRestore = AccountStateRefresh.fromCallable(
+        _response(state: 'active', sanction: null),
+      )!;
+      expect(pendingRestore.state, AccountServerState.active);
+      expect(pendingRestore.isRestricted, isTrue);
+      expect(
+        pendingRestore.restriction.kind,
+        AccountRestrictionKind.pendingRestore,
+      );
+
+      // An unknown kind stays in force; a bad remaining time is "none given".
+      final odd = AccountStateRefresh.fromCallable(
+        _response(
+          restriction: <String, Object?>{
+            'inForce': true,
+            'kind': 'brand_new_kind',
+            'endsAtMs': 'soon',
+            'remainingMs': -5,
+          },
+        ),
+      )!;
+      expect(odd.isRestricted, isTrue);
+      expect(odd.restriction.endsAt, isNull);
+      expect(odd.restriction.remaining, isNull);
     });
 
     test(
@@ -146,12 +220,17 @@ void main() {
       expect(parsed.sanction, isNull);
     });
 
-    test('withdrawn / inactive are not sanctions', () {
+    // CHANGED (OWNER-Q-08). Before: `isRestricted` was derived from `state`
+    // on the client and read false here. It is the server's
+    // `restriction.inForce` now, which stays true for these states; they
+    // still carry no sanction notice.
+    test('withdrawn / inactive are not sanctions, and the server keeps them '
+        'out', () {
       for (final state in ['withdrawn', 'inactive']) {
         final parsed = AccountStateRefresh.fromCallable(
           _response(state: state, sanction: null),
         )!;
-        expect(parsed.isRestricted, isFalse, reason: state);
+        expect(parsed.isRestricted, isTrue, reason: state);
         expect(parsed.sanction, isNull, reason: state);
       }
     });
@@ -419,40 +498,42 @@ void main() {
   });
 
   group('refusal memory (process memory only)', () {
-    test('a ticket stays usable until it expires', () {
+    // CHANGED (T02). Before: `held(DateTime)` compared the ticket's
+    // `expiresAtMs` with a wall clock. The age is monotonic now.
+    test('a ticket stays usable until it is 30 minutes old (monotonic)', () {
+      var monotonic = Duration.zero;
+      sanctionMonotonicNow = () => monotonic;
+      addTearDown(resetSanctionMonotonicNow);
       final refusal = _refusal();
       SignInRefusalMemory.remember(refusal);
 
-      expect(
-        SignInRefusalMemory.held(_serverNow.add(const Duration(minutes: 29))),
-        same(refusal),
-      );
-      expect(
-        SignInRefusalMemory.held(_serverNow.add(const Duration(minutes: 30))),
-        isNull,
-      );
+      monotonic = const Duration(minutes: 29);
+      expect(SignInRefusalMemory.held(), same(refusal));
+      monotonic = const Duration(minutes: 30);
+      expect(SignInRefusalMemory.held(), isNull);
       // Expired once, gone for good.
-      expect(SignInRefusalMemory.held(_serverNow), isNull);
+      monotonic = Duration.zero;
+      expect(SignInRefusalMemory.held(), isNull);
     });
 
     test('a refusal without a ticket never replaces a held ticket', () {
       final withTicket = _refusal();
       SignInRefusalMemory.remember(withTicket);
       SignInRefusalMemory.remember(_refusal(withTicket: false));
-      expect(SignInRefusalMemory.held(_serverNow), same(withTicket));
+      expect(SignInRefusalMemory.held(), same(withTicket));
     });
 
     test('a used ticket is not offered again; a newer one replaces it', () {
       final first = _refusal();
       SignInRefusalMemory.remember(first);
       SignInRefusalMemory.markTicketUsed(first.appealTicket!);
-      expect(SignInRefusalMemory.held(_serverNow), isNull);
+      expect(SignInRefusalMemory.held(), isNull);
 
       final second = _refusal(
         ticket: 'ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210-_ZyXwV',
       );
       SignInRefusalMemory.remember(second);
-      expect(SignInRefusalMemory.held(_serverNow), same(second));
+      expect(SignInRefusalMemory.held(), same(second));
     });
 
     test('one error object is presented once', () {
@@ -479,7 +560,7 @@ void main() {
       SignInRefusalMemory.claimPresentation(error);
 
       SignInRefusalMemory.clear();
-      expect(SignInRefusalMemory.held(_serverNow), isNull);
+      expect(SignInRefusalMemory.held(), isNull);
       expect(SignInRefusalMemory.claimPresentation(error), isTrue);
     });
 

@@ -145,6 +145,8 @@ class RouteNames {
   static const String sentHearts = '/profile/sent-hearts';
   static const String settings = '/profile/settings';
   static const String accountManagement = '/profile/account-management';
+  static const String consentSettings = '/profile/consent-settings';
+  static const String privacyRightsInquiry = '/profile/privacy-rights-inquiry';
   static const String notificationSettings = '/profile/notification-settings';
   static const String safetyStampLogs = '/profile/safety-stamp-logs';
   static const String contactBlock = '/profile/contact-block';

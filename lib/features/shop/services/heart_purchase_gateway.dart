@@ -13,13 +13,87 @@ import 'heart_products.dart';
 class HeartGrantResult {
   final bool granted;
   final bool alreadyGranted;
+
+  /// Always the REAL balance. A test purchase does not change it.
   final int heartBalance;
+
+  /// MONEY-C1: the server decided, from the store's own answer, that this
+  /// was a test purchase of a designated account and credited the TEST
+  /// wallet. The client never decides or says this.
+  final bool isTestPurchase;
+
+  /// The test balance, only when the server returned it for a test purchase.
+  /// Never added to [heartBalance].
+  final int? testHeartBalance;
 
   const HeartGrantResult({
     required this.granted,
     required this.alreadyGranted,
     required this.heartBalance,
+    this.isTestPurchase = false,
+    this.testHeartBalance,
   });
+
+  /// Null when the answer does not carry the real balance.
+  static HeartGrantResult? fromCallable(Object? raw) {
+    if (raw is! Map) return null;
+    final balance = raw['heartBalance'];
+    if (balance is! num) return null;
+    final isTest = raw['heartWallet'] == 'test' || raw['testPurchase'] == true;
+    final testBalance = raw['testHeartBalance'];
+    return HeartGrantResult(
+      granted: raw['granted'] == true,
+      alreadyGranted: raw['alreadyGranted'] == true,
+      heartBalance: balance.toInt(),
+      isTestPurchase: isTest,
+      testHeartBalance: isTest && testBalance is num
+          ? testBalance.toInt()
+          : null,
+    );
+  }
+}
+
+/// The stable refusals of `grantPurchasedHearts` (MONEY-C1,
+/// `failed-precondition` + `details.code`). Every other error keeps the
+/// store transaction unfinished so the store delivers it again.
+enum HeartGrantRefusal {
+  /// `IAP_TEST_PURCHASE_NOT_ALLOWED`: nothing was granted and nothing will
+  /// be on a retry. Finish the transaction, do not retry.
+  testPurchaseNotAllowed,
+
+  /// `IAP_PURCHASE_VERIFICATION_PENDING`: the store has not confirmed the
+  /// payment (or its environment) yet. Do NOT finish the transaction; the
+  /// same purchase is delivered again later and granted exactly once.
+  verificationPending,
+
+  /// `IAP_PURCHASE_VOIDED`: refunded / cancelled by the store. Finish the
+  /// transaction, do not retry.
+  voided;
+
+  /// Whether the store transaction is finished after this refusal.
+  bool get finishesTransaction => this != verificationPending;
+
+  String get userMessage => switch (this) {
+    HeartGrantRefusal.testPurchaseNotAllowed =>
+      '테스트(샌드박스) 결제는 이 계정에서 사용할 수 없어요. 하트는 지급되지 않았어요.',
+    HeartGrantRefusal.verificationPending =>
+      '결제가 아직 스토어에서 확인되지 않았어요. 확인이 끝나면 하트가 지급되니 잠시 후 다시 확인해 주세요.',
+    HeartGrantRefusal.voided => '스토어에서 환불되었거나 취소된 결제예요. 하트는 지급되지 않아요.',
+  };
+}
+
+/// The stable refusal [error] carries, or null. `details.code` only.
+HeartGrantRefusal? heartGrantRefusalOf(Object error) {
+  if (error is! FirebaseFunctionsException) return null;
+  final details = error.details;
+  if (details is! Map) return null;
+  return switch (details['code']?.toString()) {
+    'IAP_TEST_PURCHASE_NOT_ALLOWED' => HeartGrantRefusal.testPurchaseNotAllowed,
+    'IAP_PURCHASE_VERIFICATION_PENDING' =>
+      HeartGrantRefusal.verificationPending,
+    'IAP_PURCHASE_VOIDED' => HeartGrantRefusal.voided,
+    _ => null,
+  };
 }
 
 /// 서버의 신뢰 경로로 StoreKit transaction을 전송합니다.
@@ -108,21 +182,14 @@ class HeartPurchaseGateway {
     if (raw is! Map) {
       throw StateError('하트 지급 서버의 응답 형식이 올바르지 않아요.');
     }
-    final data = Map<String, dynamic>.from(raw);
-    final balance = (data['heartBalance'] as num?)?.toInt();
-    if (balance == null) {
+    final result = HeartGrantResult.fromCallable(raw);
+    if (result == null) {
       throw StateError('하트 잔액을 확인하지 못했어요.');
     }
-
-    final result = HeartGrantResult(
-      granted: data['granted'] == true,
-      alreadyGranted: data['alreadyGranted'] == true,
-      heartBalance: balance,
-    );
     _debugLog(
       '[${platform.name.toUpperCase()}] server grant confirmed '
       'granted=${result.granted} alreadyGranted=${result.alreadyGranted} '
-      'balance=${result.heartBalance}',
+      'balance=${result.heartBalance} test=${result.isTestPurchase}',
     );
     return result;
   }

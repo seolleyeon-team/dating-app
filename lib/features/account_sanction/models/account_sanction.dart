@@ -1,6 +1,30 @@
 import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 import 'package:cloud_functions/cloud_functions.dart'
     show FirebaseFunctionsException;
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
+final Stopwatch _processStopwatch = Stopwatch()..start();
+
+Duration _processElapsed() => _processStopwatch.elapsed;
+
+/// OWNER-Q-08 / T02: the ONLY time source of this feature. Monotonic time
+/// since the process started — it is not the wall clock and does not move
+/// when the user changes the device date, time or time zone.
+///
+/// It measures how long ago a server answer arrived (to draw the remaining
+/// time the SERVER reported and to know when to ask again) and how old a
+/// ticket is. It never decides that a restriction is over: only an answer of
+/// `refreshMyAccountState` with `restriction.inForce == false` does.
+///
+/// Tests replace it to move time without a real wait; production code only
+/// reads it.
+Duration Function() sanctionMonotonicNow = _processElapsed;
+
+/// Restores the production time source (tests).
+@visibleForTesting
+void resetSanctionMonotonicNow() {
+  sanctionMonotonicNow = _processElapsed;
+}
 
 /// FND-HIDE-4: what the client may know about a moderation sanction.
 ///
@@ -69,47 +93,6 @@ DateTime? _dateTimeFromEpochMs(Object? value) {
   final ms = value.toInt();
   if (ms <= 0 || ms > _maxEpochMs) return null;
   return DateTime.fromMillisecondsSinceEpoch(ms);
-}
-
-/// `moderationActionType` values of a suspension that carries an end time
-/// (functions/src/accountStatePolicy.ts TIMED_SUSPENSION_ACTION_TYPES).
-const Set<String> _timedSuspensionActionTypes = <String>{
-  'temporary_suspension',
-  'investigation_restriction',
-};
-
-/// A time-bound suspension whose end has been reached. The same rule as the
-/// server's `isEndedTimedSuspension`: status "suspended", a timed action type
-/// and a valid `suspensionEndsAt` that is not in the future. Anything else is
-/// NOT ended (fail closed).
-bool isEndedTimedSuspension(Map<String, dynamic>? data, {DateTime? now}) {
-  if (data == null) return false;
-  if (_normalized(data['status']) != 'suspended') return false;
-  if (!_timedSuspensionActionTypes.contains(
-    _normalized(data['moderationActionType']),
-  )) {
-    return false;
-  }
-  final endsAt = _dateTimeOf(data['suspensionEndsAt']);
-  if (endsAt == null) return false;
-  return !(now ?? DateTime.now()).isBefore(endsAt);
-}
-
-/// The account data as it reads once an ended timed suspension is
-/// disregarded: the three fields that suspension wrote are read as restored
-/// (the server normalises the stored document later). The same map when
-/// there is no ended suspension.
-Map<String, dynamic> withEndedSuspensionCleared(
-  Map<String, dynamic> data, {
-  DateTime? now,
-}) {
-  if (!isEndedTimedSuspension(data, now: now)) return data;
-  return <String, dynamic>{
-    ...data,
-    'status': 'active',
-    'loginDisabled': false,
-    'isActive': true,
-  };
 }
 
 class AccountSanctionNotice {
@@ -194,21 +177,18 @@ class AccountSanctionNotice {
     );
   }
 
-  /// The sanction on the caller's own `users/{uid}` document, or null when
-  /// the document carries none.
+  /// The sanction the caller's own `users/{uid}` document carries, or null
+  /// when the STORED status is neither suspended nor banned.
   ///
-  /// A time-bound suspension whose `suspensionEndsAt` has passed is NOT a
-  /// sanction any more (the server reads it the same way and normalises the
-  /// document later), so the user is never held on the sanction screen by a
-  /// stale document.
-  static AccountSanctionNotice? fromUserDocument(
-    Map<String, dynamic>? data, {
-    DateTime? now,
-  }) {
+  /// OWNER-Q-08 / T02: no time is compared here. A timed suspension whose
+  /// `suspensionEndsAt` looks passed on this device is still a sanction: the
+  /// server restores the stored status when the suspension really ended
+  /// (`refreshMyAccountState`, or its schedule), and only then does this
+  /// read as "no sanction". The end time is carried for display only.
+  static AccountSanctionNotice? fromUserDocument(Map<String, dynamic>? data) {
     if (data == null) return null;
     final status = _normalized(data['status']);
     if (status != 'suspended' && status != 'banned') return null;
-    if (isEndedTimedSuspension(data, now: now)) return null;
 
     final actionType = _normalized(data['moderationActionType']);
     final endsAt = _dateTimeOf(data['suspensionEndsAt']);
@@ -236,20 +216,98 @@ class AccountSanctionNotice {
   }
 }
 
+/// How long a ticket of a refused sign-in lives on the server
+/// (functions/src/safety/appeals.ts `SAFETY_APPEAL_TICKET_TTL_MS`).
+const Duration sanctionTicketLifetime = Duration(minutes: 30);
+
 /// The single-use, short-lived appeal ticket of a refused sign-in.
 ///
 /// MEMORY ONLY: never persisted, logged, sent to analytics / crash reports or
 /// placed in a route name or URL. [toString] is redacted for that reason.
+///
+/// Its age is measured on the monotonic clock from the moment it was
+/// received; the wall clock is never read. The age only stops the client
+/// from offering a ticket the server will refuse anyway — the server alone
+/// decides whether a ticket is valid.
 class SafetyAppealTicket {
-  const SafetyAppealTicket({required this.value, required this.expiresAt});
+  SafetyAppealTicket({required this.value})
+    : _receivedAt = sanctionMonotonicNow();
 
   final String value;
-  final DateTime expiresAt;
+  final Duration _receivedAt;
 
-  bool isExpired(DateTime now) => !now.isBefore(expiresAt);
+  bool get isExpired =>
+      sanctionMonotonicNow() - _receivedAt >= sanctionTicketLifetime;
 
   @override
   String toString() => 'SafetyAppealTicket(redacted)';
+}
+
+/// What one rights ticket may be used for (`rightsTicketAction.action`).
+enum RightsTicketPurpose {
+  appealResult('appeal_result'),
+  privacyInquiry('privacy_inquiry'),
+  consentRead('consent_read'),
+  consentChange('consent_change'),
+  accountWithdrawal('account_withdrawal');
+
+  const RightsTicketPurpose(this.wireKey);
+
+  /// The key of the ticket in `rights.tickets`.
+  final String wireKey;
+}
+
+/// The purpose-bound, single-use tickets a sanctioned account without a
+/// session gets after re-confirming its mailbox (RIGHTS-C5).
+///
+/// MEMORY ONLY, like [SafetyAppealTicket]: never persisted, logged, sent to
+/// analytics / crash reports or placed in a route name or URL. A ticket is
+/// dropped from this set the moment it was spent or refused.
+class RightsTickets {
+  RightsTickets._(this._values) : _receivedAt = sanctionMonotonicNow();
+
+  final Map<RightsTicketPurpose, String> _values;
+  final Duration _receivedAt;
+
+  static RightsTickets? fromDetails(Object? rights) {
+    if (rights is! Map) return null;
+    final tickets = rights['tickets'];
+    // Issued with an expiry (a server time, never compared with the device).
+    if (tickets is! Map ||
+        _dateTimeFromEpochMs(rights['expiresAtMs']) == null) {
+      return null;
+    }
+    final values = <RightsTicketPurpose, String>{};
+    for (final purpose in RightsTicketPurpose.values) {
+      final raw = tickets[purpose.wireKey];
+      final value = raw is String ? raw.trim() : '';
+      if (SanctionSignInRefusal._ticketPattern.hasMatch(value)) {
+        values[purpose] = value;
+      }
+    }
+    return values.isEmpty ? null : RightsTickets._(values);
+  }
+
+  bool get isExpired =>
+      sanctionMonotonicNow() - _receivedAt >= sanctionTicketLifetime;
+
+  /// A ticket for [purpose] is in hand and not known to be over.
+  bool has(RightsTicketPurpose purpose) =>
+      !isExpired && _values.containsKey(purpose);
+
+  /// The ticket to send for [purpose], or null. Only the rights gateway
+  /// reads it.
+  String? valueFor(RightsTicketPurpose purpose) =>
+      isExpired ? null : _values[purpose];
+
+  /// The ticket was spent, or the server refused it: it is not sent again.
+  void discard(RightsTicketPurpose purpose) => _values.remove(purpose);
+
+  /// After an account withdrawal nothing is left to use.
+  void discardAll() => _values.clear();
+
+  @override
+  String toString() => 'RightsTickets(redacted)';
 }
 
 /// A sign-in / registration the server refused because of a sanction.
@@ -257,21 +315,33 @@ class SafetyAppealTicket {
 /// Parsed from the `details` of the `failed-precondition` error of the
 /// sign-in completion callables:
 /// `{ detail: "rejoin_restricted", sanction: { kind, categoryCode, endsAtMs },
-///    appeal: { ticket, expiresAtMs } }`.
+///    appeal: { ticket, expiresAtMs }, rights: { expiresAtMs, tickets } }`,
+/// or from the answer of `claimRightsTickets` (the same three maps without
+/// `detail`) when the Auth user itself is disabled.
 class SanctionSignInRefusal {
-  const SanctionSignInRefusal({required this.notice, this.appealTicket});
+  const SanctionSignInRefusal({
+    required this.notice,
+    this.appealTicket,
+    this.rightsTickets,
+  });
 
   final AccountSanctionNotice notice;
 
   /// Null when the server sent no (usable) ticket: no appeal form is shown.
   final SafetyAppealTicket? appealTicket;
 
+  /// Null when the server sent none: only the appeal (if any) and the hosted
+  /// support pages are offered.
+  final RightsTickets? rightsTickets;
+
   static const String refusalDetail = 'rejoin_restricted';
 
   static final RegExp _ticketPattern = RegExp(r'^[A-Za-z0-9_\-]{16,256}$');
 
-  /// Null unless [error] is the sanction refusal of a sign-in completion.
+  /// Null unless [error] is the sanction refusal of a sign-in completion
+  /// (or the claimed notice of a disabled account).
   static SanctionSignInRefusal? fromError(Object? error) {
+    if (error is DisabledAccountSignInRefusal) return error.refusal;
     if (error is! FirebaseFunctionsException) return null;
     if (error.code != 'failed-precondition') return null;
     return fromDetails(error.details);
@@ -283,6 +353,9 @@ class SanctionSignInRefusal {
   /// failure). The user gets the generic refusal and "try again later"; a
   /// ticket already held in memory stays usable until it expires.
   static bool isRefusalWithoutDetails(Object? error) {
+    // A disabled account whose notice could not be claimed: the generic
+    // refusal; a new link is needed.
+    if (error is DisabledAccountSignInRefusal) return error.refusal == null;
     if (error is! FirebaseFunctionsException) return false;
     if (error.code != 'failed-precondition') return false;
     final details = error.details;
@@ -297,7 +370,17 @@ class SanctionSignInRefusal {
   static SanctionSignInRefusal? fromDetails(Object? details) {
     if (details is! Map) return null;
     if (details['detail'] != refusalDetail) return null;
+    return _fromMaps(details);
+  }
 
+  /// The answer of `claimRightsTickets`: `{ sanction, appeal, rights }`.
+  /// Null when it names no sanction this client knows.
+  static SanctionSignInRefusal? fromClaim(Object? answer) {
+    if (answer is! Map) return null;
+    return _fromMaps(answer);
+  }
+
+  static SanctionSignInRefusal? _fromMaps(Map<Object?, Object?> details) {
     final sanction = details['sanction'];
     if (sanction is! Map) return null;
     final endsAt = _dateTimeFromEpochMs(sanction['endsAtMs']);
@@ -330,6 +413,7 @@ class SanctionSignInRefusal {
         endsAt: hasEnd ? endsAt : null,
       ),
       appealTicket: _ticketOf(details['appeal']),
+      rightsTickets: RightsTickets.fromDetails(details['rights']),
     );
   }
 
@@ -337,15 +421,36 @@ class SanctionSignInRefusal {
     if (appeal is! Map) return null;
     final rawTicket = appeal['ticket'];
     final ticket = rawTicket is String ? rawTicket.trim() : '';
-    final expiresAt = _dateTimeFromEpochMs(appeal['expiresAtMs']);
-    // An opaque server value: bounded, no whitespace. Anything else is not a
-    // ticket this client sends back.
-    if (!_ticketPattern.hasMatch(ticket) || expiresAt == null) return null;
-    return SafetyAppealTicket(value: ticket, expiresAt: expiresAt);
+    // An opaque server value: bounded, no whitespace, issued with an expiry.
+    // Anything else is not a ticket this client sends back. `expiresAtMs` is
+    // a server time: its presence is checked, but it is never compared with
+    // this device's clock (the ticket's age is measured from its receipt).
+    if (!_ticketPattern.hasMatch(ticket) ||
+        _dateTimeFromEpochMs(appeal['expiresAtMs']) == null) {
+      return null;
+    }
+    return SafetyAppealTicket(value: ticket);
   }
 
   @override
   String toString() => 'SanctionSignInRefusal(${notice.kind.name})';
+}
+
+/// RIGHTS-C5, case 2: `signInWithEmailLink` itself failed with
+/// `user-disabled` (the Auth user of a banned / indefinitely suspended
+/// account is disabled), so the sign-in completion was never reached. The
+/// notice and the tickets were claimed with the server token of the same
+/// mail link instead ([refusal]); null when the claim was not available.
+///
+/// Thrown in place of the Firebase error so that both observers of a mail
+/// link show it exactly like a refused completion. Memory only; redacted.
+class DisabledAccountSignInRefusal implements Exception {
+  const DisabledAccountSignInRefusal(this.refusal);
+
+  final SanctionSignInRefusal? refusal;
+
+  @override
+  String toString() => 'DisabledAccountSignInRefusal(redacted)';
 }
 
 /// The account state `refreshMyAccountState` reports (`state`).
@@ -412,19 +517,101 @@ class SafetyAppealStatus {
   }
 }
 
+/// `restriction.kind` of `refreshMyAccountState`.
+enum AccountRestrictionKind {
+  none,
+  timedSuspension,
+  indefiniteSuspension,
+  permanentBan,
+  deletionPending,
+  inactive,
+
+  /// An ended suspension the server has not restored yet: ask again.
+  pendingRestore,
+  noAccount,
+
+  /// A kind this build does not know. Still decided by `inForce`.
+  other,
+}
+
+AccountRestrictionKind _restrictionKindOf(Object? value) {
+  switch (_normalized(value)) {
+    case 'none':
+      return AccountRestrictionKind.none;
+    case 'timed_suspension':
+      return AccountRestrictionKind.timedSuspension;
+    case 'indefinite_suspension':
+      return AccountRestrictionKind.indefiniteSuspension;
+    case 'permanent_ban':
+      return AccountRestrictionKind.permanentBan;
+    case 'deletion_pending':
+      return AccountRestrictionKind.deletionPending;
+    case 'inactive':
+      return AccountRestrictionKind.inactive;
+    case 'pending_restore':
+      return AccountRestrictionKind.pendingRestore;
+    case 'no_account':
+      return AccountRestrictionKind.noAccount;
+    default:
+      return AccountRestrictionKind.other;
+  }
+}
+
+/// RIGHTS-C1: the server's access decision at `serverNow`
+/// (`refreshMyAccountState().restriction`). [inForce] IS the decision; this
+/// client never compares [endsAt] with its own clock.
+class AccountRestriction {
+  const AccountRestriction({
+    required this.inForce,
+    required this.kind,
+    this.endsAt,
+    this.remaining,
+  });
+
+  final bool inForce;
+  final AccountRestrictionKind kind;
+
+  /// The server timestamp at which a timed restriction ends. Display only.
+  final DateTime? endsAt;
+
+  /// `endsAtMs - serverNow`, computed by the server. The client waits this
+  /// long on a monotonic timer and then ASKS AGAIN; it never unlocks itself.
+  final Duration? remaining;
+
+  /// Null unless [raw] carries a boolean `inForce`: an answer without the
+  /// decision is not an answer (never read as "not restricted").
+  static AccountRestriction? fromCallable(Object? raw) {
+    if (raw is! Map) return null;
+    final inForce = raw['inForce'];
+    if (inForce is! bool) return null;
+    final remainingMs = raw['remainingMs'];
+    return AccountRestriction(
+      inForce: inForce,
+      kind: _restrictionKindOf(raw['kind']),
+      endsAt: _dateTimeFromEpochMs(raw['endsAtMs']),
+      remaining: remainingMs is num && remainingMs.isFinite && remainingMs >= 0
+          ? Duration(milliseconds: remainingMs.toInt())
+          : null,
+    );
+  }
+}
+
 /// The parsed response of `refreshMyAccountState`:
-/// `{ serverNow, state, normalised, storedStatusActive, sanction, appeal }`.
+/// `{ serverNow, state, normalised, storedStatusActive, sanction, appeal,
+///    restriction }`.
 class AccountStateRefresh {
   const AccountStateRefresh({
     required this.serverNow,
     required this.state,
     required this.normalised,
     required this.storedStatusActive,
+    required this.restriction,
     this.sanction,
     this.appeal,
   });
 
-  /// The server clock at the time of the answer.
+  /// The server clock at the time of the answer. Informational only: it is
+  /// never compared with the device clock.
   final DateTime serverNow;
   final AccountServerState state;
 
@@ -434,22 +621,26 @@ class AccountStateRefresh {
   /// What the security rules read for direct writes.
   final bool storedStatusActive;
 
+  /// The server's access decision. The authority on "may this account use
+  /// the app now".
+  final AccountRestriction restriction;
+
   /// Null unless [state] is suspended / banned.
   final AccountSanctionNotice? sanction;
   final SafetyAppealStatus? appeal;
 
-  bool get isRestricted =>
-      state == AccountServerState.suspended ||
-      state == AccountServerState.banned;
+  /// The server's decision, not a reading of [state] or of a time.
+  bool get isRestricted => restriction.inForce;
 
-  /// Null when [raw] is not that response (a missing `serverNow` or an
-  /// unknown `state`): the caller then knows nothing and must not read it
-  /// as "active".
+  /// Null when [raw] is not that response (a missing `serverNow`, an unknown
+  /// `state` or no `restriction` decision): the caller then knows nothing
+  /// and must not read it as "active".
   static AccountStateRefresh? fromCallable(Object? raw) {
     if (raw is! Map) return null;
     final serverNow = _dateTimeFromEpochMs(raw['serverNow']);
     final state = _serverStateOf(raw['state']);
-    if (serverNow == null || state == null) return null;
+    final restriction = AccountRestriction.fromCallable(raw['restriction']);
+    if (serverNow == null || state == null || restriction == null) return null;
 
     final rawSanction = raw['sanction'];
     final sanction = rawSanction is Map
@@ -470,6 +661,7 @@ class AccountStateRefresh {
       state: state,
       normalised: raw['normalised'] == true,
       storedStatusActive: raw['storedStatusActive'] == true,
+      restriction: restriction,
       sanction: sanction,
       appeal: SafetyAppealStatus.fromCallable(raw['appeal']),
     );

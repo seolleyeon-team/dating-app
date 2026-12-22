@@ -12,6 +12,15 @@ import '../../../services/user_service.dart';
 class AccountManagementScreen extends StatefulWidget {
   const AccountManagementScreen({super.key});
 
+  /// The two confirmations of a withdrawal. The sessionless withdrawal of a
+  /// sanctioned account (rights ticket) asks exactly the same two.
+  static const String withdrawalFirstConfirmTitle = '계정을 탈퇴하시겠어요?';
+  static const String withdrawalFirstConfirmBody =
+      '탈퇴가 완료되면 계정·프로필·인증 정보는 즉시 삭제됩니다. 추천·채팅·미팅 이용이 중단되며, 기존 채팅에는 “탈퇴한 사용자”로 표시됩니다.';
+  static const String withdrawalFinalConfirmTitle = '마지막 확인';
+  static const String withdrawalFinalConfirmBody =
+      '탈퇴 후에는 현재 계정으로 로그인할 수 없습니다. 신고·제재·분쟁 대응을 위해 익명화된 채팅 본문과 감사 기록 일부만 정책 기간 동안 보관될 수 있습니다.';
+
   @override
   State<AccountManagementScreen> createState() =>
       _AccountManagementScreenState();
@@ -29,10 +38,8 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
     final firstConfirm = await showCupertinoDialog<bool>(
       context: context,
       builder: (context) => CupertinoAlertDialog(
-        title: const Text('계정을 탈퇴하시겠어요?'),
-        content: const Text(
-          '탈퇴가 완료되면 계정·프로필·인증 정보는 즉시 삭제됩니다. 추천·채팅·미팅 이용이 중단되며, 기존 채팅에는 “탈퇴한 사용자”로 표시됩니다.',
-        ),
+        title: const Text(AccountManagementScreen.withdrawalFirstConfirmTitle),
+        content: const Text(AccountManagementScreen.withdrawalFirstConfirmBody),
         actions: [
           CupertinoDialogAction(
             onPressed: () => Navigator.of(context).pop(false),
@@ -51,10 +58,8 @@ class _AccountManagementScreenState extends State<AccountManagementScreen> {
     final finalConfirm = await showCupertinoDialog<bool>(
       context: context,
       builder: (context) => CupertinoAlertDialog(
-        title: const Text('마지막 확인'),
-        content: const Text(
-          '탈퇴 후에는 현재 계정으로 로그인할 수 없습니다. 신고·제재·분쟁 대응을 위해 익명화된 채팅 본문과 감사 기록 일부만 정책 기간 동안 보관될 수 있습니다.',
-        ),
+        title: const Text(AccountManagementScreen.withdrawalFinalConfirmTitle),
+        content: const Text(AccountManagementScreen.withdrawalFinalConfirmBody),
         actions: [
           CupertinoDialogAction(
             onPressed: () => Navigator.of(context).pop(false),

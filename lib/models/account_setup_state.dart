@@ -189,9 +189,11 @@ AccountSetupState resolveAccountSetupState({
   }
 
   // SANCTION GATE. Before every other rung, so a sanctioned account never
-  // reaches a setup step or `/main`. The users document is the only source;
-  // an ended timed suspension is not a sanction (the server reads it the
-  // same way and normalises the document later).
+  // reaches a setup step or `/main`. The STORED status of the users document
+  // decides; no time is compared with this device's clock (OWNER-Q-08 /
+  // T02). A timed suspension that has really ended is restored by the
+  // server: the sanction screen asks `refreshMyAccountState` and leaves only
+  // on its answer.
   if (AccountSanctionNotice.fromUserDocument(userDoc) != null) {
     return AccountSetupState.accountSanctioned;
   }

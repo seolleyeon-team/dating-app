@@ -45,16 +45,13 @@ class AccountSanctionMonitor extends ChangeNotifier {
   AccountSanctionMonitor({
     OwnAccountDocumentWatcher? watch,
     AccountStateRefreshGateway? refreshGateway,
-    DateTime Function()? now,
   }) : _watch = watch ?? watchOwnAccountDocument,
-       _refreshGatewayOverride = refreshGateway,
-       _now = now ?? DateTime.now {
+       _refreshGatewayOverride = refreshGateway {
     _current = this;
   }
 
   final OwnAccountDocumentWatcher _watch;
   final AccountStateRefreshGateway? _refreshGatewayOverride;
-  final DateTime Function() _now;
 
   late final AccountStateRefreshGateway _refreshGateway =
       _refreshGatewayOverride ?? FirebaseAccountStateRefreshGateway();
@@ -113,7 +110,8 @@ class AccountSanctionMonitor extends ChangeNotifier {
       (data) {
         if (uid != _uid) return;
         _document = data;
-        _apply(AccountSanctionNotice.fromUserDocument(data, now: _now()));
+        // The STORED status only: no time is compared on this device.
+        _apply(AccountSanctionNotice.fromUserDocument(data));
       },
       // A listener error says nothing about the account (offline, or the
       // session ended and the auth change is on its way): what was last
@@ -148,13 +146,15 @@ class AccountSanctionMonitor extends ChangeNotifier {
     if (_disposed || uid != _uid) return;
     final refreshed = outcome.state;
     if (refreshed != null) {
-      // Known: restricted -> show it; anything else is not a sanction.
-      _apply(refreshed.sanction);
+      // Known: the server's decision. A sanction in force -> show it; a
+      // restriction that is not a sanction (deletion in progress, no
+      // account) has no notice and is not shown by this monitor.
+      _apply(refreshed.restriction.inForce ? refreshed.sanction : null);
       return;
     }
-    // Unknown (callable missing / unreachable): the document fields decide,
-    // read with the current time. Never "active" by assumption.
-    _apply(AccountSanctionNotice.fromUserDocument(_document, now: _now()));
+    // Unknown (unreachable): the stored status of the document decides.
+    // Never "active" by assumption, and never by this device's clock.
+    _apply(AccountSanctionNotice.fromUserDocument(_document));
   }
 
   void _notify() {

@@ -361,7 +361,7 @@ class _StudentVerificationScreenState extends State<StudentVerificationScreen>
           arguments: refusal != null
               ? AccountSanctionRouteArgs.refusedSignIn(refusal)
               : AccountSanctionRouteArgs.refusedWithoutDetails(
-                  refusal: SignInRefusalMemory.held(DateTime.now()),
+                  refusal: SignInRefusalMemory.held(),
                 ),
         );
         return;

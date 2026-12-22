@@ -21,12 +21,24 @@ Map<String, dynamic> _viewer({
   };
 }
 
-/// The three live sources, and a feed wired to them the way the mystery-card
+// CHANGED (MATCH-C1 / OWNER-Q-06). Before: the watcher had a third source,
+// `pairExclusions` (the client's listener on `recommendationExclusions`, the
+// Kakao-friend pairs), and these tests drove it: an empty first snapshot, a
+// new pair `{'friend-1'}` that reloads the feed once, the same set again
+// that changes nothing, and an error on that stream. The client reads no
+// friend exclusion any more, so the source is gone; the same properties
+// (first snapshot is not a change, a new exclusion reloads once, a repeated
+// one does not, an error reaches the listener, cancel releases every
+// source) are pinned on the remaining exclusion source,
+// `departmentExclusions`. How a friend excluded by the server leaves the
+// screen is pinned in test/kakao_friend_recommendation_privacy_contract_test.dart
+// and test/recommendation_served_feed_test.dart.
+
+/// The two live sources, and a feed wired to them the way the mystery-card
 /// screen wires it: every load reads the current server state, and the gate
 /// decides which watcher values start another load.
 class _Feed {
   final viewerDocs = StreamController<Map<String, dynamic>?>();
-  final pairExclusions = StreamController<Set<String>>();
   final departmentExclusions = StreamController<Set<String>>();
 
   Map<String, dynamic>? serverViewer = _viewer();
@@ -46,7 +58,6 @@ class _Feed {
             viewerSnapshots += 1;
             return AiRecommendationService.viewerRecommendationInputs(doc);
           }),
-          pairExclusions: pairExclusions.stream,
           departmentExclusions: departmentExclusions.stream,
         ).listen((fingerprint) {
           watcherValues += 1;
@@ -78,7 +89,6 @@ class _Feed {
   Future<void> close() async {
     await _subscription.cancel();
     await viewerDocs.close();
-    await pairExclusions.close();
     await departmentExclusions.close();
   }
 }
@@ -103,6 +113,9 @@ void main() {
         'department': _viewer(department: '경영학과'),
         'campusLifeZones': _viewer(zones: const ['songdo']),
         'avoidSameDepartment': _viewer(avoidSameDepartment: true),
+        // MATCH-C1: the avoidance switch (server-written) re-reads the feed.
+        'kakaoFriendAvoidanceEnabled': _viewer()
+          ..['kakaoFriendAvoidanceEnabled'] = true,
         'privacySettings': _viewer()
           ..['privacySettings'] = {
             'avoidSameDepartment': false,
@@ -132,10 +145,9 @@ void main() {
       final feed = _Feed()..start();
       addTearDown(feed.close);
 
-      // Start-up: the three listeners deliver their first snapshot while the
+      // Start-up: the two listeners deliver their first snapshot while the
       // first load is running.
       feed.viewerDocs.add(feed.serverViewer);
-      feed.pairExclusions.add(<String>{});
       feed.departmentExclusions.add(<String>{});
       await _flush();
       feed.finishInitialLoad();
@@ -159,7 +171,6 @@ void main() {
       final feed = _Feed()..start();
       addTearDown(feed.close);
       feed.viewerDocs.add(feed.serverViewer);
-      feed.pairExclusions.add(<String>{});
       feed.departmentExclusions.add(<String>{});
       await _flush();
       feed.finishInitialLoad();
@@ -168,14 +179,14 @@ void main() {
       await _flush();
       expect(feed.loads, 2);
 
-      // A new pair exclusion (Kakao friend) materialised by the server.
-      feed.serverExcluded = {'friend-1'};
-      feed.pairExclusions.add({'friend-1'});
+      // A new same-department exclusion materialised by the server.
+      feed.serverExcluded = {'classmate-1'};
+      feed.departmentExclusions.add({'classmate-1'});
       await _flush();
       expect(feed.loads, 3);
 
       // The same exclusion set delivered again changes nothing.
-      feed.pairExclusions.add({'friend-1'});
+      feed.departmentExclusions.add({'classmate-1'});
       feed.pushViewer(_viewer(avoidSameDepartment: true, heartBalance: 5));
       await _flush();
       expect(feed.loads, 3);
@@ -183,25 +194,21 @@ void main() {
 
     test('a watcher error reaches the listener', () async {
       final viewer = StreamController<String>();
-      final pairs = StreamController<Set<String>>();
       final departments = StreamController<Set<String>>();
       final errors = <Object>[];
       final subscription = watchRecommendationPrivacyFingerprints(
         viewerInputs: viewer.stream,
-        pairExclusions: pairs.stream,
         departmentExclusions: departments.stream,
       ).listen((_) {}, onError: errors.add);
 
-      pairs.addError(StateError('permission-denied'));
+      departments.addError(StateError('permission-denied'));
       await _flush();
       expect(errors, hasLength(1));
 
       await subscription.cancel();
       expect(viewer.hasListener, isFalse);
-      expect(pairs.hasListener, isFalse);
       expect(departments.hasListener, isFalse);
       await viewer.close();
-      await pairs.close();
       await departments.close();
     });
   });

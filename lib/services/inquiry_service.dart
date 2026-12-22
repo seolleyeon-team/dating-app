@@ -3,20 +3,41 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 
 import 'firebase_runtime.dart';
+import 'support_draft_store.dart';
 import 'support_submission_result.dart';
 
+/// `submitInquiry` (RIGHTS-C2). Every request carries the `clientRequestId` of
+/// the composed draft: the same id always answers the same receipt.
 class InquiryService {
-  final FirebaseFunctions _functions = FirebaseFunctions.instanceFor(
-    region: firebaseFunctionsRegion,
-  );
+  InquiryService({
+    Future<Object?> Function(Map<String, dynamic> payload)? call,
+    bool Function()? hasSession,
+  }) : _call = call ?? _firebaseCall,
+       _hasSession = hasSession ?? _firebaseHasSession;
 
+  final Future<Object?> Function(Map<String, dynamic> payload) _call;
+  final bool Function() _hasSession;
+
+  static Future<Object?> _firebaseCall(Map<String, dynamic> payload) async {
+    final result = await FirebaseFunctions.instanceFor(
+      region: firebaseFunctionsRegion,
+    ).httpsCallable('submitInquiry').call<dynamic>(payload);
+    return result.data;
+  }
+
+  static bool _firebaseHasSession() =>
+      FirebaseAuth.instance.currentUser?.uid.trim().isEmpty == false;
+
+  /// Throws [SupportSubmissionException]; never returns an unconfirmed
+  /// result.
   Future<SupportSubmissionResult> submitInquiry({
+    required String clientRequestId,
     required String category,
     required String content,
     required bool allowOperationsFollowUp,
     String sourceScreen = 'settings_inquiry',
   }) async {
-    if (FirebaseAuth.instance.currentUser?.uid.trim().isEmpty != false) {
+    if (!_hasSession()) {
       throw StateError('Firebase session is not ready');
     }
 
@@ -28,19 +49,33 @@ class InquiryService {
       throw Exception('content is empty');
     }
 
-    final result = await _functions
-        .httpsCallable('submitInquiry')
-        .call<dynamic>({
-          'category': category.trim(),
-          'content': content.trim(),
-          'allowOperationsFollowUp': allowOperationsFollowUp,
-          'sourceScreen': sourceScreen,
-          'platform': defaultTargetPlatform.name,
-        });
-    final data = Map<String, dynamic>.from(result.data as Map? ?? const {});
-    return SupportSubmissionResult(
-      caseId: data['caseId']?.toString() ?? '',
-      supportRoomId: data['supportRoomId']?.toString(),
-    );
+    if (!SupportDraftStore.requestIdPattern.hasMatch(clientRequestId)) {
+      throw const SupportSubmissionException(
+        SupportSubmissionFailure.requestIdInvalid,
+      );
+    }
+
+    final Object? data;
+    try {
+      data = await _call(<String, dynamic>{
+        'clientRequestId': clientRequestId,
+        'category': category.trim(),
+        'content': content.trim(),
+        'allowOperationsFollowUp': allowOperationsFollowUp,
+        'sourceScreen': sourceScreen,
+        'platform': defaultTargetPlatform.name,
+      });
+    } catch (error) {
+      throw SupportSubmissionException.fromError(error);
+    }
+    final result = SupportSubmissionResult.fromCallable(data);
+    if (result == null) {
+      // Not the contract's answer: not confirmed. The same id may be sent
+      // again.
+      throw const SupportSubmissionException(
+        SupportSubmissionFailure.retryLater,
+      );
+    }
+    return result;
   }
 }

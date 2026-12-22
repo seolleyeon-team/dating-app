@@ -22,7 +22,6 @@ class SafetyAppealFormScreen extends StatefulWidget {
     this.ticket,
     this.onSubmitted,
     this.onSessionExpired,
-    this.now,
   });
 
   final SafetyAppealGateway gateway;
@@ -34,9 +33,6 @@ class SafetyAppealFormScreen extends StatefulWidget {
   /// The signed-in appeal was refused because the session is gone (the
   /// server ends the session of a sanctioned account).
   final VoidCallback? onSessionExpired;
-
-  @visibleForTesting
-  final DateTime Function()? now;
 
   /// Signed in: the stored state of the appeal is shown on the sanction
   /// screen (`refreshMyAccountState().appeal`).
@@ -86,8 +82,6 @@ class _SafetyAppealFormScreenState extends State<SafetyAppealFormScreen> {
     setState(() => _error = null);
   }
 
-  DateTime _now() => (widget.now ?? DateTime.now)();
-
   Future<void> _submit() async {
     if (_sending || _sent) return;
 
@@ -98,7 +92,10 @@ class _SafetyAppealFormScreenState extends State<SafetyAppealFormScreen> {
     }
 
     final ticket = widget.ticket;
-    if (ticket != null && ticket.isExpired(_now())) {
+    // The ticket's age on the monotonic clock (never the wall clock). The
+    // server answers the same for every ticket, so a ticket that is over is
+    // not sent as if it could still be received.
+    if (ticket != null && ticket.isExpired) {
       setState(() => _error = SafetyAppealFormScreen.ticketExpiredMessage);
       return;
     }

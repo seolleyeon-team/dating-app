@@ -19,7 +19,4 @@ abstract class ChatRepository {
 
   /// 메시지 읽음 처리
   Future<void> markAsRead(String roomId);
-
-  /// 채팅방 나가기
-  Future<void> leaveChatRoom(String roomId);
 }

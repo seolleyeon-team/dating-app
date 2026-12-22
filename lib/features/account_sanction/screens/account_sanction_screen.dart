@@ -15,6 +15,11 @@ import '../services/account_sanction_monitor.dart';
 import '../services/account_state_refresh_service.dart';
 import '../services/safety_appeal_service.dart';
 import '../services/sign_in_refusal_memory.dart';
+import '../../account_rights/models/consent_state.dart';
+import '../../account_rights/screens/consent_settings_screen.dart';
+import '../../account_rights/screens/privacy_rights_inquiry_screen.dart';
+import '../../account_rights/screens/ticket_account_withdrawal_screen.dart';
+import '../../account_rights/services/rights_gateway.dart';
 import 'safety_appeal_form_screen.dart';
 import 'sanction_privacy_settings_screen.dart';
 
@@ -96,24 +101,48 @@ class _FirebaseAccountSanctionEnvironment
 }
 
 /// Why `refreshMyAccountState` is called. One call per trigger; never a poll.
-enum _RefreshTrigger { opened, resumed, endReached, appealSubmitted, lostRead }
+enum _RefreshTrigger {
+  opened,
+  resumed,
+  endReached,
+  appealSubmitted,
+  lostRead,
+
+  /// The stored document changed (a sanction applied, changed or lifted).
+  documentChanged,
+
+  /// The user asked to check again.
+  manual,
+}
 
 /// The only screen a sanctioned account sees.
 ///
+/// OWNER-Q-08 / T02 — the SERVER decides, never this device's clock:
+///  - until the first `refreshMyAccountState` answer the screen shows
+///    "checking", neither the app nor a lock decided from a stored end time;
+///  - the screen is left for the app ONLY on an answer whose
+///    `restriction.inForce` is false. A stored document that stops reading
+///    as a sanction, or an end time that looks passed, is a reason to ASK,
+///    never to unlock;
+///  - the remaining time is the server's `remainingMs`, drawn down on a
+///    monotonic clock; when it runs out the server is asked again;
+///  - a failed call keeps what the server last decided (or, before any
+///    answer, the stored document's notice without a countdown) and offers a
+///    retry. It never unlocks.
+///
 /// Two situations:
-///  - signed in (no [refusal]): the sanction is read from the caller's own
-///    `users/{uid}` document and followed live, so a lifted or ended
-///    sanction returns the user to the app. The user can appeal and see the
-///    appeal's state, withdraw, change the notification / privacy settings,
-///    read the terms, reach support and sign out; nothing else of the
-///    service is linked from here.
+///  - signed in (no [refusal]): the sanction is shown and followed live. The
+///    user can appeal and see the appeal's state, withdraw, read and change
+///    the optional consents, send a privacy inquiry, change the notification
+///    / privacy settings, read the terms, reach support and sign out;
+///    nothing else of the service is linked from here.
 ///  - no session: a refused sign-in / registration ([refusal], or
 ///    [refusedWithoutDetails]), or the session of a signed-in sanctioned
 ///    account ended while this screen was open. The last notice stays on
-///    screen. Only what works without a session is offered: the appeal with
-///    the single-use ticket of the refusal, the way back to sign-in, and
-///    where to turn for withdrawal and privacy requests. No in-app
-///    withdrawal or settings are shown, because none can be performed.
+///    screen. With the purpose-bound tickets of the refusal (RIGHTS-C5) the
+///    user can appeal, read the appeal's result, read and change the optional
+///    consents, send a privacy inquiry and withdraw — each once per mailbox
+///    confirmation. A ticket that is over leads back to that confirmation.
 ///
 /// Only the fixed category copy and the start / end are shown. No reason
 /// text, operator or reporter is ever read or displayed.
@@ -124,7 +153,8 @@ class AccountSanctionScreen extends StatefulWidget {
     this.refusedWithoutDetails = false,
     this.environment,
     this.appealGateway,
-    this.now,
+    this.rightsCall,
+    this.sessionRightsGateway,
     this.openExternal,
   });
 
@@ -142,8 +172,13 @@ class AccountSanctionScreen extends StatefulWidget {
   @visibleForTesting
   final SafetyAppealGateway? appealGateway;
 
+  /// The transport of `rightsTicketAction` (tests).
   @visibleForTesting
-  final DateTime Function()? now;
+  final RightsCallable? rightsCall;
+
+  /// The signed-in rights gateway (tests).
+  @visibleForTesting
+  final RightsGateway? sessionRightsGateway;
 
   /// Tests capture the link instead of opening a browser.
   @visibleForTesting
@@ -158,10 +193,13 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   late final AccountSanctionEnvironment _environment;
   late final SafetyAppealGateway _appealGateway =
       widget.appealGateway ?? FirebaseSafetyAppealGateway();
+  late final RightsGateway _sessionRights =
+      widget.sessionRightsGateway ?? SessionRightsGateway();
+
+  /// Non-null only for a refusal that carried rights tickets.
+  TicketRightsGateway? _ticketRights;
 
   AccountSanctionNotice? _notice;
-  bool _loading = false;
-  bool _loadFailed = false;
   bool _leaving = false;
   bool _appealSent = false;
 
@@ -172,22 +210,46 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   /// The caller's newest appeal as the server last reported it.
   SafetyAppealStatus? _appeal;
 
-  /// Server clock minus device clock, from the last answered refresh. The
-  /// device clock is only used to draw the countdown between answers.
-  Duration _clockOffset = Duration.zero;
+  /// The appeal result a ticket read (sessionless). [_ticketAppealRead] is
+  /// true once the server answered, also when no appeal is stored.
+  bool _ticketAppealRead = false;
+  bool _ticketAppealLoading = false;
+  RightsFailure? _ticketAppealFailure;
+
+  /// The account was deleted with the withdrawal ticket.
+  bool _withdrawn = false;
+
+  // --- the server's decision -------------------------------------------
+
+  /// The last decision `refreshMyAccountState` gave in this screen. Null
+  /// until the first answer.
+  AccountRestriction? _restriction;
+
+  /// Monotonic reading when [_restriction] arrived.
+  Duration _answeredAt = Duration.zero;
+
+  /// The last ask was not answered (offline, timeout, malformed answer).
+  bool _refreshFailed = false;
+
+  /// The server was asked because the remaining time of [_restriction] ran
+  /// out. Spent once per answer.
+  bool _endAskSpent = false;
 
   StreamSubscription<Map<String, dynamic>?>? _accountSub;
   StreamSubscription<bool>? _sessionSub;
   Timer? _countdownTimer;
-  Timer? _deviceClockTimer;
   bool _refreshInFlight = false;
+
+  /// How long after the server's remaining time ran out the server is asked.
+  static const Duration _endAskDelay = Duration(seconds: 2);
+
+  /// Something changed while an ask was on its way: ask once more after it.
+  bool _refreshQueued = false;
   bool _lostReadRefreshUsed = false;
 
-  /// The end time the "end reached" refresh was already spent on.
-  DateTime? _endRefreshSpentFor;
-
-  /// The latest own document the listener delivered.
-  Map<String, dynamic>? _document;
+  /// `status|actionType|end` of the last stored document seen: a different
+  /// one is a reason to ask the server again.
+  String? _documentSignature;
 
   bool get _startedFromRefusal =>
       widget.refusal != null || widget.refusedWithoutDetails;
@@ -195,10 +257,9 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   /// No session: only what works without one is offered.
   bool get _sessionless => _startedFromRefusal || _sessionEnded;
 
-  DateTime _now() => (widget.now ?? DateTime.now)();
-
-  /// The device clock corrected by the last server answer.
-  DateTime _serverNow() => _now().add(_clockOffset);
+  /// Signed in and the server has not answered yet in this screen.
+  bool get _checking =>
+      !_sessionless && _restriction == null && !_refreshFailed;
 
   @override
   void initState() {
@@ -223,12 +284,19 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
         // Memory only: a later refusal without details can still use it.
         SignInRefusalMemory.remember(refusal);
       }
-      _armCountdown();
+      final rightsTickets = widget.refusedWithoutDetails
+          ? null
+          : refusal?.rightsTickets;
+      if (rightsTickets != null) {
+        _ticketRights = TicketRightsGateway(
+          tickets: rightsTickets,
+          call: widget.rightsCall,
+        );
+      }
     } else {
-      _loading = true;
-      _load();
+      unawaited(_load());
       _watchAccount();
-      // Trigger 1: the screen opened.
+      // Trigger 1: the screen opened. Until it is answered: "checking".
       unawaited(_refreshAccountState(_RefreshTrigger.opened));
     }
   }
@@ -237,7 +305,6 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _countdownTimer?.cancel();
-    _deviceClockTimer?.cancel();
     unawaited(_accountSub?.cancel());
     unawaited(_sessionSub?.cancel());
     super.dispose();
@@ -246,7 +313,8 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed || !mounted || _leaving) return;
-    // The countdown stood still while the app was in the background.
+    // Timers do not run while the app is in the background: whatever is on
+    // screen is redrawn from the monotonic clock, and the server is asked.
     setState(() {});
     _armCountdown();
     // Trigger 1 (resume). Without a session there is nothing to ask.
@@ -254,17 +322,8 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   }
 
   // ---------------------------------------------------------------------
-  // The own account document: first read, then live.
+  // The own account document: what to SHOW, and a reason to ask.
   // ---------------------------------------------------------------------
-
-  Future<void> _retryLoad() async {
-    if (_loading) return;
-    setState(() {
-      _loading = true;
-      _loadFailed = false;
-    });
-    await _load();
-  }
 
   Future<void> _load() async {
     final Map<String, dynamic>? data;
@@ -272,12 +331,7 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
       data = await _environment.readOwnAccount();
     } catch (_) {
       // Nothing about the failure is logged: the account data is sanction
-      // data. The user gets a retry.
-      if (!mounted || _leaving || _sessionEnded) return;
-      setState(() {
-        _loading = false;
-        _loadFailed = _notice == null;
-      });
+      // data. The server ask decides what the screen shows.
       return;
     }
     if (!mounted || _leaving || _sessionEnded) return;
@@ -304,38 +358,41 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
         if (!attached) _becomeSessionless();
       }, onError: (Object _) {});
     } catch (_) {
-      // No listener could be attached: the first read and the refresh
-      // triggers still drive the screen.
+      // No listener could be attached: the refresh triggers still drive the
+      // screen.
     }
   }
 
-  /// A document snapshot (first read or listener). No sanction in force →
-  /// back to the app; otherwise the notice on screen follows the document.
+  static String _signatureOf(Map<String, dynamic>? data) {
+    if (data == null) return 'none';
+    final end = data['suspensionEndsAt'];
+    return '${data['status']}|${data['moderationActionType']}|'
+        '${data['moderationCategoryCode']}|$end';
+  }
+
+  /// A document snapshot (first read or listener). It supplies what is shown
+  /// (kind, category, start, end) and never unlocks: a document that
+  /// changed — including one that no longer reads as a sanction — makes the
+  /// screen ask the server.
   void _applyDocument(Map<String, dynamic>? data) {
-    _document = data;
-    final notice = AccountSanctionNotice.fromUserDocument(
-      data,
-      now: _serverNow(),
-    );
-    if (notice == null) {
-      // Lifted, or a timed suspension that has ended: hand the session back
-      // to the launch routing.
-      _leaveToApp();
-      return;
+    final signature = _signatureOf(data);
+    final previous = _documentSignature;
+    _documentSignature = signature;
+
+    final notice = AccountSanctionNotice.fromUserDocument(data);
+    if (notice != null) {
+      setState(() => _notice = notice);
     }
-    setState(() {
-      _notice = notice;
-      _loading = false;
-      _loadFailed = false;
-    });
-    _armCountdown();
+    // The first snapshot is covered by the ask the screen opened with.
+    if (previous != null && previous != signature) {
+      unawaited(_refreshAccountState(_RefreshTrigger.documentChanged));
+    }
   }
 
   void _leaveToApp() {
     if (_leaving || !mounted) return;
     _leaving = true;
     _countdownTimer?.cancel();
-    _deviceClockTimer?.cancel();
     Navigator.of(
       context,
     ).pushNamedAndRemoveUntil(RouteNames.splash, (route) => false);
@@ -350,26 +407,32 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     _accountSub = null;
     unawaited(_sessionSub?.cancel());
     _sessionSub = null;
-    setState(() {
-      _sessionEnded = true;
-      _loading = false;
-      _loadFailed = false;
-    });
+    _countdownTimer?.cancel();
+    setState(() => _sessionEnded = true);
   }
 
   // ---------------------------------------------------------------------
-  // refreshMyAccountState: one call per trigger.
+  // refreshMyAccountState: one call per trigger. Its answer is the decision.
   // ---------------------------------------------------------------------
 
   Future<void> _refreshAccountState(_RefreshTrigger trigger) async {
-    if (_refreshInFlight || _sessionless || _leaving) return;
+    if (_sessionless || _leaving) return;
+    if (_refreshInFlight) {
+      // The answer on its way may predate what just happened.
+      if (trigger == _RefreshTrigger.documentChanged ||
+          trigger == _RefreshTrigger.appealSubmitted ||
+          trigger == _RefreshTrigger.manual) {
+        _refreshQueued = true;
+      }
+      return;
+    }
     _refreshInFlight = true;
-    final AccountStateRefreshOutcome outcome;
+    if (trigger == _RefreshTrigger.manual && mounted) setState(() {});
+    AccountStateRefreshOutcome outcome;
     try {
       outcome = await _environment.refreshAccountState();
     } catch (_) {
-      _refreshInFlight = false;
-      return;
+      outcome = const AccountStateRefreshOutcome.unknown();
     }
     _refreshInFlight = false;
     if (!mounted || _leaving || _sessionless) return;
@@ -377,75 +440,74 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     switch (outcome.kind) {
       case AccountStateRefreshKind.sessionEnded:
         _becomeSessionless();
+        return;
       case AccountStateRefreshKind.unknown:
-        // The callable is missing or unreachable. Unknown is never "active":
-        // the document fields decide, as they did before the call.
-        if (trigger == _RefreshTrigger.endReached) {
-          final notice = AccountSanctionNotice.fromUserDocument(
-            _document,
-            now: _serverNow(),
-          );
-          if (_document != null && notice == null) {
-            _leaveToApp();
-          } else {
-            setState(() {});
-          }
-        }
+        // Not answered. Unknown is never "active": what the server last
+        // decided stays, the countdown is not trusted past its end, and the
+        // user gets a retry. Nothing unlocks.
+        setState(() => _refreshFailed = true);
       case AccountStateRefreshKind.known:
         final state = outcome.state!;
-        _clockOffset = state.serverNow.difference(_now());
-        final sanction = state.sanction;
-        if (!state.isRestricted || sanction == null) {
-          // Active (possibly normalised by this very call), or a state that
-          // is not a sanction: the launch routing takes over. It reads the
-          // stored document with the device clock, so when the stored
-          // document was NOT normalised and still reads as a sanction on
-          // this device (a clock behind the server), leaving now would only
-          // bounce back here. Stay until the device clock agrees.
-          final heldByStoredDocument =
-              !state.storedStatusActive &&
-              AccountSanctionNotice.fromUserDocument(_document, now: _now()) !=
-                  null;
-          if (!heldByStoredDocument) {
-            _leaveToApp();
-            return;
-          }
-          setState(() {});
-          _armDeviceClockLeave();
+        final restriction = state.restriction;
+        if (!restriction.inForce) {
+          // The ONLY way out of this screen into the app.
+          _leaveToApp();
           return;
         }
+        final sanction = state.sanction;
         setState(() {
+          _restriction = restriction;
+          _answeredAt = sanctionMonotonicNow();
+          _refreshFailed = false;
+          _endAskSpent = false;
           _appeal = state.appeal;
-          _notice = AccountSanctionNotice(
-            kind: sanction.kind,
-            categoryCode: sanction.categoryCode,
-            // The response carries no start; the document does.
-            startedAt: _notice?.startedAt,
-            endsAt: sanction.endsAt,
-          );
-          _loading = false;
-          _loadFailed = false;
+          if (sanction != null) {
+            _notice = AccountSanctionNotice(
+              kind: sanction.kind,
+              categoryCode: sanction.categoryCode,
+              // The response carries no start; the document does.
+              startedAt: _notice?.startedAt,
+              endsAt: sanction.endsAt,
+            );
+          }
         });
         _armCountdown();
+    }
+
+    if (_refreshQueued) {
+      _refreshQueued = false;
+      unawaited(_refreshAccountState(_RefreshTrigger.documentChanged));
     }
   }
 
   // ---------------------------------------------------------------------
-  // Remaining time.
+  // Remaining time: the server's number, drawn down on the monotonic clock.
   // ---------------------------------------------------------------------
 
-  /// Redraws the remaining time once a minute and fires once when the end
-  /// time is reached. A single one-shot timer, re-armed; cancelled on
-  /// dispose.
+  /// What is left of the server's `remainingMs`, or null when the server
+  /// gave none (no timed restriction, or no answer yet). Never negative.
+  Duration? _remainingNow() {
+    final remaining = _restriction?.remaining;
+    if (remaining == null || _sessionless) return null;
+    final left = remaining - (sanctionMonotonicNow() - _answeredAt);
+    return left > Duration.zero ? left : Duration.zero;
+  }
+
+  /// Redraws the remaining time once a minute and, when the server's
+  /// remaining time has run out, asks the server again (once per answer).
+  /// A single one-shot timer, re-armed; cancelled on dispose.
   void _armCountdown() {
     _countdownTimer?.cancel();
     _countdownTimer = null;
-    final endsAt = _notice?.endsAt;
-    if (endsAt == null || _leaving || !mounted) return;
+    if (_leaving || !mounted || _sessionless) return;
+    final remaining = _remainingNow();
+    if (remaining == null) return;
 
-    final remaining = endsAt.difference(_serverNow());
     if (remaining <= Duration.zero) {
-      _onEndReached(endsAt);
+      // A short, fixed wait before asking: the server must have passed the
+      // end on ITS clock, and an answer that still reports a few
+      // milliseconds can never turn into a tight loop.
+      if (!_endAskSpent) _countdownTimer = Timer(_endAskDelay, _onEndReached);
       return;
     }
     // The shown value is rounded down to the minute, so it changes just
@@ -466,44 +528,22 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     );
   }
 
-  /// The server already reads the suspension as ended, the stored document
-  /// does not yet: leave when the device clock reaches the end as well.
-  void _armDeviceClockLeave() {
-    _deviceClockTimer?.cancel();
-    _deviceClockTimer = null;
-    final endsAt = _notice?.endsAt;
-    if (endsAt == null || _leaving || !mounted) return;
-    final wait = endsAt.difference(_now());
-    _deviceClockTimer = Timer(wait > Duration.zero ? wait : Duration.zero, () {
-      if (!mounted || _leaving || _sessionless) return;
-      final stillHeld =
-          AccountSanctionNotice.fromUserDocument(_document, now: _now()) !=
-          null;
-      if (stillHeld) {
-        setState(() {});
-      } else {
-        _leaveToApp();
-      }
-    });
-  }
-
-  /// Trigger 2: the shown end time is reached. Spent once per end time.
-  void _onEndReached(DateTime endsAt) {
-    if (_endRefreshSpentFor == endsAt) return;
-    _endRefreshSpentFor = endsAt;
-    if (_sessionless) return;
+  /// Trigger 2: the remaining time the server reported has run out. This is
+  /// NOT the end of the restriction — it is the moment to ask.
+  void _onEndReached() {
+    if (_endAskSpent || !mounted || _leaving) return;
+    _endAskSpent = true;
     unawaited(_refreshAccountState(_RefreshTrigger.endReached));
   }
 
   // ---------------------------------------------------------------------
-  // Leaving, appeal, links.
+  // Leaving, appeal, rights, links.
   // ---------------------------------------------------------------------
 
   Future<void> _leaveToStart() async {
     if (_leaving) return;
     setState(() => _leaving = true);
     _countdownTimer?.cancel();
-    _deviceClockTimer?.cancel();
     try {
       if (_startedFromRefusal) {
         await _environment.dropRefusedSession();
@@ -521,15 +561,12 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
 
   SafetyAppealTicket? get _ticket => widget.refusal?.appealTicket;
 
-  bool get _ticketExpired {
-    final ticket = _ticket;
-    return ticket != null && ticket.isExpired(_now());
-  }
+  bool get _ticketExpired => _ticket?.isExpired ?? false;
 
   /// Signed in: the server decides (one stored appeal per day). No session:
   /// only with a ticket that is still valid.
   bool get _canAppeal {
-    if (_appealSent) return false;
+    if (_appealSent || _withdrawn) return false;
     if (!_sessionless) return _appeal?.submittedToday != true;
     return _ticket != null && !_ticketExpired;
   }
@@ -547,7 +584,6 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
         builder: (_) => SafetyAppealFormScreen(
           gateway: _appealGateway,
           ticket: ticket,
-          now: widget.now,
           onSubmitted: () {
             if (ticket != null) SignInRefusalMemory.markTicketUsed(ticket);
             if (!mounted) return;
@@ -585,6 +621,100 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     );
   }
 
+  /// The consent screen (anonymous route: a ticket gateway never appears in
+  /// a route name). Signed in it uses the session; without a session the
+  /// tickets.
+  Future<void> _openConsents() async {
+    final RightsGateway gateway = _ticketRights ?? _sessionRights;
+    final exit = await Navigator.of(context).push<ConsentSettingsExit>(
+      CupertinoPageRoute<ConsentSettingsExit>(
+        builder: (_) => ConsentSettingsScreen(
+          gateway: gateway,
+          openExternal: widget.openExternal,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {});
+    switch (exit) {
+      case ConsentSettingsExit.accountWithdrawal:
+        await _openWithdrawal();
+      case ConsentSettingsExit.reconfirmMailbox:
+        await _leaveToStart();
+      case null:
+        break;
+    }
+  }
+
+  Future<void> _openPrivacyInquiry() async {
+    final RightsGateway gateway = _ticketRights ?? _sessionRights;
+    final reconfirm = await Navigator.of(context).push<bool>(
+      CupertinoPageRoute<bool>(
+        builder: (_) => PrivacyRightsInquiryScreen(
+          gateway: gateway,
+          initialCategory: PrivacyInquiryCategory.sanction,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {});
+    if (reconfirm == true) await _leaveToStart();
+  }
+
+  /// Signed in: the ordinary account management screen. Without a session:
+  /// the ticket withdrawal.
+  Future<void> _openWithdrawal() async {
+    final ticketRights = _ticketRights;
+    if (ticketRights == null) {
+      if (_sessionless) return;
+      await Navigator.of(context).pushNamed(RouteNames.accountManagement);
+      return;
+    }
+    final exit = await Navigator.of(context).push<TicketWithdrawalExit>(
+      CupertinoPageRoute<TicketWithdrawalExit>(
+        builder: (_) => TicketAccountWithdrawalScreen(gateway: ticketRights),
+      ),
+    );
+    if (!mounted) return;
+    switch (exit) {
+      case TicketWithdrawalExit.deleted:
+        // Nothing of the account is left: no ticket, no notice to act on.
+        SignInRefusalMemory.clear();
+        setState(() => _withdrawn = true);
+        await _leaveToStart();
+      case TicketWithdrawalExit.reconfirmMailbox:
+        await _leaveToStart();
+      case null:
+        setState(() {});
+    }
+  }
+
+  /// Reads the state of the own appeal with its ticket (single use).
+  Future<void> _readTicketAppealResult() async {
+    final ticketRights = _ticketRights;
+    if (ticketRights == null || _ticketAppealLoading) return;
+    setState(() {
+      _ticketAppealLoading = true;
+      _ticketAppealFailure = null;
+    });
+    try {
+      final result = await ticketRights.readAppealResult();
+      if (!mounted) return;
+      setState(() {
+        _appeal = result.appeal;
+        _ticketAppealRead = true;
+      });
+    } on RightsException catch (failure) {
+      if (!mounted) return;
+      setState(() => _ticketAppealFailure = failure.failure);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _ticketAppealFailure = RightsFailure.retryLater);
+    } finally {
+      if (mounted) setState(() => _ticketAppealLoading = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     // Back never leaves the sanction screen into the service.
@@ -602,42 +732,29 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   }
 
   Widget _buildBody(BuildContext context) {
-    final notice = _notice;
-    if (notice != null || _sessionless) return _buildNotice(context, notice);
-
-    if (_loadFailed) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
+    if (_checking) {
+      // Neither the app nor a lock decided on this device: the server is
+      // being asked.
+      return const Center(
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            const Text(
-              '계정 상태를 불러오지 못했어요.\n네트워크를 확인한 뒤 다시 시도해 주세요.',
+            CupertinoActivityIndicator(),
+            SizedBox(height: 16),
+            Text(
+              '계정 상태를 확인하고 있어요.',
+              key: ValueKey('account-sanction-checking'),
               style: TextStyle(
                 fontSize: 15,
-                height: 1.55,
                 fontWeight: FontWeight.w600,
                 color: Color(0xFF64748B),
               ),
-            ),
-            const Spacer(),
-            _PrimaryButton(
-              key: const ValueKey('account-sanction-retry'),
-              label: '다시 시도',
-              onPressed: _retryLoad,
-            ),
-            const SizedBox(height: 4),
-            _TextButton(
-              key: const ValueKey('account-sanction-leave'),
-              label: '로그아웃',
-              onPressed: _leaving ? null : _leaveToStart,
             ),
           ],
         ),
       );
     }
-
-    return const Center(child: CupertinoActivityIndicator());
+    return _buildNotice(context, _notice);
   }
 
   Widget _buildNotice(BuildContext context, AccountSanctionNotice? notice) {
@@ -674,12 +791,16 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
             const _Notice(
               key: ValueKey('account-sanction-session-ended'),
               message:
-                  '로그인이 만료되었어요. 학교 이메일로 다시 로그인하면 이용 제한 안내와 '
-                  '이의 신청을 이어서 확인할 수 있어요.',
+                  '로그인이 만료되었어요. 학교 이메일로 다시 로그인하면 이용 제한 안내를 '
+                  '확인하고 이의 신청·동의 철회·개인정보 문의·탈퇴를 이어서 할 수 있어요.',
             ),
             const SizedBox(height: 20),
           ],
-          if (notice != null) ..._buildNoticeDetails(notice),
+          if (!_sessionless) ..._buildServerStatus(),
+          if (notice != null)
+            ..._buildNoticeDetails(notice)
+          else if (!_sessionless)
+            ..._buildRestrictedWithoutNotice(),
           ..._buildAppealSection(),
           if (_sessionless) ...[
             if (_sessionEnded) ...[
@@ -691,6 +812,7 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
               ),
             ],
             const SizedBox(height: 20),
+            ..._buildTicketRights(),
             ..._buildSessionlessGuidance(),
           ] else ...[
             const SizedBox(height: 20),
@@ -709,6 +831,18 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
             ),
             const SizedBox(height: 8),
             _LinkRow(
+              key: const ValueKey('account-sanction-consents'),
+              label: '동의 내역 확인·철회',
+              onPressed: _openConsents,
+            ),
+            const SizedBox(height: 8),
+            _LinkRow(
+              key: const ValueKey('account-sanction-privacy-inquiry'),
+              label: '개인정보 관련 문의',
+              onPressed: _openPrivacyInquiry,
+            ),
+            const SizedBox(height: 8),
+            _LinkRow(
               key: const ValueKey('account-sanction-terms'),
               label: '약관 및 동의 내용 보기',
               onPressed: () =>
@@ -718,12 +852,11 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
             _LinkRow(
               key: const ValueKey('account-sanction-account-management'),
               label: '계정 탈퇴',
-              onPressed: () =>
-                  Navigator.of(context).pushNamed(RouteNames.accountManagement),
+              onPressed: _openWithdrawal,
             ),
             const SizedBox(height: 20),
             ..._buildSupport(
-              intro: '문의와 개인정보 열람·삭제 요청은 고객지원 페이지나 아래 이메일로 보낼 수 있어요.',
+              intro: '문의와 개인정보 열람·삭제 요청은 고객지원 페이지나 아래 이메일로도 보낼 수 있어요.',
             ),
           ],
           const SizedBox(height: 12),
@@ -738,11 +871,81 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
     );
   }
 
+  /// Signed in: what the server could (not) tell, and the way to ask again.
+  List<Widget> _buildServerStatus() {
+    final pendingRestore =
+        _restriction?.kind == AccountRestrictionKind.pendingRestore;
+    final String? message;
+    if (_refreshFailed) {
+      message = _restriction == null
+          ? '서버에서 계정 상태를 확인하지 못했어요. 네트워크를 확인한 뒤 다시 확인해 '
+                '주세요. 확인되기 전까지는 이용 제한이 유지돼요.'
+          : '서버에서 최신 상태를 확인하지 못했어요. 마지막으로 확인된 이용 제한이 '
+                '유지돼요. 네트워크를 확인한 뒤 다시 확인해 주세요.';
+    } else if (pendingRestore) {
+      message = '이용 제한 종료를 서버에서 처리하고 있어요. 잠시 후 다시 확인해 주세요.';
+    } else {
+      message = null;
+    }
+    if (message == null) return const [];
+    return [
+      _Notice(
+        key: ValueKey(
+          _refreshFailed
+              ? 'account-sanction-unconfirmed'
+              : 'account-sanction-pending-restore',
+        ),
+        message: message,
+      ),
+      const SizedBox(height: 12),
+      _PrimaryButton(
+        key: const ValueKey('account-sanction-recheck'),
+        label: _refreshInFlight ? '확인하는 중…' : '다시 확인',
+        onPressed: _refreshInFlight
+            ? null
+            : () => unawaited(_refreshAccountState(_RefreshTrigger.manual)),
+      ),
+      const SizedBox(height: 20),
+    ];
+  }
+
+  /// The server says the account cannot be used, and no sanction notice is
+  /// known (a deletion in progress, no account document, or the stored
+  /// document could not be read). Still locked; never a way in.
+  List<Widget> _buildRestrictedWithoutNotice() {
+    return const [
+      Text(
+        '지금은 이 계정을 이용할 수 없어요',
+        key: ValueKey('account-sanction-headline'),
+        style: TextStyle(
+          fontSize: 24,
+          height: 1.3,
+          fontWeight: FontWeight.w800,
+          color: Color(0xFF0F172A),
+        ),
+      ),
+      SizedBox(height: 12),
+      Text(
+        '계정 상태가 확인되면 다시 이용할 수 있어요. 문제가 계속되면 고객지원으로 '
+        '문의해 주세요.',
+        style: TextStyle(
+          fontSize: 15,
+          height: 1.55,
+          fontWeight: FontWeight.w500,
+          color: Color(0xFF64748B),
+        ),
+      ),
+      SizedBox(height: 20),
+    ];
+  }
+
   List<Widget> _buildNoticeDetails(AccountSanctionNotice notice) {
     final startedAt = notice.startedAt;
     final endsAt = notice.endsAt;
-    final remaining = endsAt?.difference(_serverNow());
-    final ended = remaining != null && remaining <= Duration.zero;
+    // Only the server's remaining time is shown, and only while its answer
+    // is the current one. Without it the end is shown as a date, never as a
+    // countdown computed on this device.
+    final remaining = _refreshFailed ? null : _remainingNow();
 
     return [
       Text(
@@ -793,21 +996,25 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
                 value: formatSanctionDateTime(endsAt),
                 valueKey: const ValueKey('account-sanction-ends-at'),
               ),
+            ],
+            if (remaining != null) ...[
               const SizedBox(height: 12),
               _InfoRow(
                 label: '남은 기간',
-                value: formatSanctionRemaining(remaining!),
+                value: remaining > Duration.zero
+                    ? formatSanctionRemaining(remaining)
+                    : '종료 여부를 서버에서 확인하고 있어요',
                 valueKey: const ValueKey('account-sanction-remaining'),
               ),
             ],
           ],
         ),
       ),
-      if (ended && _sessionless) ...[
+      if (endsAt != null && _sessionless) ...[
         const SizedBox(height: 12),
         const _Notice(
-          key: ValueKey('account-sanction-ended-sign-in'),
-          message: '제한 기간이 지났어요. 학교 이메일로 다시 로그인해 주세요.',
+          key: ValueKey('account-sanction-after-end-sign-in'),
+          message: '종료 일시가 지난 뒤 학교 이메일로 다시 로그인하면 서버에서 이용 가능 여부를 확인해요.',
         ),
       ],
       const SizedBox(height: 20),
@@ -815,6 +1022,7 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   }
 
   List<Widget> _buildAppealSection() {
+    if (_withdrawn) return const [];
     if (_sessionless) return _buildTicketAppealSection();
 
     final appeal = _appeal;
@@ -901,35 +1109,159 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
   }
 
   List<Widget> _buildTicketAppealSection() {
+    final widgets = <Widget>[];
+
+    // The result of the own appeal, read with its ticket.
+    final ticketRights = _ticketRights;
+    final appeal = _appeal;
+    if (_ticketAppealRead) {
+      widgets
+        ..add(
+          _Notice(
+            key: ValueKey(
+              appeal == null
+                  ? 'account-sanction-appeal-none'
+                  : 'account-sanction-appeal-${appeal.outcome.name}',
+            ),
+            message: appeal == null
+                ? '접수된 이의 신청이 없어요.'
+                : _appealStatusText(appeal),
+          ),
+        )
+        ..add(const SizedBox(height: 12));
+    } else if (_ticketAppealFailure != null) {
+      widgets
+        ..add(
+          _Notice(
+            key: const ValueKey('account-sanction-appeal-result-failed'),
+            message: RightsException(_ticketAppealFailure!).userMessage,
+          ),
+        )
+        ..add(const SizedBox(height: 12));
+    }
+    if (ticketRights != null &&
+        !_ticketAppealRead &&
+        ticketRights.canReadAppealResult) {
+      widgets
+        ..add(
+          _LinkRow(
+            key: const ValueKey('account-sanction-appeal-result'),
+            label: _ticketAppealLoading ? '확인하는 중…' : '이의 신청 결과 확인',
+            onPressed: _ticketAppealLoading ? () {} : _readTicketAppealResult,
+          ),
+        )
+        ..add(const SizedBox(height: 12));
+    }
+
     if (_appealSent) {
-      return const [
-        _Notice(
+      widgets.add(
+        const _Notice(
           key: ValueKey('account-sanction-appeal-sent'),
           message:
               '이의 신청을 보냈어요. 검토 결과는 앱 알림이나 메일로 오지 않아요. '
               '나중에 학교 이메일로 다시 로그인해 확인해 주세요.',
         ),
-      ];
+      );
+      return widgets;
     }
     if (_ticket == null) {
       // No ticket in hand: no form is offered.
-      return const [];
+      return widgets;
     }
     if (_ticketExpired) {
-      return const [
-        _Notice(
+      widgets.add(
+        const _Notice(
           key: ValueKey('account-sanction-ticket-expired'),
           message: SafetyAppealFormScreen.ticketExpiredMessage,
         ),
+      );
+      return widgets;
+    }
+    widgets
+      ..add(
+        Text(
+          widget.refusedWithoutDetails
+              ? '앞서 안내받은 이용 제한에 대한 이의 신청은 아직 보낼 수 있어요.'
+              : '조치가 잘못되었다고 생각하면 이의 신청을 보낼 수 있어요.',
+          key: const ValueKey('account-sanction-ticket-appeal-intro'),
+          style: const TextStyle(
+            fontSize: 14,
+            height: 1.5,
+            fontWeight: FontWeight.w500,
+            color: Color(0xFF64748B),
+          ),
+        ),
+      )
+      ..add(const SizedBox(height: 12))
+      ..add(
+        _PrimaryButton(
+          key: const ValueKey('account-sanction-appeal'),
+          label: '이의 신청하기',
+          onPressed: _openAppealForm,
+        ),
+      );
+    return widgets;
+  }
+
+  /// RIGHTS-C5: what the tickets of this refusal still allow. A row is
+  /// shown only while its ticket is in hand; once every ticket is used or
+  /// over, the way back to the mailbox confirmation is offered instead.
+  List<Widget> _buildTicketRights() {
+    final ticketRights = _ticketRights;
+    if (ticketRights == null || _withdrawn) return const [];
+
+    final rows = <Widget>[];
+    void addRow(Key key, String label, VoidCallback onPressed) {
+      rows
+        ..add(_LinkRow(key: key, label: label, onPressed: onPressed))
+        ..add(const SizedBox(height: 8));
+    }
+
+    if (ticketRights.canReadConsents) {
+      addRow(
+        const ValueKey('account-sanction-consents'),
+        '동의 내역 확인·철회',
+        _openConsents,
+      );
+    }
+    if (ticketRights.canSendPrivacyInquiry) {
+      addRow(
+        const ValueKey('account-sanction-privacy-inquiry'),
+        '개인정보 관련 문의',
+        _openPrivacyInquiry,
+      );
+    }
+    if (ticketRights.canWithdrawAccount) {
+      addRow(
+        const ValueKey('account-sanction-ticket-withdrawal'),
+        '계정 탈퇴',
+        _openWithdrawal,
+      );
+    }
+
+    if (rows.isEmpty) {
+      return [
+        const _Notice(
+          key: ValueKey('account-sanction-tickets-over'),
+          message:
+              '이번 이메일 확인으로 할 수 있는 요청을 모두 사용했거나 확인 가능한 시간이 '
+              '지났어요. 학교 이메일 인증을 다시 진행하면 이어서 요청할 수 있어요.',
+        ),
+        const SizedBox(height: 12),
+        _PrimaryButton(
+          key: const ValueKey('account-sanction-reconfirm'),
+          label: '학교 이메일 인증 다시 하기',
+          onPressed: _leaving ? null : _leaveToStart,
+        ),
+        const SizedBox(height: 20),
       ];
     }
     return [
-      Text(
-        widget.refusedWithoutDetails
-            ? '앞서 안내받은 이용 제한에 대한 이의 신청은 아직 보낼 수 있어요.'
-            : '조치가 잘못되었다고 생각하면 이의 신청을 보낼 수 있어요.',
-        key: const ValueKey('account-sanction-ticket-appeal-intro'),
-        style: const TextStyle(
+      const Text(
+        '학교 이메일 확인을 마쳤어요. 아래 요청은 확인 후 30분 동안, 각각 한 번씩 할 수 '
+        '있어요. 다시 하려면 학교 이메일 인증을 한 번 더 진행해 주세요.',
+        key: ValueKey('account-sanction-ticket-rights-intro'),
+        style: TextStyle(
           fontSize: 14,
           height: 1.5,
           fontWeight: FontWeight.w500,
@@ -937,23 +1269,25 @@ class _AccountSanctionScreenState extends State<AccountSanctionScreen>
         ),
       ),
       const SizedBox(height: 12),
-      _PrimaryButton(
-        key: const ValueKey('account-sanction-appeal'),
-        label: '이의 신청하기',
-        onPressed: _openAppealForm,
-      ),
+      ...rows,
+      const SizedBox(height: 12),
     ];
   }
 
-  /// Without a session the app can perform neither a withdrawal nor a
-  /// settings change. The screen says so and says where to turn.
+  /// Without a session and without a ticket the app can perform neither a
+  /// withdrawal nor a consent change. The screen says so and says where to
+  /// turn; with tickets the hosted pages stay as the second way.
   List<Widget> _buildSessionlessGuidance() {
+    final hasTicketRights = _ticketRights != null && !_withdrawn;
     return _buildSupport(
       key: const ValueKey('account-sanction-sessionless-guidance'),
-      intro:
-          '로그인하지 않은 상태에서는 앱에서 계정 탈퇴나 개인정보·동의 설정 변경을 '
-          '할 수 없어요. 계정 삭제, 개인정보 열람·삭제 요청, 동의 철회, 문의는 '
-          '아래 안내 페이지나 이메일로 요청해 주세요.',
+      intro: hasTicketRights
+          ? '계정 삭제, 개인정보 열람·삭제 요청, 동의 철회, 문의는 아래 안내 페이지나 '
+                '이메일로도 요청할 수 있어요.'
+          : '로그인하지 않은 상태에서는 앱에서 계정 탈퇴나 개인정보·동의 설정 변경을 '
+                '할 수 없어요. 학교 이메일 인증을 다시 진행하면 앱에서 요청할 수 있고, '
+                '계정 삭제, 개인정보 열람·삭제 요청, 동의 철회, 문의는 아래 안내 페이지나 '
+                '이메일로도 요청할 수 있어요.',
       withAccountDeletion: true,
     );
   }

@@ -83,28 +83,26 @@ class UserService {
 
   Future<bool> isRejoinRestricted(String kakaoUserId) async {
     final doc = await _firestore.collection('users').doc(kakaoUserId).get();
-    final stored = doc.data();
-    if (stored == null) return false;
+    final data = doc.data();
+    if (data == null) return false;
 
-    // A timed suspension whose end has passed is over: its leftover
-    // `loginDisabled` must not sign the user out.
-    final data = withEndedSuspensionCleared(stored);
-    // A moderation sanction in force is NOT a rejoin restriction: the account
-    // stays signed in and the setup ladder holds it on the sanction screen
-    // (AccountSetupState.accountSanctioned), where it can appeal or withdraw.
+    // A moderation sanction on the stored document is NOT a rejoin
+    // restriction: the account stays signed in and the setup ladder holds it
+    // on the sanction screen (AccountSetupState.accountSanctioned), where it
+    // can appeal or withdraw. Whether a timed suspension has ended is the
+    // server's decision (`refreshMyAccountState`), asked from that screen:
+    // no time is compared with this device's clock here (OWNER-Q-08 / T02).
     if (AccountSanctionNotice.fromUserDocument(data) != null) return false;
 
-    final restrictedUntil = data['rejoinRestrictedUntil'];
-    final isStillRestricted =
-        restrictedUntil is Timestamp &&
-        restrictedUntil.toDate().isAfter(DateTime.now());
-
+    // Stored flags only. `rejoinRestrictedUntil` has no writer on the
+    // server and was the one comparison with the device clock: it is no
+    // longer read. A re-join restriction is decided by the server when the
+    // mailbox is confirmed (`completePrimaryStudentEmailAuth` refuses it).
     return data['status'] == 'banned' ||
         data['status'] == 'restricted_rejoin' ||
         data['rejoinRestricted'] == true ||
         data['canRejoin'] == false ||
-        data['loginDisabled'] == true ||
-        isStillRestricted;
+        data['loginDisabled'] == true;
   }
 
   /// Legacy soft-rejoin path is disabled. Hard-deleted accounts re-onboard via
