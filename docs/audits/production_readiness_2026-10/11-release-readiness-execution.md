@@ -20,6 +20,10 @@ verification, merge, production deploy and real-behaviour verification are separ
 | 2026-12-22 | Baseline: work tree on `19f0318d` with the owner's WIP intact (label, build 35, icons, `.backend-deploy/`, dotenv backup); PR #163 open, 1 file, 13 / 13 checks green on its head, base unchanged. Production re-read: 117 functions (55 updated 2026-12-12 UTC, 55 on 2026-12-06, 7 older), Rules `86537756`, Storage Rules `bc7c8aa0`, 11 `recs-*` jobs, avatar workers in `asia-southeast1`, no `severity>=ERROR` entry on any Cloud Run revision since 2026-12-13. Tooling: no Android device attached, no Xcode on this machine (Windows), default JDK 17 (emulators use the JDK 21 wrapper), Node 24, Flutter 3.47.2. |
 | 2026-12-22 | PR #163 merged (`c3f22e66`). Branch `release/readiness-execution-20261222` cut from it. Tally of ledger 10 §3.1 corrected here (§2). |
 | 2026-12-22 | Wave 1 started (three agents with disjoint files: rights / inquiry / sign-up + Rules; blind meeting; season meeting, promise, stamp). Lead: read-only production inventory for the approved clean-ups (§6) and the deploy-recovery facts (§10). No production write yet. |
+| 2026-12-22 | Owner answered the one open question of the inventory: the nine ambiguous accounts are kept; the fixed deletion list is 48, the protected list 20 (§6.1). |
+| 2026-12-22 | Season / team meeting, schedule-change and stamp package reported finished by its agent (not yet re-verified by the lead on the integrated tree; nothing committed). Test-purchase package started. |
+| 2026-12-22 | ~19:15 KST: network failure (DNS) stopped the three running agents and 62 of the read-only archive downloads. No production write was in flight; the emulator lock was free afterwards; work files and progress notes intact. |
+| 2026-12-23 | ~01:30 KST: the three agents resumed from their progress notes (rights / inquiry / sign-up + Rules; blind meeting; test purchases). The archive check was rewritten as a resumable run. |
 
 ## 1. Holds and partial deferrals (they stay in this ledger until the owner closes them)
 
@@ -158,13 +162,20 @@ Accounts: 61 Auth records, 23 `users` documents, 73 distinct ids; 8 confirmed ma
 |---|---|---|---|
 | Store-review partition (1 reviewer + 8 fixtures) | 9 | `dataPartition` / `accountType` of the review contract | protected |
 | Verified mailbox + zone | 7 | binding + zones on the document; one of them is the long-standing `fake_user_1` (mailbox on the staging test domain, 7 rooms) | kept; `fake_user_1` is listed for the owner (not covered by the "no mailbox / no zone" rule) |
-| Verified mailbox, NO zone | 1 | created 2026-10, signed in within 90 days, onboarding not finished, 1 device token | **waits for the developer-account list** |
-| NO mailbox, NO zone, with Auth | 1 | older custom-auth id, adult-verified, refreshed within 90 days, 2 friendships | **waits for the developer-account list** |
+| Verified mailbox, NO zone | 1 | created 2026-10, signed in within 90 days, onboarding not finished, 1 device token | kept (owner decision 2026-12-22) |
+| NO mailbox, NO zone, with Auth | 1 | older custom-auth id, adult-verified, refreshed within 90 days, 2 friendships | kept (owner decision 2026-12-22) |
 | NO mailbox, NO zone, document only (no Auth) | 5 | fixture-style ids, 7 fields; own residue: private media 5, public profile 5, avatar jobs 5, candidates 8 | test fixtures → delete |
 | Auth only, staging test domain | 29 | the domain documented in `docs/staging-bootstrap/seolleyeon-final-auth-test-users.md`; last sign-in > 90 days or never; residue: private media 23, avatar jobs 27, candidates 160, embeddings 6, retention states 6; no room | test accounts → delete |
 | Auth only, school domain, staging / canary / test local part | 14 | created 2026-05; residue: private media 11, avatar jobs 21, candidates 68; 2 rooms that only contain two of these accounts, no message | canary accounts → delete with their own rooms |
-| Auth only, school domain, ordinary-looking local part | 4 | created 2026-08-31, last sign-in > 90 days, no data anywhere (3 Auth-only school accounts share a mailbox with a live account) | **waits for the developer-account list** |
-| Auth only, no e-mail | 3 | one carries the `operations` claim (protected); the other two have old residue (rooms 6, friendships 3, interactions 8, a blind application, avatar jobs 7) | protected 1; 2 **wait for the developer-account list** |
+| Auth only, school domain, ordinary-looking local part | 4 | created 2026-08-31, last sign-in > 90 days, no data anywhere (3 Auth-only school accounts share a mailbox with a live account) | kept (owner decision 2026-12-22) |
+| Auth only, no e-mail | 3 | one carries the `operations` claim (protected); the other two have old residue (rooms 6, friendships 3, interactions 8, a blind application, avatar jobs 7) | protected 1; 2 kept (owner decision 2026-12-22) |
+
+<!-- edit-20261223a -->
+Owner decision of 2026-12-22: the nine accounts that could not be classified from data alone (1 + 1 + 4 + 2, and
+`fake_user_1`) are KEPT. Fixed one-time deletion list: **48** = 29 staging-domain Auth records + 14 school-domain canary
+Auth records + 5 fixture documents, with their own dependents only. Protected list: **20** = 9 store-review, 2 with an
+operator claim, 9 kept by the owner; the 5 remaining verified accounts with a zone are untouched as well. Keeping an
+account is not a test-purchase designation: the AUD-15 designation list stays empty until the owner names accounts.
 
 Blind meetings: exactly 2 — the 2026-08-31 test meeting (`awaitingAcceptance`, 6 seats: accepted ×4, cancelled, invited;
 2 seats without a `users` document; subcollections matchingResult / participants / publicProfiles) and the store-review
@@ -194,9 +205,9 @@ device-token document — recorded as LEAD-5 (not part of NEW-23; goes through t
 | Field | Value |
 |---|---|
 | Branch / last verified commit | `release/readiness-execution-20261222` / `c3f22e66` |
-| Running | wave 1 agents: rights, meeta, meetb (progress files under the work-tree tool directory `exec22/<tag>/`) |
+| Running | rights, meeta, money resumed 2026-12-23 after the outage; meetb finished (uncommitted, lead verification pending). Progress files under the work-tree tool directory `exec22/<tag>/` |
 | Production writes of this round | none yet (inventory was read-only) |
-| Next | wave 1 agents (RIGHTS, MEET, MONEY); lead: read-only inventories of §7 of the task |
+| Next | read the three final reports, integrate and re-verify, commit per unit; then DATA, MATCH, RETAIN, CLIENT, HYGIENE |
 
 ## 10. Deploy recovery facts (read-only, 2026-12-22)
 
