@@ -63,23 +63,9 @@
  *   onEventTeamSetupWritten trigger re-derives it from the team document.
  *   Mirror documents whose source team does not exist are only counted.
  *
- * Task `legacy-acceptance-meetings` (FND-BLINDX-4)
- *   blindMeetings/{id} still in the removed acceptance stage
- *   (`awaiting_acceptance`) that the lifecycle flagged `legacyRepairRequired`
- *   and that can never be confirmed: a roster seat is vacated or missing, or
- *   its account has no users document. The lifecycle never looks at such a
- *   document again, but the applications bound to it keep the remaining
- *   members from ever applying again. Closed with the server's own function
- *   (blindMeeting/legacyAcceptanceClosure.closeUnrecoverableLegacyAcceptanceMeeting,
- *   one transaction): meeting and open seats -> `cancelled`; the applications
- *   bound to it closed and unbound (not re-opened into the pool; the one of a
- *   missing account as the account deletion writes it, questionnaire
- *   deleted); the profile snapshots under it deleted; the repair flag and its
- *   reasons cleared, the operator review resolved. Nobody is notified, no
- *   heart moves. Left alone and reported by reason: a meeting that is not
- *   flagged, a flagged meeting whose roster is whole, one with a group room,
- *   a replacement in progress, a heart charge or a legacy deposit record on
- *   it, a friend-party application.
+ * (The task `legacy-acceptance-meetings`, FND-BLINDX-4, was removed on
+ *   2026-12-23 together with the server code it called: production holds no
+ *   meeting in the removed acceptance stage any more.)
  *
  * Play review fixtures (`reviewFixture: true` / `dataPartition: play_review`)
  *   are skipped by every task that walks meetings, rooms or applications,
@@ -132,7 +118,6 @@ export const ALLOWED_PROJECTS = new Set([...PRODUCTION_PROJECTS, "demo-blindx-co
 export const TASK_NAMES = [
   "withdrawn-applications", "participant-info", "public-profiles", "group-zones",
   "cancelled-profiles", "orphan-questionnaires", "dispatch-recipients", "ghost-team-members",
-  "legacy-acceptance-meetings",
 ];
 const TASKS = new Set([...TASK_NAMES, "all"]);
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -214,7 +199,6 @@ const LIB_MODULES = {
   account: ["accountStatePolicy.js", ["isRestrictedAccountData"]],
   notify: ["shared/notify.js", ["redactedDispatchLogId", "NOTIFICATION_DISPATCH_LOG_COLLECTION"]],
   eventTeam: ["accountDeletionEventTeamCleanup.js", ["applyEventTeamMemberRemoval"]],
-  legacy: ["blindMeeting/legacyAcceptanceClosure.js", ["closeUnrecoverableLegacyAcceptanceMeeting"]],
 };
 
 function loadLib(options) {
@@ -666,66 +650,6 @@ async function ghostTeamMembers(ctx) {
   return counts;
 }
 
-// --- legacy-acceptance-meetings -------------------------------------------------
-
-async function legacyAcceptanceMeetings(ctx) {
-  const { db, FieldPath, lib, options } = ctx;
-  const counts = {
-    meetingsScanned: 0, reviewFixtureMeetingsSkipped: 0, legacyAcceptanceMeetings: 0, leftAlone: {},
-    rosterWithoutUsersDocument: 0, seatsToCancel: 0, applicationsToClose: 0, applicationsOfMissingAccounts: 0,
-    profilesToDelete: 0, wouldClose: 0, closed: 0, seatsCancelled: 0, applicationsClosed: 0, profilesDeleted: 0,
-    changedMeanwhile: 0, failed: 0, truncated: false,
-  };
-  const close = lib.legacy.closeUnrecoverableLegacyAcceptanceMeeting;
-  const result = await walk(db, FieldPath, db.collection("blindMeetings"), options.maxScan, async (meeting) => {
-    if (!SAFE_ID.test(meeting.id)) return;
-    if (isReviewFixture(meeting.data())) {
-      counts.reviewFixtureMeetingsSkipped += 1;
-      return;
-    }
-    if (lib.store.readMeetingDoc(meeting.id, meeting.data())?.status !== "awaiting_acceptance") return;
-    counts.legacyAcceptanceMeetings += 1;
-    let decision;
-    try {
-      // The server's own decision, read-only (it re-reads every document it depends on).
-      decision = await close(meeting.id, { apply: false }, db);
-    } catch {
-      counts.failed += 1;
-      return;
-    }
-    if (decision.outcome !== "would_close") {
-      bump(counts.leftAlone, decision.outcome);
-      return;
-    }
-    counts.rosterWithoutUsersDocument += decision.rosterWithoutUsersDocument;
-    counts.seatsToCancel += decision.seatsCancelled;
-    counts.applicationsToClose += decision.applicationsClosed;
-    counts.applicationsOfMissingAccounts += decision.applicationsOfMissingAccounts;
-    counts.profilesToDelete += decision.profilesDeleted;
-    if (!options.apply) {
-      counts.wouldClose += 1;
-      return;
-    }
-    try {
-      // One transaction; decides again from what it reads there.
-      const done = await close(meeting.id, { apply: true }, db);
-      if (done.outcome === "closed") {
-        counts.closed += 1;
-        counts.seatsCancelled += done.seatsCancelled;
-        counts.applicationsClosed += done.applicationsClosed;
-        counts.profilesDeleted += done.profilesDeleted;
-      } else {
-        counts.changedMeanwhile += 1;
-      }
-    } catch {
-      counts.failed += 1;
-    }
-  });
-  counts.meetingsScanned = result.scanned;
-  counts.truncated = result.truncated;
-  return counts;
-}
-
 // --- group-zones ----------------------------------------------------------------
 
 /**
@@ -835,7 +759,6 @@ const RUNNERS = {
   "orphan-questionnaires": orphanQuestionnaires,
   "dispatch-recipients": dispatchRecipients,
   "ghost-team-members": ghostTeamMembers,
-  "legacy-acceptance-meetings": legacyAcceptanceMeetings,
 };
 
 export async function run(options) {

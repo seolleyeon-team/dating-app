@@ -187,19 +187,19 @@ const ACCOUNT_STATE_MODULE: Record<string, [file: string, marker: RegExp]> = {
   ],
   meetingIcebreakerAction: [
     "meetingIcebreaker/functions.ts",
-    /const uid = requireUid\(request\);\s*(?:\/\/.*\s*)*await requireActiveAccount\(db\(\), uid\)/,
+    /const uid = requireUid\(request\);\s*(?:\/\/.*\s*)*await requireParticipationAccount\(db\(\), request\.auth\)/,
   ],
   submitSafetyStamp: [
     "safetyStamp.ts",
-    /export const submitSafetyStamp = onCall\([\s\S]{0,400}?await requireActiveAccount\(db\(\), uid\)/,
+    /export const submitSafetyStamp = onCall\([\s\S]{0,500}?await requireParticipationAccount\(db\(\), request\.auth\)/,
   ],
   submitSafetyStampFollowUp: [
     "safetyStamp.ts",
-    /export const submitSafetyStampFollowUp = onCall\([\s\S]{0,400}?await requireActiveAccount\(db\(\), uid\)/,
+    /export const submitSafetyStampFollowUp = onCall\([\s\S]{0,500}?await requireParticipationAccount\(db\(\), request\.auth\)/,
   ],
   prepareSafetyStampProximity: [
     "safetyStampProximity.ts",
-    /export const prepareSafetyStampProximity = onCall\([\s\S]{0,400}?await requireActiveAccount\(db\(\), uid\)/,
+    /export const prepareSafetyStampProximity = onCall\([\s\S]{0,500}?await requireParticipationAccount\(db\(\), request\.auth\)/,
   ],
 };
 

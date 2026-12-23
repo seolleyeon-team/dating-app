@@ -3,20 +3,28 @@ import 'package:flutter/services.dart';
 
 import '../../features/chat/models/chat_room_data.dart';
 import '../../router/route_names.dart';
+import '../../services/support_draft_store.dart';
 import '../../services/support_submission_result.dart';
 
 class IssueReportScreen extends StatefulWidget {
-  const IssueReportScreen({super.key, this.onSubmit});
+  const IssueReportScreen({super.key, this.onSubmit, this.draftStore});
 
   /// 나중에 Firestore 저장 로직 연결할 때 사용
   /// return true  -> 성공
   /// return false -> 실패
+  /// [clientRequestId] is the id of the composed draft: the same draft is
+  /// always sent with the same id (retry, second tap, after a restart).
+  /// Throws [SupportSubmissionException] for a refusal with its own state.
   final Future<SupportSubmissionResult?> Function({
+    required String clientRequestId,
     required String category,
     required String content,
     required bool allowOperationsFollowUp,
   })?
   onSubmit;
+
+  /// Tests pass their own store.
+  final SupportDraftStore? draftStore;
 
   @override
   State<IssueReportScreen> createState() => _IssueReportScreenState();
@@ -40,6 +48,13 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
   bool _allowOperationsFollowUp = false;
   bool _isSubmitting = false;
 
+  /// A draft whose submission was not confirmed was put back into the form.
+  bool _restoredDraft = false;
+
+  late final SupportDraftStore _drafts =
+      widget.draftStore ??
+      SupportDraftStore(kind: SupportDraftKind.issueReport);
+
   bool get _canSubmit {
     return _selectedCategory != null &&
         _contentController.text.trim().isNotEmpty &&
@@ -50,6 +65,25 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
   void initState() {
     super.initState();
     _contentController.addListener(_refresh);
+    if (widget.onSubmit != null) _restoreDraft();
+  }
+
+  /// Puts an unconfirmed draft back (with its request id kept by the
+  /// store), into an untouched form only.
+  Future<void> _restoreDraft() async {
+    final draft = await _drafts.load();
+    if (draft == null || !mounted) return;
+    if (_selectedCategory != null || _contentController.text.isNotEmpty) {
+      return;
+    }
+    setState(() {
+      if (_categories.contains(draft.category)) {
+        _selectedCategory = draft.category;
+      }
+      _contentController.text = draft.content;
+      _allowOperationsFollowUp = draft.allowOperationsFollowUp;
+      _restoredDraft = true;
+    });
   }
 
   @override
@@ -80,11 +114,20 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
       SupportSubmissionResult? result;
 
       if (widget.onSubmit != null) {
-        result = await widget.onSubmit!(
+        // One id per composed draft, stored before the request leaves.
+        final draft = await _drafts.prepare(
           category: category,
           content: content,
           allowOperationsFollowUp: allowOperationsFollowUp,
         );
+        result = await widget.onSubmit!(
+          clientRequestId: draft.clientRequestId,
+          category: category,
+          content: content,
+          allowOperationsFollowUp: allowOperationsFollowUp,
+        );
+        // Confirmed by the server: the draft is over.
+        if (result != null) await _drafts.clear();
       } else {
         await Future.delayed(const Duration(milliseconds: 500));
         result = const SupportSubmissionResult(caseId: 'preview');
@@ -97,18 +140,33 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
           context: context,
           builder: (ctx) => CupertinoAlertDialog(
             title: const Text('접수 완료'),
-            content: Text(
-              result!.hasSupportChat
-                  ? '문제가 접수되었습니다.\n운영팀 채팅으로 답변을 받을 수 있어요.'
-                  : '문제가 접수되었습니다.\n빠르게 확인해볼게요.',
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  result!.hasSupportChat
+                      ? '문제가 접수되었습니다.\n운영팀 채팅으로 답변을 받을 수 있어요.'
+                      : '문제가 접수되었습니다.\n빠르게 확인해볼게요.',
+                ),
+                if (result.hasReceiptNumber) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    '접수번호 ${result.receiptNumber}',
+                    key: const ValueKey('support-receipt-number'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ],
+              ],
             ),
             actions: [
               if (result.hasSupportChat)
                 CupertinoDialogAction(
+                  key: const ValueKey('support-open-chat'),
                   onPressed: () => Navigator.pop(ctx, true),
                   child: const Text('운영팀 채팅 열기'),
                 ),
               CupertinoDialogAction(
+                key: const ValueKey('support-receipt-ok'),
                 isDefaultAction: true,
                 onPressed: () => Navigator.pop(ctx, false),
                 child: const Text('확인'),
@@ -133,9 +191,15 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
       } else {
         await _showErrorDialog('문제를 접수하지 못했어요.\n잠시 후 다시 시도해주세요.');
       }
-    } catch (e) {
+    } catch (error) {
+      // Each refusal is its own state; the server's text is never shown.
+      final failure = SupportSubmissionException.fromError(error);
+      if (failure.failure == SupportSubmissionFailure.requestIdInvalid) {
+        // The next attempt gets a new id.
+        await _drafts.clear();
+      }
       if (!mounted) return;
-      await _showErrorDialog('문제를 접수하지 못했어요.\n잠시 후 다시 시도해주세요.');
+      await _showErrorDialog(failure.userMessage(noun: '문제를'));
     } finally {
       if (mounted) {
         setState(() {
@@ -150,7 +214,7 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
       context: context,
       builder: (ctx) => CupertinoAlertDialog(
         title: const Text('접수 실패'),
-        content: Text(message),
+        content: Text(message, key: const ValueKey('support-submit-error')),
         actions: [
           CupertinoDialogAction(
             isDefaultAction: true,
@@ -218,6 +282,7 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
               const SizedBox(height: 10),
               _InputCard(
                 child: CupertinoTextField(
+                  key: const ValueKey('support-content'),
                   controller: _contentController,
                   minLines: 7,
                   maxLines: 10,
@@ -283,10 +348,23 @@ class _IssueReportScreenState extends State<IssueReportScreen> {
                   ],
                 ),
               ),
+              if (_restoredDraft) ...[
+                const SizedBox(height: 16),
+                const Text(
+                  '보내지 못한 내용을 불러왔어요. 그대로 다시 보내면 같은 접수로 처리돼요.',
+                  key: ValueKey('support-restored-draft'),
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: CupertinoColors.systemGrey,
+                  ),
+                ),
+              ],
               const SizedBox(height: 28),
               SizedBox(
                 width: double.infinity,
                 child: CupertinoButton(
+                  key: const ValueKey('support-submit'),
                   padding: EdgeInsets.zero,
                   onPressed: _canSubmit ? _submit : null,
                   child: AnimatedContainer(

@@ -80,7 +80,8 @@ const EVIDENCE_REQUIRED = { code: "failed-precondition", reason: "proximity_evid
 
 async function seedUsers(uids: string[]) {
   await Promise.all(uids.map((uid) =>
-    db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production" })));
+    // OWNER-Q-07: an account in good standing has the server-written verified school mailbox.
+    db.collection("users").doc(uid).set({ status: "active", isActive: true, dataPartition: "production", isStudentVerified: true, studentEmail: `${uid}@yonsei.ac.kr` })));
 }
 
 async function seedPromiseIn(roomId: string, by: string, to: string, startOffsetMs = 2 * MINUTE, status = "confirmed") {
@@ -402,4 +403,53 @@ test("P8 FND-ZONE-7 — after the confirmed promise is cancelled outright the lo
   const result = await stamp(s.left[2], { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup", proximity: evidence });
   assert.equal(result.ok, true);
   assert.equal(((await s.ref.get()).get("safetyStamp") as Record<string, unknown>).stampedForDateTimeMs, activeStartMs);
+});
+
+// §5.3 (2026-12-22): the invariants that had unit coverage only, on the
+// deployed callable in the two TEAM room kinds.
+test("P9 team rooms (season, blind) — no evidence, the caller's own signal, a web-style request and a request-chosen stage never stamp; nothing is written", async () => {
+  // season 3:3
+  const s = await seedSeason();
+  const seasonBase = { roomId: s.roomId, promiseId: s.promiseId, phase: "meetup" };
+  const seasonSelf = await prepare(s.left[0], s.roomId, s.promiseId);
+  assert.deepEqual(await failure(stamp(s.left[0], seasonBase)), EVIDENCE_REQUIRED, "season: no evidence");
+  assert.deepEqual(await failure(stamp(s.left[0], { ...seasonBase, proximity: seasonSelf.self })), NOT_VERIFIED, "season: own signal");
+  // a platform flag or a self-declared verification is not evidence (no web-only path)
+  assert.deepEqual(
+    await failure(stamp(s.left[0], { ...seasonBase, platform: "web", verified: true, verification: { method: "web", ok: true } })),
+    EVIDENCE_REQUIRED,
+    "season: web-style request",
+  );
+  // the stage is the server's: goodbye before the server-recorded arrival is refused even with valid opposing evidence
+  const opposing = await prepare(s.right[0], s.roomId, s.promiseId);
+  const early = await failure(stamp(s.left[0], { ...seasonBase, phase: "goodbye", proximity: opposing.self }));
+  assert.equal(early.code, "failed-precondition", "season: goodbye before arrival");
+  assert.equal((await s.ref.get()).get("safetyStamp"), undefined, "season: nothing written");
+
+  // blind 3:3
+  const meetingId = fresh("bm");
+  const roomId = `blind_${meetingId}`;
+  const teamA = [fresh("ma"), fresh("ma"), fresh("ma")];
+  const teamB = [fresh("fb"), fresh("fb"), fresh("fb")];
+  const all = [...teamA, ...teamB];
+  await seedUsers(all);
+  const meeting = db.collection("blindMeetings").doc(meetingId);
+  await meeting.set({ groupChatId: roomId, teamAUserIds: teamA, teamBUserIds: teamB, participantIds: all, status: "schedule_confirmed" });
+  for (const uid of all) {
+    await meeting.collection("participants").doc(uid).set({ userId: uid, team: teamA.includes(uid) ? "teamA" : "teamB", serverStatus: "attendance_confirmed" });
+  }
+  await db.collection("chat_rooms").doc(roomId).set({ roomId, roomType: "blind_meeting_group", meetingId, participantIds: all, writable: true });
+  const p = await seedPromiseIn(roomId, teamA[0], teamB[0]);
+  const blindBase = { roomId, promiseId: p.promiseId, phase: "meetup" };
+  const blindSelf = await prepare(teamA[0], roomId, p.promiseId);
+  assert.deepEqual(await failure(stamp(teamA[0], blindBase)), EVIDENCE_REQUIRED, "blind: no evidence");
+  assert.deepEqual(await failure(stamp(teamA[0], { ...blindBase, proximity: blindSelf.self })), NOT_VERIFIED, "blind: own signal");
+  assert.deepEqual(await failure(stamp(teamA[0], { ...blindBase, platform: "web", verified: true })), EVIDENCE_REQUIRED, "blind: web-style request");
+  assert.equal((await p.ref.get()).get("safetyStamp"), undefined, "blind: nothing written");
+  // an account that is in neither team cannot stamp, whatever it sends
+  const outsider = fresh("out");
+  await seedUsers([outsider]);
+  const opponent = await prepare(teamB[1], roomId, p.promiseId);
+  assert.equal((await failure(stamp(outsider, { ...blindBase, proximity: opponent.self }))).code, "permission-denied", "blind: non-participant");
+  assert.equal((await p.ref.get()).get("safetyStamp"), undefined);
 });

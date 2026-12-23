@@ -1,5 +1,7 @@
 # 3:3 블라인드 취향 미팅 운영 가이드
 
+> **2026-12-23 정정 (T04).** 아래에서 `legacyAcceptance.ts`, `legacyDepositNormalizer.ts`, lifecycle tick 의 `legacyNormalize` / `legacyAcceptance` 단계, `blindx_residue_correction --task legacy-acceptance-meetings` 로 설명된 legacy 복구·자동 확정 경로는 **제거됐다**. 프로덕션에 legacy 상태 미팅이 0건임을 확인한 뒤(2026-12-23) 삭제했으며, 이제 legacy·미지의 상태 문서는 복구하지 않고 그대로 둔다: 확정·채팅방 생성·대체 충원·참가자 요청 모두 거부된다(fail closed, `blindMeetingFsm.emulator-test.ts` 의 T04 테스트군). 해당 문장들은 이력으로만 읽을 것.
+
 이 문서는 블라인드 취향 미팅의 수동 운영 절차를 정리한다.
 전용 관리자 UI는 아직 없고, 운영 기능은 관리자 claim으로 보호된
 Cloud Functions callable과 `BlindMeetingOpsRepository`로만 접근한다.

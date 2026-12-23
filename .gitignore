@@ -120,3 +120,23 @@ mini_calibration_uid_photo_map.txt
 
 # Release signing config (passwords) — root copy; android/key.properties is ignored by android/.gitignore
 /key.properties
+
+# --- T09 (2026-12-23): generated output and scratch, untracked on purpose ---
+# Scratch of local tools and agents. Two groups under tmp/ stay tracked until
+# their own decision (a recorded backup and a fixture list a tool names).
+/tmp/*
+!/tmp/small-face-build-source-20260727/
+!/tmp/play_review_fixture_images.json
+# Retired festival web client: build output and font tooling only.
+/festival_web/
+# Build output written under android/ (Gradle and Xcode caches).
+/android/build/
+# Review screenshots dropped in the repository root.
+/tmp_review_*.png
+# Duplicate Functions scaffold (not a deployable project) and an empty gitlink.
+/seolleyeon-iniitial/
+/lib/ai_recommend_model/dating-app/
+# Regenerate: flutter test writes test/failures on a golden mismatch; a build
+# writes android/build; nothing reads any of the paths above.
+# Local back-ups of a dotenv file: never source.
+/.env.*.bak-*

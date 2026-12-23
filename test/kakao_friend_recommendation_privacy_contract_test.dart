@@ -9,7 +9,8 @@ import 'package:flutter_test/flutter_test.dart';
 /// `syncKakaoTalkFriendBlocks` / whole-user `recommendationPrivacyReady`
 /// pending gate) has ZERO call sites in the new client. Serving privacy is
 /// pair-based only: `kakaoFriendPairs` → bilateral `recommendationExclusions`
-/// → client/server/python exclusion filters.
+/// → server/python exclusion filters. MATCH-C1: the client reads neither
+/// collection; the server removes the pairs from the feed documents.
 String _read(String path) => File(path).readAsStringSync();
 
 Iterable<File> _dartFilesUnder(String dir) => Directory(dir)
@@ -53,19 +54,61 @@ void main() {
     expect(source, contains('setKakaoFriendAvoidanceEnabled'));
   });
 
-  test('recommendation feed applies pair exclusions fail-closed with no '
-      'whole-user privacy gate (contract §7)', () {
+  // REPLACED (MATCH-C1 / OWNER-Q-06). Before: "recommendation feed applies
+  // pair exclusions fail-closed with no whole-user privacy gate (contract
+  // §7)" asserted that the client READS the Kakao-friend pairs:
+  //   expect(source, contains("collection('recommendationExclusions')"));
+  //   expect(source, contains('_fetchRecommendationExcludedUids(uid)'));
+  // The owner decided that the client reads no friend exclusion at all (a
+  // target id of that collection is "which account is my Kakao friend").
+  // Now: no client file touches that collection; the same-department
+  // exclusion is still read from the SERVER and fails closed; a friend the
+  // server excludes leaves the screen because the served document is
+  // followed. Every other assertion of the old test is unchanged.
+  test('the client reads no Kakao-friend exclusion; the feed stays '
+      'fail-closed with no whole-user privacy gate (contract §7, '
+      'MATCH-C1)', () {
     final source = _read('lib/services/ai_recommendation_service.dart');
 
-    // Pair filter: recommendationExclusions unioned into blockedUids, read
-    // from the SERVER (an offline cache must not reopen an exclusion).
-    expect(source, contains("collection('recommendationExclusions')"));
+    expect(source, isNot(contains("collection('recommendationExclusions')")));
+    expect(source, isNot(contains('_fetchRecommendationExcludedUids')));
+    final friendExclusionRead = RegExp(
+      'collection(Group)?\\(\\s*[\'"]recommendationExclusions[\'"]',
+    );
+    final offenders = <String>[
+      for (final file in _dartFilesUnder('lib'))
+        if (friendExclusionRead.hasMatch(file.readAsStringSync())) file.path,
+    ];
+    expect(offenders, isEmpty);
+    // Same-department exclusion: unioned into blockedUids, read from the
+    // SERVER (an offline cache must not reopen an exclusion).
     expect(
       source,
       contains("collection('departmentRecommendationExclusions')"),
     );
-    expect(source, contains('_fetchRecommendationExcludedUids(uid)'));
+    expect(source, contains('_fetchDepartmentExcludedUids(uid)'));
     expect(source, contains('GetOptions(source: Source.server)'));
+    // The live watcher has no friend-pair source any more.
+    final watcher = _read(
+      'lib/features/matching/services/recommendation_privacy_watch.dart',
+    );
+    expect(watcher, isNot(contains('pairExclusions')));
+    // A friend excluded while the app is open: the served document is
+    // followed and the feed is read again from the server.
+    expect(source, contains('watchServedCandidateUids'));
+    final screen = _read(
+      'lib/features/matching/screens/mystery_card_screen.dart',
+    );
+    expect(screen, contains('_watchServedFeed(userId, feedResult)'));
+    // CHANGED (review, served-feed seam). Before: the comparison
+    // `servedCandidatesChanged(loaded, served)` was asserted to be in the
+    // screen. It moved, unchanged, into `ServedFeedFollower` (so that the
+    // wiring can be driven by a test: test/recommendation_served_feed_test
+    // .dart "a candidate excluded by the server while the screen is open
+    // leaves the screen"); the screen hands it its own reload.
+    expect(watcher, contains('servedCandidatesChanged(loaded, served)'));
+    expect(screen, contains('ServedFeedFollower('));
+    expect(screen, contains('watch: _aiService.watchServedCandidateUids'));
     // Filter-then-take with backfill: iterate rank order, skip excluded,
     // stop at limit. The take-then-filter shortcut stays banned because it
     // caps the scan window before exclusions are applied and produces short
@@ -380,11 +423,34 @@ void main() {
       'collection is fully server-only', () {
     final rules = _read('firestore.rules');
     final start = rules.indexOf('match /recommendationExclusions/{viewerUid}');
+    final departmentStart = rules.indexOf(
+      'match /departmentRecommendationExclusions/{viewerUid}',
+      start,
+    );
     final end = rules.indexOf('// Blocks and Reports', start);
-    final section = rules.substring(start, end);
+    expect(start, greaterThanOrEqualTo(0));
+    expect(departmentStart, greaterThan(start));
+    expect(end, greaterThan(departmentStart));
 
-    expect(section, contains('allow get, list: if isSelf(viewerUid);'));
-    expect(section, contains('allow create, update, delete: if false;'));
+    // REPLACED (MATCH-C1 / OWNER-Q-06). Before: one section from the
+    // `recommendationExclusions` match to "// Blocks and Reports" was
+    // asserted to contain `allow get, list: if isSelf(viewerUid);` — the
+    // owner's read of the Kakao-friend pairs (it kept passing only because
+    // the department block that follows contains the same line). Now the
+    // friend block itself must refuse every client read, the owner
+    // included, and the owner-readable line is pinned on the department
+    // block where it belongs.
+    final friendBlock = rules.substring(start, departmentStart);
+    expect(friendBlock, contains('allow get, list: if false;'));
+    expect(friendBlock, contains('allow create, update, delete: if false;'));
+    expect(friendBlock, isNot(contains('isSelf(')));
+
+    final departmentBlock = rules.substring(departmentStart, end);
+    expect(departmentBlock, contains('allow get, list: if isSelf(viewerUid);'));
+    expect(
+      departmentBlock,
+      contains('allow create, update, delete: if false;'),
+    );
 
     // kakaoFriendPairs is a social graph: deny-all, even for members.
     final pairStart = rules.indexOf('match /kakaoFriendPairs/{pairId}');

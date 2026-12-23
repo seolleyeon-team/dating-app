@@ -1,16 +1,14 @@
 /** Automatic, no-acceptance replacement for blind meeting chat departures. */
 import { FieldValue, Timestamp } from "firebase-admin/firestore";
-import { createHash } from "node:crypto";
-import { HttpsError } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
 import { isRestrictedAccountData } from "../accountStatePolicy";
 import { intersectCampusLifeZones } from "../campusLifeZoneEligibility";
 import { Candidate, checkGroupConstraints, groupCommonDateKeys } from "./matching";
+import { refuseMeetingExit } from "./exitPolicy";
 import { normalizeLegacyMeetingStatus } from "./legacyDepositStatus";
 import { notifyBlindMeeting } from "./notifications";
 import { BLIND_MEETING_MATCHING_TICK_LIMITS } from "./runtime";
-import { planSeatRelease } from "./seatRelease";
 import {
   TickCheckpoints,
   UNLIMITED_TICK_BUDGET,
@@ -20,6 +18,7 @@ import {
 import {
   ApplicationDoc,
   appendSystemMessage,
+  applyHeartRefund,
   blindMeetingCampusLifeZones,
   buildPublicProfile,
   db,
@@ -28,6 +27,9 @@ import {
   loadOpenApplicationsForDates,
   loadMeeting,
   loadPolicy,
+  cancelledApplicationRefundFields,
+  readHeartRefundContexts,
+  releasePartiesOfEndedMeeting,
 } from "./store";
 import {
   BLIND_MEETING_COLLECTIONS,
@@ -140,34 +142,19 @@ export function finalRosterSharesCampusLifeZone(params: {
   return zoneLists.length > 0 && intersectCampusLifeZones(zoneLists).length > 0;
 }
 
-/** A participant leaves the group room immediately; no heart refund is issued. */
+/**
+ * A participant's request to leave the meeting / its group room.
+ *
+ * D-G (owner decision 2026-12-22): refused, always — a seat exists only in a
+ * meeting whose room is open, and after that nobody leaves by request. This
+ * used to release the seat (seatRelease.ts, mode "leave") and start the
+ * automatic replacement. The automatic replacement itself is unchanged and is
+ * now entered only by the account-deletion cleanup (mode "account_deletion").
+ * Reads the meeting document once and writes nothing.
+ */
 export async function leaveBlindMeeting(params: { meetingId: string; userId: string }): Promise<void> {
-  const firestore = db();
-  const policy = await loadPolicy();
-  await firestore.runTransaction(async (tx) => {
-    // The seat release itself is shared with the account-deletion cleanup
-    // (seatRelease.ts); only the refusals are specific to the callable.
-    const plan = await planSeatRelease(tx, firestore, {
-      meetingId: params.meetingId,
-      userId: params.userId,
-      replacementSearchWindowMs: policy.replacementSearchWindowMs,
-      mode: "leave",
-    });
-    switch (plan.refusal) {
-      case null:
-        plan.write();
-        return;
-      case "not_found":
-        throw new HttpsError("not-found", "참가 중인 미팅을 찾을 수 없어요.");
-      case "not_participant":
-        throw new HttpsError("permission-denied", "참가 중인 미팅이 아니에요.");
-      case "not_confirmed":
-        throw new HttpsError("failed-precondition", "현재는 미팅에서 나갈 수 없어요.");
-      case "no_room":
-        throw new HttpsError("failed-precondition", "채팅방을 찾을 수 없어요.");
-    }
-  });
-  await fillBlindMeetingVacancies(params.meetingId);
+  logger.info("blindMeeting exit request refused", { meetingId: params.meetingId, kind: "leave" });
+  await refuseMeetingExit({ meetingId: params.meetingId, userId: params.userId });
 }
 
 /** Canonical seat gender recorded on a participant document / the meeting snapshot. */
@@ -182,11 +169,14 @@ function recordedSeatGender(value: unknown): Candidate["gender"] | null {
  * meeting can no longer start until every listed seat checks in, so it stays
  * in checkin_open), started, finished, or an unrecognised value — makes the
  * search stale: it is closed without filling or cancelling (fail closed).
+ * T04 (2026-12-23): the removed pre-confirmation status
+ * (`awaiting_acceptance`, or an older value the parser reads as it) is not
+ * replaceable either: nothing confirms such a document any more, so a
+ * newcomer would stay bound to it for ever.
  * leaveBlindMeeting accepts any confirmed member, so a seat can open on the
  * day while the lifecycle tick moves the meeting on.
  */
 const REPLACEABLE_MEETING_STATUSES: ReadonlySet<string> = new Set([
-  "awaiting_acceptance",
   "confirmed",
   "chat_open",
   "schedule_confirmed",
@@ -448,7 +438,19 @@ async function closeStaleReplacementSearch(meetingId: string): Promise<void> {
   });
 }
 
-/** Exported for the emulator regression tests; production calls it only from the search processor. */
+/**
+ * Exported for the emulator regression tests; production calls it only from the search processor.
+ *
+ * D-I (AUD-10): the members who still hold a seat get back what THEIR seat was
+ * actually paid with — `max(0, deduction − refunds already made for it)` of
+ * the spend ledger entry their application names (store.decideHeartRefund,
+ * the decision of the application cancel). This was a fixed 30 hearts for
+ * everybody, with no look at a deduction. A free seat, a deduction that
+ * cannot be identified and one that was already returned get nothing; each
+ * such case leaves an operator review (`refund_reconciliation`) written in
+ * the same transaction. The ledger id of the request is unchanged
+ * (meeting + member), so a retry or a concurrent run adds nothing.
+ */
 export async function cancelReplacementFailedMeeting(meetingId: string): Promise<void> {
   const firestore = db();
   const meetingRef = firestore.collection(BLIND_MEETING_COLLECTIONS.meetings).doc(meetingId);
@@ -457,8 +459,10 @@ export async function cancelReplacementFailedMeeting(meetingId: string): Promise
   // after the processor's query, and the confirmed roster may have changed.
   const knownSeatIds = (await meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).get()).docs.map((doc) => doc.id);
   let cancelled = false;
+  let refundedByUser = new Map<string, number>();
   const remaining = await firestore.runTransaction(async (tx) => {
     cancelled = false;
+    refundedByUser = new Map<string, number>();
     const meetingSnap = await tx.get(meetingRef);
     if (!meetingSnap.exists) return [] as string[];
     const meetingData = meetingSnap.data() ?? {};
@@ -484,22 +488,36 @@ export async function cancelReplacementFailedMeeting(meetingId: string): Promise
       return [] as string[];
     }
     const remaining = seats.filter((doc) => doc.data()?.serverStatus === "confirmed").map((doc) => doc.id);
-    // users + refund-ledger documents, pairwise, in one read.
-    const reads = remaining.length > 0
-      ? await tx.getAll(...remaining.flatMap((uid) => [firestore.collection("users").doc(uid), firestore.collection("heartTransactions").doc(createHash("sha256").update(`blind_meeting_replacement_cancel:${meetingId}:${uid}`).digest("hex"))]))
-      : [];
+    // The application of each remaining member names the deduction the seat
+    // was paid with; only one that is still bound to this meeting counts.
+    // Then users + ledger entries, all by id (readHeartRefundContexts).
+    const applications = firestore.collection(BLIND_MEETING_COLLECTIONS.applications);
+    const applicationSnaps = remaining.length > 0 ? await tx.getAll(...remaining.map((uid) => applications.doc(uid))) : [];
+    const bound = applicationSnaps.map((snap) => snap.exists && String(snap.data()?.meetingId ?? "").trim() === meetingId);
+    const refundContexts = await readHeartRefundContexts(
+      tx,
+      remaining.map((uid, index) => ({ userId: uid, applicationRaw: bound[index] ? applicationSnaps[index].data() ?? {} : {} })),
+      firestore,
+      { kind: "replacement_cancel", meetingId }
+    );
     cancelled = true;
     tx.set(meetingRef, { status: "cancelled", serverStatus: "cancelled", replacementSearchActive: false, cancelledAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     tx.set(firestore.collection("chat_rooms").doc(String(meetingSnap.data()?.groupChatId ?? "")), { participantIds: [], writable: false, status: "archived", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
     remaining.forEach((uid, index) => {
-      const user = reads[index * 2]; const refund = reads[index * 2 + 1];
-      if (user.exists && !refund.exists) {
-        const balance = Math.max(0, Math.floor(Number(user.data()?.heartBalance ?? 0))) + 30;
-        tx.set(user.ref, { heartBalance: balance, heartBalanceUpdatedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-        tx.create(refund.ref, { uid, feature: "blind_meeting", type: "meeting_cancel_refund", resourceId: meetingId, amount: 30, heartBalanceAfter: balance, createdAt: FieldValue.serverTimestamp() });
+      const ctx = refundContexts[index];
+      const { refunded } = applyHeartRefund(tx, ctx, firestore);
+      refundedByUser.set(uid, refunded);
+      const reason = !bound[index] ? "application_not_bound" : !ctx.userExists ? "account_missing" : ctx.decision.reason;
+      if (refunded <= 0 && reason !== "already_refunded") {
+        // Nothing is granted; the case is left for reconciliation.
+        tx.set(
+          firestore.collection(BLIND_MEETING_COLLECTIONS.opsReviews).doc(`${meetingId}_${uid}_refund_reconciliation`),
+          { meetingId, userId: uid, kind: "refund_reconciliation", detail: { path: "replacement_cancel", reason, heartChargeCount: ctx.decision.chargeCount }, status: "open", createdAt: FieldValue.serverTimestamp() },
+          { merge: true }
+        );
       }
       tx.set(meetingRef.collection(BLIND_MEETING_COLLECTIONS.participants).doc(uid), { status: PARTICIPANT_STATUS_TO_APP.cancelled, serverStatus: "cancelled", updatedAt: FieldValue.serverTimestamp() }, { merge: true });
-      tx.set(firestore.collection(BLIND_MEETING_COLLECTIONS.applications).doc(uid), { status: PARTICIPANT_STATUS_TO_APP.cancelled, serverStatus: "cancelled", open: false, meetingId: null, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(applications.doc(uid), { status: PARTICIPANT_STATUS_TO_APP.cancelled, serverStatus: "cancelled", open: false, meetingId: null, updatedAt: FieldValue.serverTimestamp(), ...cancelledApplicationRefundFields(ctx, refunded) }, { merge: true });
     });
     return remaining;
   });
@@ -511,5 +529,29 @@ export async function cancelReplacementFailedMeeting(meetingId: string): Promise
       logger.error("blindMeeting cancelled-meeting profile purge failed", { meetingId, error });
     }
   }
-  if (remaining.length > 0) await notifyBlindMeeting({ userIds: remaining, meetingId, kind: "cancelled", bodyOverride: "대타를 찾지 못해 미팅이 취소되었어요. 하트 30개를 돌려드렸어요.", dedupeSuffix: "replacement_timeout" });
+  if (cancelled) {
+    // D-H (AUD-03): the meeting is over; no friend party stays matched to it.
+    try {
+      await releasePartiesOfEndedMeeting(meetingId, "replacement_timeout");
+    } catch (error) {
+      logger.error("blindMeeting party release after replacement timeout failed", { meetingId, error });
+    }
+  }
+  // The message states what was actually returned to its recipient.
+  const byAmount = new Map<number, string[]>();
+  for (const uid of remaining) {
+    const amount = refundedByUser.get(uid) ?? 0;
+    byAmount.set(amount, [...(byAmount.get(amount) ?? []), uid]);
+  }
+  for (const [amount, userIds] of byAmount) {
+    await notifyBlindMeeting({
+      userIds,
+      meetingId,
+      kind: "cancelled",
+      bodyOverride: amount > 0
+        ? `대타를 찾지 못해 미팅이 취소되었어요. 신청에 사용한 하트 ${amount}개를 돌려드렸어요.`
+        : "대타를 찾지 못해 미팅이 취소되었어요.",
+      dedupeSuffix: "replacement_timeout",
+    });
+  }
 }

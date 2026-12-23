@@ -20,6 +20,9 @@ import '../../support/fake_auth_session.dart';
 const String _ticketValue = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE';
 final DateTime _now = DateTime(2026, 12, 6, 12);
 
+/// The monotonic clock of the feature (never the wall clock). Tests move it.
+Duration _monotonic = Duration.zero;
+
 class _FakeEnvironment implements AccountSanctionEnvironment {
   Map<String, dynamic>? account;
   Object? readError;
@@ -121,7 +124,6 @@ Widget _app({
   required _FakeEnvironment environment,
   required _FakeGateway gateway,
   SanctionSignInRefusal? refusal,
-  DateTime Function()? now,
 }) {
   _pushedRoutes.clear();
   // No `home`: RouteNames.splash is '/', which `home` would answer.
@@ -132,7 +134,6 @@ Widget _app({
           refusal: refusal,
           environment: environment,
           appealGateway: gateway,
-          now: now ?? () => _now,
         ),
       ),
     ],
@@ -147,6 +148,11 @@ Widget _app({
 }
 
 Future<void> _openForm(WidgetTester tester) async {
+  // The screen scrolls; the button may be below the 600 px test surface.
+  await tester.ensureVisible(
+    find.byKey(const ValueKey('account-sanction-appeal')),
+  );
+  await tester.pump();
   await tester.tap(find.byKey(const ValueKey('account-sanction-appeal')));
   await tester.pumpAndSettle();
   expect(find.byType(SafetyAppealFormScreen), findsOneWidget);
@@ -166,7 +172,11 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     SignInRefusalMemory.clear();
+    _monotonic = Duration.zero;
+    sanctionMonotonicNow = () => _monotonic;
   });
+
+  tearDown(resetSanctionMonotonicNow);
 
   group('signed-in sanctioned account', () {
     testWidgets('shows the fixed category copy and the end time only', (
@@ -219,32 +229,57 @@ void main() {
       );
     });
 
-    testWidgets('an ended timed suspension is not shown: back to the launch '
-        'routing', (tester) async {
+    // REPLACED (OWNER-Q-08 / T02). Before: "an ended timed suspension is
+    // not shown: back to the launch routing" — the screen compared the stored
+    // end with the device clock and unlocked by itself. That is forbidden
+    // now: only the server's answer unlocks.
+    testWidgets('a stored end that looks passed on this device does NOT '
+        'unlock: the screen stays locked until the server answers', (
+      tester,
+    ) async {
+      // The stored end is far in the past of any device clock; the server
+      // (unreachable in this fake) has not said the restriction is over.
       final env = _FakeEnvironment()
-        ..account = _timedSuspension(endsAt: DateTime(2026, 12, 6, 11, 59));
+        ..account = _timedSuspension(endsAt: DateTime(2020, 1, 1));
       await tester.pumpWidget(_app(environment: env, gateway: _FakeGateway()));
       await tester.pumpAndSettle();
 
-      expect(find.text('route:${RouteNames.splash}'), findsOneWidget);
-      expect(find.byType(AccountSanctionScreen), findsNothing);
+      expect(_pushedRoutes, isEmpty, reason: 'never back to the app');
+      expect(find.byType(AccountSanctionScreen), findsOneWidget);
+      expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('account-sanction-unconfirmed')),
+        findsOne,
+      );
+      // No countdown is computed on this device.
+      expect(
+        find.byKey(const ValueKey('account-sanction-remaining')),
+        findsNothing,
+      );
     });
 
-    testWidgets('a failed read offers a retry, never a way in', (tester) async {
+    // REPLACED. Before: "a failed read offers a retry, never a way in" with
+    // a retry of the DOCUMENT read. The document no longer decides anything;
+    // the retry asks the server.
+    testWidgets('a failed read and an unanswered server: a re-check, never a '
+        'way in', (tester) async {
       final env = _FakeEnvironment()..readError = StateError('offline');
       await tester.pumpWidget(_app(environment: env, gateway: _FakeGateway()));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('account-sanction-retry')), findsOne);
+      expect(
+        find.byKey(const ValueKey('account-sanction-unconfirmed')),
+        findsOne,
+      );
+      expect(find.byKey(const ValueKey('account-sanction-recheck')), findsOne);
+      expect(find.text('지금은 이 계정을 이용할 수 없어요'), findsOneWidget);
       expect(_pushedRoutes, isEmpty);
 
-      env
-        ..readError = null
-        ..account = _timedSuspension();
-      await tester.tap(find.byKey(const ValueKey('account-sanction-retry')));
+      await tester.tap(find.byKey(const ValueKey('account-sanction-recheck')));
       await tester.pumpAndSettle();
-      expect(env.reads, 2);
-      expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
+      // Still unanswered: still locked.
+      expect(find.byType(AccountSanctionScreen), findsOneWidget);
+      expect(_pushedRoutes, isEmpty);
     });
 
     testWidgets('only the settings, withdrawal and sign-out leave the screen', (
@@ -485,22 +520,25 @@ void main() {
       expect(find.text('처음으로 돌아가기'), findsOneWidget);
     });
 
-    testWidgets('an expired ticket is not sent', (tester) async {
-      var now = _now;
+    // REPLACED. Before: the ticket's `expiresAtMs` was compared with the
+    // device clock (`now: () => now`). Now its age is measured on the
+    // monotonic clock from the moment it was received.
+    testWidgets('a ticket older than 30 minutes (monotonic) is not sent', (
+      tester,
+    ) async {
       final gateway = _FakeGateway();
       await tester.pumpWidget(
         _app(
           environment: _FakeEnvironment(),
           gateway: gateway,
           refusal: _refusal(),
-          now: () => now,
         ),
       );
       await tester.pumpAndSettle();
       await _openForm(tester);
 
       // The 30 minutes pass while the form is open.
-      now = _now.add(const Duration(minutes: 31));
+      _monotonic += const Duration(minutes: 31);
       await _submit(tester, '충분히 긴 이의 신청 내용이에요.');
       expect(gateway.ticketCalls, isEmpty);
       expect(
@@ -518,6 +556,34 @@ void main() {
         find.byKey(const ValueKey('account-sanction-ticket-expired')),
         findsOne,
       );
+    });
+
+    testWidgets('a wrong `expiresAtMs` (device clock far ahead or behind) '
+        'changes nothing: the ticket is offered by its monotonic age', (
+      tester,
+    ) async {
+      for (final expiresAt in [DateTime(2000), DateTime(2100)]) {
+        final gateway = _FakeGateway();
+        await tester.pumpWidget(
+          _app(
+            environment: _FakeEnvironment(),
+            gateway: gateway,
+            refusal: _refusal(ticketExpiresAt: expiresAt),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('account-sanction-appeal')),
+          findsOne,
+          reason: 'expiresAtMs=$expiresAt is not compared with the device',
+        );
+        expect(
+          find.byKey(const ValueKey('account-sanction-ticket-expired')),
+          findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox());
+        SignInRefusalMemory.clear();
+      }
     });
   });
 
@@ -558,6 +624,14 @@ void main() {
     test('the feature never stores or logs anything', () {
       // The model, three screens, four services and the app-level gate.
       expect(sources, hasLength(9));
+      // OWNER-Q-08 / T02: nothing in the feature reads the wall clock.
+      for (final file in sources) {
+        expect(
+          file.readAsStringSync(),
+          isNot(contains('DateTime.now')),
+          reason: '${file.path} must not read the device clock',
+        );
+      }
       for (final file in sources) {
         final source = file.readAsStringSync();
         for (final banned in const [

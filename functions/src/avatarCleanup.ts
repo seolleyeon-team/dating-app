@@ -30,6 +30,7 @@ import {
   type MeetingCleanupOperation,
 } from "./accountDeletionMeetingCleanup";
 import { neutraliseNotificationDispatchLogOrThrow } from "./notificationDispatchLogAccountDeletion";
+import { purgeResidualRecordsForDeletedUserOrThrow } from "./accountDeletionResidualRecords";
 import { onboardingPhotoStoragePrefix } from "./onboardingPhotoRequirement";
 import {
   resolveAccountDeletionOwner,
@@ -1226,6 +1227,12 @@ export function createAvatarCleanupFirestoreExecutor(
           // server-only push dispatch log again. Throws while records are
           // left; the request is retried and continues.
           await neutraliseNotificationDispatchLogOrThrow(firestore, uid);
+          // FND-MEETA-1 / FND-MEETB-1: evidence records and profile copies of
+          // meetings that still name the account (no-show inputs, match
+          // snapshot entries, safety-flag pairs, ops reviews), the
+          // test-purchase designation and account-bound rights tickets.
+          // Throws while records are left; the request is retried.
+          await purgeResidualRecordsForDeletedUserOrThrow(firestore, uid);
           return;
         case "deletePublicUser":
           // Last point at which the account state exists: the withdrawal

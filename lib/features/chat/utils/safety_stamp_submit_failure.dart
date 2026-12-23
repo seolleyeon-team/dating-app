@@ -1,5 +1,7 @@
 import 'package:cloud_functions/cloud_functions.dart';
 
+import '../../../shared/utils/student_verification_refusal.dart';
+
 /// What the user is told when `submitSafetyStamp` does not accept a stamp.
 class SafetyStampSubmitFailureNotice {
   const SafetyStampSubmitFailureNotice({
@@ -38,6 +40,14 @@ SafetyStampSubmitFailureNotice describeSafetyStampSubmitFailure(
   Object error, {
   bool pendingSeasonReplacement = false,
 }) {
+  if (isStudentVerificationRequired(error)) {
+    // RIGHTS-C6: a decision about the account, not about this stamp.
+    return const SafetyStampSubmitFailureNotice(
+      title: '학교 이메일 인증이 필요해요',
+      message: studentVerificationRequiredMessage,
+      reason: 'student_verification_required',
+    );
+  }
   if (error is FirebaseFunctionsException) {
     final details = error.details;
     final reason = details is Map ? details['reason']?.toString() : null;

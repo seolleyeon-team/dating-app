@@ -6,10 +6,15 @@
  *   firebase emulators:exec --only firestore --project demo-blind-fsm \
  *     "node --test functions/lib/blindMeeting/blindMeetingFsm.emulator-test.js"
  *
- * store choke point(updateParticipant/setApplication/cancelOpenApplication)와
- * legacy 수락 대기 정규화(legacyAcceptance)를 실제 Firestore 트랜잭션 위에서
- * 검증한다. 매칭 후 accept/decline 진입점은 2026-09-03 에 제거됐다
- * (매칭 = 확정). 신규 매칭 E2E 는 noDepositHappyPath.emulator-test.ts.
+ * store choke point(updateParticipant/setApplication/cancelOpenApplication)를
+ * 실제 Firestore 트랜잭션 위에서 검증한다. 매칭 후 accept/decline 진입점은
+ * 2026-09-03 에 제거됐다 (매칭 = 확정). 신규 매칭 E2E 는
+ * noDepositHappyPath.emulator-test.ts.
+ *
+ * T04 (2026-12-23): legacy 수락 대기 / 결제 대기 문서를 확정으로 옮기던 코드
+ * (legacyAcceptance.ts, legacyDepositNormalizer.ts)가 제거됐다. 그 모듈의
+ * 테스트는 함께 삭제됐고, "그 상태의 문서는 읽히기만 하고 아무 경로도 확정·
+ * 합류·채팅방 생성을 하지 않는다" 는 테스트 묶음으로 대체됐다.
  */
 import assert from "node:assert/strict";
 import { test, before } from "node:test";
@@ -38,17 +43,18 @@ import {
 } from "./store";
 import {
   cancelMeeting,
+  respondReplacementOffer,
   settleCancellation,
   submitFollowUpChoice,
   voteFivePersonException,
 } from "./orchestrator";
 import { cancelBlindMeetingParty } from "./party";
+import { refuseMeetingExit } from "./exitPolicy";
 import {
-  confirmLegacyAwaitingAcceptanceMeeting,
-  repairLegacyAwaitingAcceptanceMeetings,
-} from "./legacyAcceptance";
-import { repairConfirmedMeetingGroupChat } from "./meetingConfirmation";
-import { repairLegacyMeetingStatus } from "./legacyDepositNormalizer";
+  openGroupChatForConfirmedMeeting,
+  repairConfirmedMeetingGroupChat,
+} from "./meetingConfirmation";
+import { runBlindMeetingLifecycleTick } from "./scheduled";
 import {
   LEGACY_DEPOSIT_LEDGER_COLLECTION,
   LEGACY_MEETING_STATUS_AWAITING_DEPOSITS,
@@ -121,7 +127,9 @@ async function seedGenderedUsers(uids: string[]): Promise<void> {
         {
           isStudentVerified: true, adultVerified: true, realNameVerified: true,
           nickname: uid,
-          onboarding: { gender: index < 3 ? "male" : "female" },
+          // Every join path applies the campus-life-zone gate: an intact
+          // match has zones.
+          onboarding: { gender: index < 3 ? "male" : "female", campusLifeZones: ["sinchon"] },
         },
         { merge: true }
       );
@@ -756,103 +764,234 @@ test("reopen guard: terminal application is not resurrected", async () => {
 });
 
 // -----------------------------------------------------------------------------
-// legacy 수락 대기 미팅 정규화 (LEGACY_COMPATIBILITY_ONLY)
+// T04 (2026-12-23) — the legacy acceptance / deposit repair code is removed.
 //
-// 수락 단계는 제거됐다. 과거에 awaiting_acceptance 로 남은 미팅은 좌석이 모두
-// 유지돼 있으면 새 계약(매칭 = 확정)대로 서버가 확정하고 채팅방을 연다.
+// Production holds no meeting in a pre-confirmation legacy status (verified
+// before the removal). A document in such a status — or in a status this
+// build does not know — is still PARSED (store.readMeetingDoc, the read-time
+// adapter legacyDepositStatus.ts), but nothing acts on it:
+//   - no scheduled step, repair or direct path confirms it or opens a room;
+//   - it is not joinable (replacement offer; the automatic replacement search
+//     is pinned in automaticReplacement.emulator-test.ts, test M);
+//   - the requests of its members are refused (new application, exit).
+// Every case below is an INTACT match (six held seats, 3M+3F, one shared
+// campus-life zone, six bound applications): exactly what the removed code
+// used to confirm. These tests replace the suites of the removed modules.
 // -----------------------------------------------------------------------------
 
-async function seedInvitedMeeting(): Promise<{
-  meetingId: string;
-  uids: string[];
-}> {
-  const meetingId = uniqueId("m");
-  const uids = Array.from({ length: 6 }, () => uniqueId("u"));
-  await seedMeeting(meetingId, "awaiting_acceptance", uids);
+type LegacyStatusCase = {
+  label: string;
+  meeting: { status: string; serverStatus?: string };
+  seat: { status: string; serverStatus: string };
+  /** How a new application of a member is refused (default: the active-meeting guard). */
+  submitRefusal?: RegExp;
+};
+
+const LEGACY_STATUS_CASES: LegacyStatusCase[] = [
+  {
+    label: "awaiting_acceptance with invited seats",
+    meeting: { status: MEETING_STATUS_TO_APP.awaiting_acceptance, serverStatus: "awaiting_acceptance" },
+    seat: { status: PARTICIPANT_STATUS_TO_APP.invited, serverStatus: "invited" },
+  },
+  {
+    label: "awaiting_acceptance with accepted seats",
+    meeting: { status: MEETING_STATUS_TO_APP.awaiting_acceptance, serverStatus: "awaiting_acceptance" },
+    seat: { status: PARTICIPANT_STATUS_TO_APP.accepted, serverStatus: "accepted" },
+  },
+  {
+    label: "the legacy payment-waiting status (both spellings) with payment-pending seats",
+    meeting: {
+      status: LEGACY_MEETING_STATUS_AWAITING_DEPOSITS_APP,
+      serverStatus: LEGACY_MEETING_STATUS_AWAITING_DEPOSITS,
+    },
+    seat: {
+      status: LEGACY_PARTICIPANT_STATUS_DEPOSIT_PENDING_APP,
+      serverStatus: LEGACY_PARTICIPANT_STATUS_DEPOSIT_PENDING,
+    },
+    // The submit path does not know this application status at all: it is
+    // refused one step earlier, as an unknown status (fail closed).
+    submitRefusal: /현재 신청 상태에서는 새로 신청할 수 없어요/,
+  },
+  {
+    label: "the legacy payment-waiting status in the app spelling only",
+    meeting: { status: LEGACY_MEETING_STATUS_AWAITING_DEPOSITS_APP },
+    seat: { status: PARTICIPANT_STATUS_TO_APP.accepted, serverStatus: "accepted" },
+  },
+  {
+    label: "a status this build does not know",
+    meeting: { status: "someFutureStatus", serverStatus: "some_future_status" },
+    seat: { status: PARTICIPANT_STATUS_TO_APP.confirmed, serverStatus: "confirmed" },
+  },
+];
+
+const LONG_AGO = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+
+async function seedLegacyStatusMeeting(
+  legacyCase: LegacyStatusCase
+): Promise<{ meetingId: string; uids: string[] }> {
+  const meetingId = uniqueId("m_t04");
+  const uids = Array.from({ length: 6 }, () => uniqueId("u_t04"));
+  await db.collection("blindMeetings").doc(meetingId).set({
+    ...legacyCase.meeting,
+    participantIds: uids,
+    teamAUserIds: uids.slice(0, 3),
+    teamBUserIds: uids.slice(3, 6),
+    commonAvailableDateKeys: ["20260901"],
+    matchedDateKey: "20260901",
+    isAlcoholFree: false,
+    createdAt: LONG_AGO,
+    // What a document of that time can still carry.
+    acceptanceWindowStartedAt: LONG_AGO,
+  });
   await seedGenderedUsers(uids);
   for (const uid of uids) {
-    await seedParticipant(meetingId, uid, "invited");
-    await seedApplication(uid, "invited", { meetingId, open: false });
+    await db
+      .collection("blindMeetings").doc(meetingId)
+      .collection("participants").doc(uid)
+      .set({ userId: uid, ...legacyCase.seat });
+    await db.collection("blindMeetingApplications").doc(uid).set({
+      userId: uid,
+      ...legacyCase.seat,
+      open: false,
+      meetingId,
+    });
   }
   return { meetingId, uids };
 }
 
-test("legacy awaiting_acceptance with all six seats held → confirmed/chat_open + one room, no user action", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
+/** The meeting, its seats and the roster's applications, as stored. */
+async function legacyMeetingState(meetingId: string, uids: string[]): Promise<string> {
+  const meetingRef = db.collection("blindMeetings").doc(meetingId);
+  const seats = await meetingRef.collection("participants").get();
+  const applications = await db.getAll(
+    ...uids.map((uid) => db.collection("blindMeetingApplications").doc(uid))
+  );
+  return JSON.stringify({
+    meeting: (await meetingRef.get()).data(),
+    seats: seats.docs.map((doc) => [doc.id, doc.data()]),
+    applications: applications.map((snap) => [snap.id, snap.data()]),
+  });
+}
 
-  const confirmed = await confirmLegacyAwaitingAcceptanceMeeting(meetingId);
-  assert.equal(confirmed, true);
-
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, "chat_open");
-  assert.equal(meetingSnap.data()?.groupChatId, `blind_${meetingId}`);
-  assert.ok(meetingSnap.data()?.confirmedAt != null);
-
+async function assertLegacyMeetingNotActedOn(
+  label: string,
+  meetingId: string,
+  uids: string[],
+  before: string
+): Promise<void> {
+  assert.equal(await legacyMeetingState(meetingId, uids), before, `${label}: meeting, seats and applications are unchanged`);
+  assert.equal((await db.collection("chat_rooms").doc(`blind_${meetingId}`).get()).exists, false, `${label}: no room`);
+  const rooms = await db.collection("chat_rooms").where("meetingId", "==", meetingId).get();
+  assert.equal(rooms.size, 0, `${label}: no room under any id`);
+  const reviews = await db.collection("blindMeetingOpsReviews").where("meetingId", "==", meetingId).get();
+  assert.equal(reviews.size, 0, `${label}: no operator review is opened`);
   for (const uid of uids) {
-    assert.equal(await participantStatus(meetingId, uid), "confirmed");
-    const participantSnap = await db
-      .collection("blindMeetings")
-      .doc(meetingId)
-      .collection("participants")
-      .doc(uid)
+    const notifications = await db
+      .collection("users").doc(uid).collection("notifications")
+      .where("meetingId", "==", meetingId)
       .get();
-    assertNoDepositFields(participantSnap.data());
-    const app = await applicationStatus(uid);
-    assert.equal(app?.serverStatus, "confirmed");
-    assert.equal(app?.stage, "matched");
+    assert.equal(notifications.size, 0, `${label}: nobody is notified`);
   }
-  assertNoDepositFields(meetingSnap.data());
-  await assertNoDepositLedger(meetingId);
+}
 
-  const roomSnap = await db
-    .collection("chat_rooms")
-    .doc(`blind_${meetingId}`)
-    .get();
-  assert.deepEqual(roomSnap.data()?.participantIds, uids);
+test("T04: the lifecycle tick has no legacy step and leaves every legacy-status meeting untouched — never confirmed, no room, no review, no notification", async () => {
+  const seeded: { label: string; meetingId: string; uids: string[]; before: string }[] = [];
+  for (const legacyCase of LEGACY_STATUS_CASES) {
+    const { meetingId, uids } = await seedLegacyStatusMeeting(legacyCase);
+    seeded.push({ label: legacyCase.label, meetingId, uids, before: await legacyMeetingState(meetingId, uids) });
+  }
 
-  // 재실행은 idempotent (방 1개, 상태 유지)
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), true);
-  const rooms = await db
-    .collection("chat_rooms")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(rooms.size, 1);
+  // Twice: the first run would have confirmed (or flagged) them, a second run
+  // must not find anything either.
+  for (let run = 0; run < 2; run += 1) {
+    const report = await runBlindMeetingLifecycleTick();
+    assert.deepEqual(report.deferred, []);
+    assert.deepEqual(report.ran, [
+      "groupChatRepair",
+      "automaticReplacement",
+      "scheduleVotes",
+      "attendance",
+      "checkin",
+      "noShow",
+      "checkout",
+      "followUpOpen",
+      "followUpReminder",
+      "chatLifecycle",
+    ]);
+    for (const { label, meetingId, uids, before } of seeded) {
+      await assertLegacyMeetingNotActedOn(label, meetingId, uids, before);
+    }
+  }
 });
 
-test("legacy awaiting_acceptance with a vacated seat is never confirmed by the direct path", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  await seedParticipant(meetingId, uids[1], "cancelled");
+for (const legacyCase of LEGACY_STATUS_CASES) {
+  test(`T04: ${legacyCase.label} — the confirmation / room paths do nothing, a replacement cannot join, the members' requests are refused`, async () => {
+    const { meetingId, uids } = await seedLegacyStatusMeeting(legacyCase);
+    const before = await legacyMeetingState(meetingId, uids);
 
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), false);
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, "awaiting_acceptance");
-  assert.equal(meetingSnap.data()?.groupChatId, undefined);
-  const roomSnap = await db
-    .collection("chat_rooms")
-    .doc(`blind_${meetingId}`)
-    .get();
-  assert.equal(roomSnap.exists, false);
-});
+    // The paths that open a room act on a `confirmed` meeting only.
+    assert.equal(await openGroupChatForConfirmedMeeting(meetingId), false);
+    assert.equal(await repairConfirmedMeetingGroupChat(meetingId), "not_confirmed");
+    await assertLegacyMeetingNotActedOn(legacyCase.label, meetingId, uids, before);
 
-test("scheduler sweep confirms intact legacy meetings and skips vacated ones", async () => {
-  const intact = await seedInvitedMeeting();
-  const vacated = await seedInvitedMeeting();
-  await seedParticipant(vacated.meetingId, vacated.uids[0], "cancelled");
+    // The members' requests. A new application: refused before any charge,
+    // nothing written (the application stays bound, no questionnaire).
+    for (const uid of [uids[0], uids[5]]) {
+      await assert.rejects(
+        submitNewApplication(submitParams(uid)),
+        legacyCase.submitRefusal ?? /blind_reapplication_blocked_active_meeting/
+      );
+      assert.equal(await dnaDoc(uid), null);
+      // submitNewApplication seeds this balance: nothing was deducted.
+      assert.equal((await db.collection("users").doc(uid).get()).data()?.heartBalance, 100000);
+    }
+    // An exit request: the stable refusal, nothing written.
+    await assert.rejects(
+      refuseMeetingExit({ meetingId, userId: uids[1] }),
+      new RegExp(CANCEL_ALREADY_MATCHED_CODE)
+    );
+    await assertLegacyMeetingNotActedOn(legacyCase.label, meetingId, uids, before);
 
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  const byId = new Map(outcomes.map((o) => [o.meetingId, o.outcome]));
-  assert.equal(byId.get(intact.meetingId), "confirmed");
-  // 빈 좌석 + 대체 진행 없음 → 취소가 아니라 repair 표시 (타이머 없음).
-  assert.equal(byId.get(vacated.meetingId), "repair_required");
-  assert.equal(
-    (await db.collection("blindMeetings").doc(intact.meetingId).get()).data()?.serverStatus,
-    "chat_open"
-  );
-  assert.equal(
-    (await db.collection("blindMeetings").doc(vacated.meetingId).get()).data()?.serverStatus,
-    "awaiting_acceptance"
-  );
-});
+    // A replacement offer left on such a meeting cannot be accepted: the
+    // meeting is not joinable, the offer is closed, the candidate keeps
+    // waiting in the pool and the roster is not rewritten.
+    const vacant = uids[5];
+    const candidate = uniqueId("u_t04_cand");
+    // An otherwise eligible joiner (same gender and zone as the seat, an open
+    // application): only the meeting's status stands between it and the seat.
+    await db.collection("users").doc(candidate).set({
+      isStudentVerified: true, adultVerified: true, realNameVerified: true,
+      nickname: candidate,
+      onboarding: { gender: "female", campusLifeZones: ["sinchon"] },
+    });
+    await db.collection("blindMeetingApplications").doc(candidate).set({
+      userId: candidate,
+      status: PARTICIPANT_STATUS_TO_APP.applied,
+      serverStatus: "applied",
+      open: true,
+      meetingId: null,
+    });
+    const offerRef = db.collection("blindMeetingReplacementOffers").doc(`${meetingId}_${vacant}_${candidate}`);
+    await offerRef.set({
+      meetingId,
+      vacantParticipantId: vacant,
+      candidateUid: candidate,
+      offerStatus: "offered",
+      expiresAt: new Date(Date.now() + 3600 * 1000),
+    });
+    const joined = await respondReplacementOffer({ offerId: offerRef.id, userId: candidate, accept: true });
+    assert.deepEqual(joined, { ok: false, code: "meeting_closed" });
+    assert.equal((await offerRef.get()).data()?.offerStatus, "expired");
+    const application = await applicationStatus(candidate);
+    assert.deepEqual(
+      [application?.open, application?.serverStatus, application?.meetingId],
+      [true, "applied", null],
+      "the candidate is not bound to the legacy meeting"
+    );
+    assert.equal(await participantStatus(meetingId, candidate), undefined, "no seat is created");
+    await assertLegacyMeetingNotActedOn(legacyCase.label, meetingId, uids, before);
+  });
+}
 
 test("five-person vote: a finalized no_show cannot veto the remaining participants", async () => {
   // participantIds 는 좌석 명부라 노쇼도 남는다. 그것만 확인하면 결원을 만든
@@ -969,278 +1108,24 @@ test("follow-up: a mutual match left without its chat room is finished by the re
 });
 
 // -----------------------------------------------------------------------------
-// legacy awaiting_deposits 문서 복구 — 결제 없이 canonical 상태로
-// -----------------------------------------------------------------------------
-
-async function seedLegacyDepositMeeting(
-  participantStatuses: ParticipantStatus[]
-): Promise<{ meetingId: string; uids: string[] }> {
-  const meetingId = uniqueId("m_legacy");
-  const uids = Array.from({ length: 6 }, () => uniqueId("u"));
-  await db.collection("blindMeetings").doc(meetingId).set({
-    status: LEGACY_MEETING_STATUS_AWAITING_DEPOSITS_APP,
-    serverStatus: LEGACY_MEETING_STATUS_AWAITING_DEPOSITS,
-    participantIds: uids,
-    teamAUserIds: uids.slice(0, 3),
-    teamBUserIds: uids.slice(3, 6),
-    commonAvailableDateKeys: ["20260901"],
-    matchedDateKey: "20260901",
-    isAlcoholFree: false,
-    // 과거 문서에 남아 있을 수 있는 결제 필드 — 무시되어야 한다.
-    depositsOpenedAt: new Date(),
-    depositAmount: 5000,
-  });
-  await seedGenderedUsers(uids);
-  for (const [index, uid] of uids.entries()) {
-    await seedParticipant(meetingId, uid, participantStatuses[index], {
-      depositStatus: "pending",
-      serverDepositStatus: "pending",
-    });
-    await seedApplication(uid, participantStatuses[index], {
-      meetingId,
-      open: false,
-    });
-  }
-  return { meetingId, uids };
-}
-
-async function assertNoAcceptanceStateEver(meetingId: string): Promise<void> {
-  const snap = await db.collection("blindMeetings").doc(meetingId).get();
-  const data = snap.data() ?? {};
-  assert.notEqual(data.serverStatus, "awaiting_acceptance", "awaiting_acceptance must never be written");
-  assert.notEqual(data.status, MEETING_STATUS_TO_APP.awaiting_acceptance);
-  assert.equal(data.acceptanceWindowStartedAt, undefined, "no acceptance window");
-  assert.equal(data.acceptanceDeadline, undefined);
-}
-
-async function assertSingleRoom(meetingId: string, uids: string[]): Promise<void> {
-  const rooms = await db
-    .collection("chat_rooms")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(rooms.size, 1, "exactly one room per meeting");
-  assert.deepEqual([...(rooms.docs[0].data().participantIds as string[])].sort(), [...uids].sort());
-}
-
-test("A1: legacy awaiting_deposits with an intact 3M+3F match → confirmed + one room, no user action, no acceptance state", async () => {
-  // 과거 상태가 섞여 있어도(invited/accepted/legacy deposit_pending) 수락 수를
-  // 세지 않는다. canonical 좌석 6개가 온전하면 매칭 = 확정 계약으로 확정한다.
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "invited", "accepted", "confirmed", "accepted", "accepted",
-  ]);
-  await db
-    .collection("blindMeetings").doc(meetingId)
-    .collection("participants").doc(uids[0])
-    .set(
-      {
-        status: LEGACY_PARTICIPANT_STATUS_DEPOSIT_PENDING_APP,
-        serverStatus: LEGACY_PARTICIPANT_STATUS_DEPOSIT_PENDING,
-      },
-      { merge: true }
-    );
-
-  const outcome = await repairLegacyMeetingStatus(meetingId);
-  assert.equal(outcome, "confirmed");
-
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, "chat_open");
-  assert.equal(meetingSnap.data()?.groupChatId, `blind_${meetingId}`);
-  assert.equal(meetingSnap.data()?.legacyRepairRequired, undefined);
-  await assertNoAcceptanceStateEver(meetingId);
-  for (const uid of uids) {
-    assert.equal(await participantStatus(meetingId, uid), "confirmed");
-    assert.equal((await applicationStatus(uid))?.serverStatus, "confirmed");
-  }
-  await assertSingleRoom(meetingId, uids);
-  await assertNoDepositLedger(meetingId);
-
-  // 재실행은 no-op 이고 방도 하나다 (idempotent).
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "not_legacy");
-  await assertSingleRoom(meetingId, uids);
-});
-
-test("A2: legacy awaiting_deposits with 5 seats → repair, not confirmed, not awaiting_acceptance", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  await db.collection("blindMeetings").doc(meetingId).set(
-    { participantIds: uids.slice(0, 5), teamBUserIds: uids.slice(3, 5) },
-    { merge: true }
-  );
-
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, LEGACY_MEETING_STATUS_AWAITING_DEPOSITS);
-  assert.equal(meetingSnap.data()?.legacyRepairRequired, true);
-  assert.ok((meetingSnap.data()?.legacyRepairReasons as string[]).some((r) => r.startsWith("seat_count")));
-  assert.equal(meetingSnap.data()?.groupChatId, undefined);
-  await assertNoAcceptanceStateEver(meetingId);
-  const rooms = await db.collection("chat_rooms").where("meetingId", "==", meetingId).get();
-  assert.equal(rooms.size, 0);
-});
-
-test("A3: legacy awaiting_deposits with 4M+2F → repair", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  // 여성 좌석 하나를 남성으로 바꿔 성비를 깨뜨린다.
-  await db.collection("users").doc(uids[5]).set(
-    { onboarding: { gender: "male" } },
-    { merge: true }
-  );
-
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, LEGACY_MEETING_STATUS_AWAITING_DEPOSITS);
-  assert.equal(meetingSnap.data()?.legacyRepairRequired, true);
-  assert.ok((meetingSnap.data()?.legacyRepairReasons as string[]).some((r) => /gender/i.test(r)));
-  assert.equal(meetingSnap.data()?.groupChatId, undefined);
-  await assertNoAcceptanceStateEver(meetingId);
-  for (const uid of uids) {
-    assert.notEqual(await participantStatus(meetingId, uid), "confirmed");
-  }
-});
-
-test("A3b: legacy awaiting_deposits with a duplicate seat uid → repair", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  await db.collection("blindMeetings").doc(meetingId).set(
-    { participantIds: [uids[0], uids[0], uids[2], uids[3], uids[4], uids[5]] },
-    { merge: true }
-  );
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  await assertNoAcceptanceStateEver(meetingId);
-  assert.equal((await db.collection("blindMeetings").doc(meetingId).get()).data()?.groupChatId, undefined);
-});
-
-test("A3c: legacy awaiting_deposits with a detached application → repair", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  // 한 좌석의 신청서가 다른 미팅에 재클레임됐다 (linkage 깨짐).
-  await db.collection("blindMeetingApplications").doc(uids[1]).set(
-    { meetingId: uniqueId("m_other") },
-    { merge: true }
-  );
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.ok((meetingSnap.data()?.legacyRepairReasons as string[]).some((r) => r.startsWith("application_detached")));
-  await assertNoAcceptanceStateEver(meetingId);
-});
-
-test("A3d: legacy awaiting_deposits with a vacated (cancelled) seat → repair, never awaiting_acceptance", async () => {
-  const { meetingId } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "cancelled",
-  ]);
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, LEGACY_MEETING_STATUS_AWAITING_DEPOSITS);
-  assert.equal(meetingSnap.data()?.groupChatId, undefined);
-  await assertNoAcceptanceStateEver(meetingId);
-});
-
-test("legacy awaiting_deposits with a missing participant doc is flagged for repair, not confirmed", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  await db
-    .collection("blindMeetings").doc(meetingId)
-    .collection("participants").doc(uids[2])
-    .delete();
-
-  assert.equal(
-    await repairLegacyMeetingStatus(meetingId),
-    "repair_required"
-  );
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, LEGACY_MEETING_STATUS_AWAITING_DEPOSITS);
-  assert.equal(meetingSnap.data()?.legacyRepairRequired, true);
-  assert.equal(meetingSnap.data()?.groupChatId, undefined);
-  await assertNoAcceptanceStateEver(meetingId);
-  const review = await db
-    .collection("blindMeetingOpsReviews")
-    .doc(`${meetingId}_meeting_legacy_status_repair`)
-    .get();
-  assert.equal(review.exists, true);
-});
-
-test("A4: repair-marked legacy doc is not mutated again by reruns (single review, no duplicate writes)", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  await db
-    .collection("blindMeetings").doc(meetingId)
-    .collection("participants").doc(uids[2])
-    .delete();
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  const flaggedAt = (await db.collection("blindMeetings").doc(meetingId).get()).data()?.legacyRepairFlaggedAt;
-
-  // 다음 tick 들: 표시된 문서는 다시 쓰지 않는다 (운영자 수정 대기).
-  for (let i = 0; i < 3; i++) {
-    assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_pending");
-  }
-  const after = (await db.collection("blindMeetings").doc(meetingId).get()).data() ?? {};
-  assert.deepEqual(after.legacyRepairFlaggedAt, flaggedAt, "flag timestamp untouched");
-  assert.equal(after.serverStatus, LEGACY_MEETING_STATUS_AWAITING_DEPOSITS);
-  const reviews = await db
-    .collection("blindMeetingOpsReviews")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(reviews.size, 1, "exactly one review record");
-  await assertNoAcceptanceStateEver(meetingId);
-});
-
-test("legacy awaiting_deposits with a post-confirm participant state is flagged for repair", async () => {
-  const { meetingId } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "completed",
-  ]);
-  assert.equal(
-    await repairLegacyMeetingStatus(meetingId),
-    "repair_required"
-  );
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, LEGACY_MEETING_STATUS_AWAITING_DEPOSITS);
-  assert.equal(meetingSnap.data()?.legacyRepairRequired, true);
-  await assertNoAcceptanceStateEver(meetingId);
-});
-
-test("concurrent normalizer runs on one legacy meeting converge to one confirmed meeting and one room", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "accepted",
-  ]);
-  const outcomes = await Promise.allSettled([
-    repairLegacyMeetingStatus(meetingId),
-    repairLegacyMeetingStatus(meetingId),
-    repairLegacyMeetingStatus(meetingId),
-  ]);
-  for (const outcome of outcomes) {
-    assert.equal(outcome.status, "fulfilled", String((outcome as PromiseRejectedResult).reason));
-  }
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, "chat_open");
-  assert.equal(meetingSnap.data()?.legacyRepairRequired, undefined);
-  await assertSingleRoom(meetingId, uids);
-  await assertNoAcceptanceStateEver(meetingId);
-});
-
-test("canonical meeting is not touched by the legacy normalizer", async () => {
-  const { meetingId } = await seedInvitedMeeting();
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "not_legacy");
-  const meetingSnap = await db.collection("blindMeetings").doc(meetingId).get();
-  assert.equal(meetingSnap.data()?.serverStatus, "awaiting_acceptance");
-});
-
-// -----------------------------------------------------------------------------
 // 취소 / 노쇼 — 결제·환급 subsystem 없이 terminal 상태로 수렴
 // -----------------------------------------------------------------------------
 
+/**
+ * A meeting as the matching transaction leaves it (confirmed, six confirmed
+ * seats and applications, gender snapshot), with its room opened by the
+ * canonical path. (Until T04 this fixture went through the removed legacy
+ * confirmation; the tests that use it assert what they asserted before.)
+ */
 async function seedConfirmedMeetingWithRoom(): Promise<{
   meetingId: string;
   uids: string[];
 }> {
-  const seeded = await seedInvitedMeeting();
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(seeded.meetingId), true);
+  const seeded = await seedConfirmedMeetingWithoutRoom({ withSnapshot: true });
+  for (const uid of seeded.uids) {
+    await db.collection("blindMeetingApplications").doc(uid).set({ stage: "matched" }, { merge: true });
+  }
+  assert.equal(await repairConfirmedMeetingGroupChat(seeded.meetingId), "opened");
   const meetingSnap = await db.collection("blindMeetings").doc(seeded.meetingId).get();
   assert.equal(meetingSnap.data()?.serverStatus, "chat_open");
   return seeded;
@@ -1267,7 +1152,12 @@ test("cancelMeeting settles every seat and reopens applications without a paymen
   await assertNoDepositLedger(meetingId);
 });
 
-test("no_show settlement revokes chat membership and restricts without any refund dependency", async () => {
+// D-G (owner decision 2026-12-22). This test used to assert that the no-show
+// settlement applied a restriction automatically ("no_show is restricted").
+// That is forbidden now: the assertion is replaced by its opposite (no
+// restriction, no no-show record a sanction is computed from). Everything
+// else the settlement does is asserted as before.
+test("no_show settlement revokes chat membership and applies NO restriction, without any refund dependency", async () => {
   const { meetingId, uids } = await seedConfirmedMeetingWithRoom();
   await db.collection("blindMeetings").doc(meetingId).set(
     { status: MEETING_STATUS_TO_APP.checkin_open, serverStatus: "checkin_open" },
@@ -1295,7 +1185,11 @@ test("no_show settlement revokes chat membership and restricts without any refun
     .collection("blindMeetingRestrictions")
     .doc(noShowUid)
     .get();
-  assert.equal(restriction.exists, true, "no_show is restricted");
+  assert.equal(restriction.exists, false, "a no-show is not restricted automatically");
+  const noShowRecords = await db
+    .collection("blindMeetingStats").doc(noShowUid).collection("noShows")
+    .get();
+  assert.equal(noShowRecords.size, 0, "no record a sanction is computed from");
   const participantSnap = await db
     .collection("blindMeetings").doc(meetingId)
     .collection("participants").doc(noShowUid)
@@ -1465,8 +1359,7 @@ test("re-apply clears stale refund/cancel fields on the application", async () =
 });
 
 test("cancelMeeting resets a matched party to ready so its members can be re-matched", async () => {
-  const seeded = await seedInvitedMeeting();
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(seeded.meetingId), true);
+  const seeded = await seedConfirmedMeetingWithRoom();
   const partyId = uniqueId("party_matched");
   const members = seeded.uids.slice(0, 2);
   await db.collection("blindMeetingParties").doc(partyId).set({
@@ -1491,117 +1384,6 @@ test("cancelMeeting resets a matched party to ready so its members can be re-mat
     const app = await applicationStatus(uid);
     assert.equal(app?.serverStatus, "applied");
     assert.equal(app?.open, true);
-  }
-});
-
-// -----------------------------------------------------------------------------
-// FINAL RELEASE CLOSURE ② — legacy acceptance timeout 완전 제거
-//
-// legacy awaiting_acceptance 미팅은 사용자 수락을 다시 기다리지 않는다.
-//   온전한 canonical match      → 확정 (응답 창이 아무리 오래 지났어도)
-//   대체 충원 진행 중           → 취소하지 않고 replacement FSM 에 맡긴다
-//   빈 좌석 + 대체 진행 없음     → legacyRepairRequired 1회 (취소 아님, 타이머 아님)
-// -----------------------------------------------------------------------------
-
-const LONG_AGO = new Date(Date.now() - 30 * 24 * 3600 * 1000);
-
-test("closure②: legacy awaiting_acceptance whose old response window expired long ago is confirmed, not cancelled", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  await db.collection("blindMeetings").doc(meetingId).set(
-    { createdAt: LONG_AGO, acceptanceWindowStartedAt: LONG_AGO },
-    { merge: true }
-  );
-
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  const mine = outcomes.find((o) => o.meetingId === meetingId);
-  assert.equal(mine?.outcome, "confirmed");
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "chat_open");
-  assert.equal(data?.cancelReason, undefined, "never cancelled by a timeout");
-  assert.equal(data?.legacyRepairRequired, undefined);
-  for (const uid of uids) {
-    assert.equal(await participantStatus(meetingId, uid), "confirmed");
-  }
-  // 성별 스냅샷이 확정 시점에 고정된다 (③ 의 복구 근거).
-  const genders = data?.participantGenders as Record<string, string>;
-  assert.equal(Object.keys(genders ?? {}).length, 6);
-  assert.equal(Object.values(genders).filter((g) => g === "male").length, 3);
-  assert.equal(Object.values(genders).filter((g) => g === "female").length, 3);
-});
-
-test("closure②: legacy awaiting_acceptance with replacement_pending + expired window is NOT cancelled (left to the replacement FSM)", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  await seedParticipant(meetingId, uids[2], "replacement_pending");
-  await db.collection("blindMeetings").doc(meetingId).set(
-    { createdAt: LONG_AGO, acceptanceWindowStartedAt: LONG_AGO },
-    { merge: true }
-  );
-
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  const mine = outcomes.find((o) => o.meetingId === meetingId);
-  assert.equal(mine?.outcome, "replacement_in_progress");
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "awaiting_acceptance", "status untouched");
-  assert.equal(data?.legacyRepairRequired, undefined, "not a repair case");
-  assert.equal(data?.acceptanceDeadline, undefined);
-  assert.equal(await participantStatus(meetingId, uids[2]), "replacement_pending");
-  const reviews = await db
-    .collection("blindMeetingOpsReviews")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(reviews.size, 0);
-});
-
-test("closure②: legacy awaiting_acceptance with an open replacement offer is left to the replacement FSM", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  await seedParticipant(meetingId, uids[4], "cancelled");
-  await db.collection("blindMeetingReplacementOffers").doc(`${meetingId}_${uids[4]}_cand`).set({
-    meetingId,
-    vacantParticipantId: uids[4],
-    candidateUid: "cand",
-    offerStatus: "offered",
-    expiresAt: new Date(Date.now() + 3600 * 1000),
-  });
-
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  assert.equal(outcomes.find((o) => o.meetingId === meetingId)?.outcome, "replacement_in_progress");
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "awaiting_acceptance");
-  assert.equal(data?.legacyRepairRequired, undefined);
-});
-
-test("closure②: legacy awaiting_acceptance with a vacated seat and no replacement → repair marker once, never cancelled", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  await seedParticipant(meetingId, uids[1], "cancelled");
-  await db.collection("blindMeetings").doc(meetingId).set(
-    { createdAt: LONG_AGO, acceptanceWindowStartedAt: LONG_AGO },
-    { merge: true }
-  );
-
-  const first = await repairLegacyAwaitingAcceptanceMeetings();
-  assert.equal(first.find((o) => o.meetingId === meetingId)?.outcome, "repair_required");
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "awaiting_acceptance", "not cancelled");
-  assert.equal(data?.legacyRepairRequired, true);
-  assert.ok(Array.isArray(data?.legacyRepairReasons) && data!.legacyRepairReasons.length > 0);
-  const reviewId = `${meetingId}_meeting_legacy_status_repair`;
-  assert.equal((await db.collection("blindMeetingOpsReviews").doc(reviewId).get()).exists, true);
-  const flaggedAt = data?.legacyRepairFlaggedAt;
-
-  // 다음 tick: 같은 문서를 다시 쓰지 않는다 (duplicate side effect 0).
-  const second = await repairLegacyAwaitingAcceptanceMeetings();
-  assert.equal(second.find((o) => o.meetingId === meetingId)?.outcome, "repair_pending");
-  const again = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.deepEqual(again?.legacyRepairFlaggedAt, flaggedAt, "flag timestamp unchanged");
-  assert.equal(again?.serverStatus, "awaiting_acceptance");
-  const reviews = await db
-    .collection("blindMeetingOpsReviews")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(reviews.size, 1);
-  for (const uid of uids) {
-    const app = await applicationStatus(uid);
-    assert.equal(app?.meetingId, meetingId, "applications are not reopened by a timeout");
   }
 });
 
@@ -1722,194 +1504,4 @@ test("closure③: repair never rebuilds the roster from a mutable profile — a 
   assert.equal(await repairConfirmedMeetingGroupChat(meetingId), "opened");
   const room = await db.collection("chat_rooms").doc(`blind_${meetingId}`).get();
   assert.deepEqual([...(room.data()?.participantIds as string[])].sort(), [...uids].sort());
-});
-
-// -----------------------------------------------------------------------------
-// 독립 리뷰 finding 회귀 (release review, 2026-09-04)
-//
-// legacy 경로의 무결성 검사는 신규 매칭 tx 와 같은 강도여야 한다. 약하면
-// 손상된 legacy 미팅이 자동 확정돼 6인 방이 열리고, 이후 대체 충원조차
-// 좌석 스냅샷 불일치로 조용히 실패한다.
-// -----------------------------------------------------------------------------
-
-test("review P2-1: legacy meeting whose teams are not single-gender is flagged, never confirmed", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  // 총원은 3남+3녀 그대로지만 팀이 섞여 있다: teamA=[남,남,여] / teamB=[여,여,남].
-  await db.collection("blindMeetings").doc(meetingId).set(
-    {
-      teamAUserIds: [uids[0], uids[1], uids[3]],
-      teamBUserIds: [uids[4], uids[5], uids[2]],
-    },
-    { merge: true }
-  );
-
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), false);
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  assert.equal(
-    outcomes.find((o) => o.meetingId === meetingId)?.outcome,
-    "repair_required"
-  );
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "awaiting_acceptance", "not confirmed");
-  assert.equal(data?.legacyRepairRequired, true);
-  assert.ok(
-    (data?.legacyRepairReasons as string[]).includes("team_gender_split"),
-    JSON.stringify(data?.legacyRepairReasons)
-  );
-  assert.equal(
-    (await db.collection("chat_rooms").doc(`blind_${meetingId}`).get()).exists,
-    false,
-    "no room for a corrupted team split"
-  );
-});
-
-test("review P2-1b: legacy meeting whose team arrays do not cover the roster is flagged", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  await db.collection("blindMeetings").doc(meetingId).set(
-    { teamBUserIds: [uids[3], uids[4]] },
-    { merge: true }
-  );
-
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  assert.equal(
-    outcomes.find((o) => o.meetingId === meetingId)?.outcome,
-    "repair_required"
-  );
-  const reasons = (
-    await db.collection("blindMeetings").doc(meetingId).get()
-  ).data()?.legacyRepairReasons as string[];
-  assert.ok(reasons.includes("team_size:3+2"), JSON.stringify(reasons));
-  assert.ok(reasons.includes("team_roster_mismatch"), JSON.stringify(reasons));
-});
-
-test("review P2-4: an already-confirmed application no longer aborts the confirm loop midway", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  // 부분 승격된 상태(재시도): 참가자는 invited 인데 신청서는 이미 confirmed.
-  // 예전에는 FSM 이 accepted 재기록을 거부해 루프가 상태 전이 뒤에서 멈췄고
-  // "confirmed 인데 방 없음" 이 남았다.
-  await seedApplication(uids[2], "confirmed", { meetingId, open: false });
-
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), true);
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "chat_open", "확정이 끝까지 진행된다");
-  assert.equal(data?.groupChatId, `blind_${meetingId}`);
-  assert.equal(data?.legacyRepairRequired, undefined);
-  for (const uid of uids) {
-    assert.equal(await participantStatus(meetingId, uid), "confirmed");
-    assert.equal((await applicationStatus(uid))?.serverStatus, "confirmed");
-  }
-  const rooms = await db
-    .collection("chat_rooms")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(rooms.size, 1);
-});
-
-test("review P2-4b: a bound application in a non-promotable status is flagged before any transition", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  // 손상: 신청서가 이 미팅에 묶인 채 terminal 상태다. 승격할 수 없으므로
-  // 상태 전이 이전에 걸러야 "confirmed 인데 방 없음" 이 생기지 않는다.
-  await seedApplication(uids[2], "no_show", { meetingId, open: false });
-
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), false);
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "awaiting_acceptance");
-  assert.equal(data?.groupChatId, undefined);
-  assert.equal(
-    (await db.collection("chat_rooms").doc(`blind_${meetingId}`).get()).exists,
-    false
-  );
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  assert.equal(
-    outcomes.find((o) => o.meetingId === meetingId)?.outcome,
-    "repair_required"
-  );
-  const reasons = (
-    await db.collection("blindMeetings").doc(meetingId).get()
-  ).data()?.legacyRepairReasons as string[];
-  assert.ok(
-    reasons.some((r) => r.startsWith("application_status:")),
-    JSON.stringify(reasons)
-  );
-});
-
-test("review P2-3: legacy awaiting_deposits with a replacement in progress defers instead of flagging", async () => {
-  const { meetingId, uids } = await seedLegacyDepositMeeting([
-    "accepted", "accepted", "accepted", "accepted", "accepted", "cancelled",
-  ]);
-  await db.collection("blindMeetingReplacementOffers").doc(`${meetingId}_${uids[5]}_cand`).set({
-    meetingId,
-    vacantParticipantId: uids[5],
-    candidateUid: "cand_dep",
-    offerStatus: "offered",
-    expiresAt: new Date(Date.now() + 3600 * 1000),
-  });
-
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "replacement_in_progress");
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.legacyRepairRequired, undefined, "not flagged while replacing");
-  assert.equal(
-    (await db.collection("blindMeetingOpsReviews").doc(`${meetingId}_meeting_legacy_status_repair`).get()).exists,
-    false
-  );
-  // 대체 제안이 사라지면 그때 repair 로 넘어간다 (두 legacy 경로가 같은 판단).
-  await db.collection("blindMeetingReplacementOffers").doc(`${meetingId}_${uids[5]}_cand`).set(
-    { offerStatus: "expired" },
-    { merge: true }
-  );
-  assert.equal(await repairLegacyMeetingStatus(meetingId), "repair_required");
-  assert.equal(
-    (await db.collection("blindMeetings").doc(meetingId).get()).data()?.legacyRepairRequired,
-    true
-  );
-});
-
-test("recheck P2-1: a participant ahead of its application still confirms the whole roster", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  // 반대 방향 skew: 참가자는 accepted 인데 신청서는 아직 invited.
-  // 예전 배포의 acceptInvitation 이 참가자와 신청서를 별도 await 로 승격했기
-  // 때문에 실제로 존재하는 조합이다. 신청서를 참가자 기준으로 승격하면
-  // invited → confirmed 라는 불법 전이가 되어 루프가 전이 뒤에서 멈췄다.
-  await seedParticipant(meetingId, uids[3], "accepted");
-  await seedApplication(uids[3], "invited", { meetingId, open: false });
-
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), true);
-  const data = (await db.collection("blindMeetings").doc(meetingId).get()).data();
-  assert.equal(data?.serverStatus, "chat_open");
-  assert.equal(data?.groupChatId, `blind_${meetingId}`);
-  for (const uid of uids) {
-    assert.equal(await participantStatus(meetingId, uid), "confirmed", uid);
-    assert.equal((await applicationStatus(uid))?.serverStatus, "confirmed", uid);
-  }
-  const rooms = await db
-    .collection("chat_rooms")
-    .where("meetingId", "==", meetingId)
-    .get();
-  assert.equal(rooms.size, 1);
-});
-
-test("recheck P2-1b: every participant/application skew combination confirms the whole roster", async () => {
-  const { meetingId, uids } = await seedInvitedMeeting();
-  const combos: [ParticipantStatus, ParticipantStatus][] = [
-    ["invited", "invited"],
-    ["invited", "accepted"],
-    ["invited", "confirmed"],
-    ["accepted", "invited"],
-    ["accepted", "confirmed"],
-    ["confirmed", "invited"],
-  ];
-  for (const [index, [participant, application]] of combos.entries()) {
-    await seedParticipant(meetingId, uids[index], participant);
-    await seedApplication(uids[index], application, { meetingId, open: false });
-  }
-
-  assert.equal(await confirmLegacyAwaitingAcceptanceMeeting(meetingId), true);
-  for (const uid of uids) {
-    assert.equal(await participantStatus(meetingId, uid), "confirmed", uid);
-    assert.equal((await applicationStatus(uid))?.serverStatus, "confirmed", uid);
-  }
-  assert.equal(
-    (await db.collection("blindMeetings").doc(meetingId).get()).data()?.serverStatus,
-    "chat_open"
-  );
 });

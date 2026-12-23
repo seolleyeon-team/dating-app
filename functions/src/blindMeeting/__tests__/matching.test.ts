@@ -1098,7 +1098,9 @@ describe("약속잡기 미확정 구간 취소", () => {
     assert.equal(decision.appliesRestriction, false);
   });
 
-  it("노쇼는 시작 시각이 없어도 제재 대상이다", () => {
+  // D-G (owner decision 2026-12-22): this asserted the automatic restriction
+  // of a no-show. That is forbidden now; the test asserts its absence.
+  it("노쇼는 시작 시각이 없어도 no_show 로 기록되지만 자동 제재는 없다", () => {
     const decision = resolveCancellation({
       policy: DEFAULT_POLICY,
       untilMeetingMs: null,
@@ -1106,7 +1108,7 @@ describe("약속잡기 미확정 구간 취소", () => {
       isNoShowWithoutContact: true,
     });
     assert.equal(decision.outcome, "no_show");
-    assert.equal(decision.appliesRestriction, true);
+    assert.equal(decision.appliesRestriction, false);
   });
 });
 
@@ -1152,7 +1154,9 @@ describe("취소 및 제재 정책 (금전 개념 없음)", () => {
     }
   });
 
-  it("연락 없는 노쇼는 참여 제한 + 대기자 충원 없음", () => {
+  // D-G (owner decision 2026-12-22): this asserted the automatic restriction
+  // of a no-show. That is forbidden now; the test asserts its absence.
+  it("연락 없는 노쇼는 자동 참여 제한 없음 + 대기자 충원 없음", () => {
     const decision = resolveCancellation({
       policy: DEFAULT_POLICY,
       untilMeetingMs: 0,
@@ -1160,7 +1164,7 @@ describe("취소 및 제재 정책 (금전 개념 없음)", () => {
       isNoShowWithoutContact: true,
     });
     assert.equal(decision.outcome, "no_show");
-    assert.equal(decision.appliesRestriction, true);
+    assert.equal(decision.appliesRestriction, false);
     assert.equal(decision.triggersWaitlistFill, false);
   });
 

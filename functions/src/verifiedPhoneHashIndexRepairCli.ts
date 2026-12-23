@@ -44,7 +44,8 @@ export function parseArgs(argv: string[]): { project: string; apply: boolean } {
     if (arg === "--project") project = argv[++i] ?? "";
     else if (arg === "--apply") apply = true;
     else if (arg === "--dry-run") apply = apply || false;
-    else fail(`unknown argument ${arg}`);
+    // The argument is not echoed: a value typed in the wrong place must not reach a terminal log.
+    else fail("unknown argument");
   }
   if (!project) fail("--project is required");
   return { project, apply };
@@ -61,9 +62,11 @@ async function main(): Promise<void> {
     }
     throw error;
   }
+  // An explicit `credential: undefined` is refused by the Admin SDK
+  // (app/invalid-app-options): against the emulator the key is left out.
   initializeApp({
     projectId: args.project,
-    credential: process.env.FIRESTORE_EMULATOR_HOST ? undefined : applicationDefault(),
+    ...(process.env.FIRESTORE_EMULATOR_HOST ? {} : { credential: applicationDefault() }),
   });
   const report = await repairVerifiedPhoneHashIndex(getFirestore(), keyring, {
     apply: args.apply,

@@ -848,6 +848,17 @@ def kst_age(birth_year: int, now_year: int) -> int:
     return now_year - birth_year + 1
 
 
+def utc_now() -> pd.Timestamp:
+    """The instant the time decay and the activity window are measured from.
+
+    The wall clock, as before: pair weights (and with them the raw svd / knn
+    scores) therefore depend on the second a job runs. Kept in one function so
+    that an offline reproducibility run can pin it
+    (tests/recsys_scale_harness.py); nothing in production replaces it.
+    """
+    return pd.Timestamp.now(tz="UTC")
+
+
 def passes_policy(
     user_id: str,
     cand_id: str,
@@ -884,7 +895,7 @@ def passes_policy(
 
     last_active = mv.get("lastActiveAt")
     if isinstance(last_active, pd.Timestamp) and not pd.isna(last_active):
-        days = (pd.Timestamp.now(tz="UTC") - last_active).total_seconds() / (24 * 3600)
+        days = (utc_now() - last_active).total_seconds() / (24 * 3600)
         if days > active_within_days:
             return False
 
@@ -1089,7 +1100,7 @@ def collapse_pair_events(
 
     rows: List[Dict[str, Any]] = []
     negative_rows: List[Dict[str, Any]] = []
-    now_utc = pd.Timestamp.now(tz="UTC")
+    now_utc = utc_now()
 
     for (user_id, item_id), g in df.groupby(["user_id", "item_id"], sort=False):
         if g["ts"].notna().all():

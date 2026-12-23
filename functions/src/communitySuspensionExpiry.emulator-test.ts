@@ -239,7 +239,7 @@ test("E5 refreshMyAccountState: own state only, normalised first; nothing but co
   assert.equal(during.storedStatusActive, false);
   assert.deepEqual(during.sanction, { actionType: "temporary_suspension", categoryCode: "harassment", endsAtMs: T0 + 2 * HOUR });
   assert.equal(during.appeal, null);
-  assert.deepEqual(Object.keys(during).sort(), ["appeal", "normalised", "sanction", "serverNow", "state", "storedStatusActive"]);
+  assert.deepEqual(Object.keys(during).sort(), ["appeal", "normalised", "restriction", "sanction", "serverNow", "state", "storedStatusActive"]);
   assert.equal(JSON.stringify(during).includes("operator"), false);
   assert.equal((await userDoc(uid)).status, "suspended", "a call before the end changes nothing");
 

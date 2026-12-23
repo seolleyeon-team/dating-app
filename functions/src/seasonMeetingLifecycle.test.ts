@@ -6,7 +6,6 @@ import {
   applySeasonRefundOnce,
   assertDepositAmount,
   claimSeasonReplacementSeat,
-  evaluateCancelRefund,
   evaluateNoShowReport,
   transitionSeasonPhase,
 } from "./seasonMeetingLifecycle";
@@ -36,14 +35,6 @@ describe("seasonMeetingLifecycle", () => {
     assert.equal(first.accepted, true);
     assert.equal(second.accepted, false);
     assert.equal(second.reason, "duplicate_callback");
-  });
-
-  it("cancel policy never auto-forfeits before review after safety start", () => {
-    const decision = evaluateCancelRefund({
-      window: "after_safety_start",
-      depositCaptured: true,
-    });
-    assert.equal(decision.action, "forfeit_pending_review");
   });
 
   it("no-show stays under review and rejects self/early reports", () => {

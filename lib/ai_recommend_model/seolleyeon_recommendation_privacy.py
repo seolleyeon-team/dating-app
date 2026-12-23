@@ -44,6 +44,12 @@ def _is_recommendation_ready_user(data: Mapping[str, Any]) -> bool:
     status = str(data.get("status") or data.get("accountStatus") or "active").strip().lower()
     if status in _INACTIVE_ACCOUNT_STATUSES:
         return False
+    # Operations staff are never recommendation actors or candidates
+    # (seolleyeon_policy_state.account_active_provenance). The candidate side
+    # is closed by the policy metadata; without this line the per-source
+    # exports and the RRF merge still wrote a feed FOR such an account.
+    if str(data.get("accountType") or "").strip().lower() == "operations":
+        return False
     if data.get("isStudentVerified") is not True:
         return False
     if data.get("initialSetupComplete") is not True:

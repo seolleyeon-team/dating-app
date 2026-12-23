@@ -32,18 +32,18 @@ import { Timestamp, type Query } from "firebase-admin/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import * as logger from "firebase-functions/logger";
 
-import { repairLegacyAwaitingAcceptanceMeetings } from "./legacyAcceptance";
-import { repairLegacyMeetingStatuses } from "./legacyDepositNormalizer";
 import { repairConfirmedMeetingGroupChat } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
 import {
   applyChatLifecycle,
   finalizeExpiredScheduleVotes,
-  handleVacancy,
   openFollowUp,
   runMatchingForAllDates,
-  settleCancellation,
 } from "./orchestrator";
+import {
+  attendanceDeadlineOffsetMs,
+  closeMeetingAfterAttendanceDeadline,
+} from "./noShowClosure";
 import { processBlindMeetingReplacementSearches } from "./automaticReplacement";
 import {
   WITHDRAWN_APPLICANT_STEP,
@@ -198,34 +198,6 @@ async function runBlindMeetingMatchingStep(
 }
 
 /**
- * 이 변경 이전에 만들어진 결제 대기 상태의 미팅 문서를 canonical 비결제
- * 상태로 복구한다 (LEGACY_STATE_NORMALIZATION). 결제를 요구하거나 결제
- * 화면으로 보내지 않는다. 손상된 문서는 repair 표시만 하고 건너뛴다.
- */
-async function normalizeLegacyBlindMeetingsStep(): Promise<void> {
-  const outcomes = await repairLegacyMeetingStatuses();
-  if (outcomes.length > 0) {
-    logger.info("blindMeeting legacy statuses normalized", { outcomes });
-  }
-}
-
-/**
- * LEGACY_COMPATIBILITY_ONLY — 수락 단계가 있던 시절에 만들어져 아직
- * `awaiting_acceptance` 로 남은 미팅을 새 계약(매칭 = 확정)으로 옮긴다.
- * 온전한 canonical match 는 확정, 대체 충원이 진행 중이면 replacement FSM 에
- * 맡기고, 그 외(빈 좌석·손상)는 repair 표시 1회. 수락 응답 창 만료로 미팅을
- * 취소하는 단계는 존재하지 않는다 (acceptance timeout 완전 제거).
- */
-async function normalizeLegacyAcceptanceStep(): Promise<void> {
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  if (outcomes.length > 0) {
-    logger.info("blindMeeting legacy acceptance meetings normalized", {
-      outcomes,
-    });
-  }
-}
-
-/**
  * confirmed 에서 멈춘 미팅을 chat_open 으로 되살린다.
  *
  * 신규 매칭은 채팅방을 미팅과 같은 트랜잭션에서 만들지만, 그 뒤의
@@ -267,7 +239,17 @@ async function finalizeBlindMeetingScheduleVotesStep(ctx: TickContext): Promise<
   }
 }
 
-/** 참석 재확인 알림과 미응답 위험 처리를 수행한다. */
+/**
+ * 참석 재확인 알림을 보내고, 응답 마감을 넘긴 미응답자를 위험 상태로 표시한다.
+ *
+ * D-G (owner decision 2026-12-22): a member who did not answer a reminder
+ * keeps the seat. This step used to hand the seat to the legacy
+ * replacement-OFFER flow (orchestrator.handleVacancy), which removed the
+ * member from the meeting chat and opened the five-person vote — an exit
+ * decided by silence. It now only records `attendanceRisk` (an operator
+ * signal on the seat document; nothing reads it as a sanction). Absence is
+ * established after the attendance deadline only (noShowClosure.ts).
+ */
 async function dispatchBlindMeetingAttendanceChecksStep(ctx: TickContext): Promise<void> {
   const policy = await loadPolicy();
   const now = Date.now();
@@ -302,7 +284,7 @@ async function dispatchBlindMeetingAttendanceChecksStep(ctx: TickContext): Promi
         kind: phase === "24h" ? "attendance_24h" : "attendance_3h",
       });
 
-      // 응답 마감을 넘긴 미응답자는 위험 상태로 표시하고 대체 후보를 찾는다.
+      // 응답 마감을 넘긴 미응답자는 위험 상태로만 표시한다 (좌석은 그대로).
       const overdue = untilStart <= windowMs - policy.attendanceResponseWindowMs;
       if (!overdue) return;
       for (const userId of pending) {
@@ -313,13 +295,8 @@ async function dispatchBlindMeetingAttendanceChecksStep(ctx: TickContext): Promi
           await updateParticipant(meeting.meetingId, userId, {
             extra: { attendanceRisk: phase },
           });
-          await handleVacancy({
-            meetingId: meeting.meetingId,
-            vacantUserId: userId,
-            urgent: phase === "3h",
-          });
         } catch (error) {
-          logger.error("blindMeeting attendance vacancy handling failed", {
+          logger.error("blindMeeting attendance risk marking failed", {
             meetingId: meeting.meetingId,
             error,
           });
@@ -363,54 +340,30 @@ async function dispatchBlindMeetingCheckinRemindersStep(ctx: TickContext): Promi
 }
 
 /**
- * 당일 노쇼 처리.
+ * 참석 마감 이후 처리 (noShowClosure.ts).
  *
- * 긴급 대체 탐색 기간이 지나도 도착 안전도장이 없으면 노쇼로 확정한다.
+ * D-G (owner decision 2026-12-22): once the attendance deadline — the end of
+ * the server's arrival-stamp window — has passed, every seat without a stamp
+ * is recorded as a no-show INPUT and settled, and the meeting itself is
+ * moved on: closed when nobody stamped, started with the members who are
+ * there otherwise, completed at the check-out deadline. `schedule_confirmed`
+ * is included: a meeting nobody stamped into never left it.
  */
 async function finalizeBlindMeetingNoShowsStep(ctx: TickContext): Promise<void> {
   const policy = await loadPolicy();
   const now = Date.now();
+  const deadlineOffsetMs = attendanceDeadlineOffsetMs(policy);
   const queries = byStatusAndStart(
-    ["checkin_open", "in_progress"],
+    ["schedule_confirmed", "checkin_open", "in_progress"],
     now - NO_SHOW_RETRY_HORIZON_MS,
-    now - policy.urgentReplacementSearchWindowMs
+    now - deadlineOffsetMs
   );
   await forEachMeeting(ctx, "noShow", queries, async (meeting) => {
-    const startAt = meeting.scheduledStartAtMs;
-    if (startAt == null) return;
-    if (now - startAt < policy.urgentReplacementSearchWindowMs) return;
-
-    const participants = await loadParticipants(meeting.meetingId);
-    for (const participant of participants) {
-      // A seat still waiting for its stamp, or a no-show settlement that
-      // started and did not finish (the seat is already `no_show`, so the
-      // `confirmed` filter alone would never retry it).
-      const unsettled =
-        (participant.status === "confirmed" && !participant.checkedIn) ||
-        participant.settlementPending === "no_show";
-      if (!unsettled) continue;
-      // 한 참가자의 정산이 실패해도 나머지 참가자·나머지 미팅의 노쇼
-      // 처리를 막으면 안 된다. 여기서 멈추면 그 사람들은 confirmed 로
-      // 남아 다음 tick 에서도 계속 재시도되거나, 이미 no_show 로 바뀐
-      // 사람이 채팅방에서 빠지지 못한 채 방치된다.
-      try {
-        await settleCancellation({
-          meetingId: meeting.meetingId,
-          userId: participant.userId,
-          replacementFound: false,
-          emergency: false,
-          isNoShowWithoutContact: true,
-        });
-        logger.info("blindMeeting no-show finalized", {
-          meetingId: meeting.meetingId,
-        });
-      } catch (error) {
-        logger.error("blindMeeting no-show finalize failed", {
-          meetingId: meeting.meetingId,
-          error,
-        });
-      }
-    }
+    await closeMeetingAfterAttendanceDeadline({
+      meeting,
+      nowMs: now,
+      deadlineOffsetMs,
+    });
   });
 }
 
@@ -621,8 +574,6 @@ export async function runBlindMeetingLifecycleTick(
     options
   );
   return runSteps(ctx, [
-    { name: "legacyNormalize", run: normalizeLegacyBlindMeetingsStep },
-    { name: "legacyAcceptance", run: normalizeLegacyAcceptanceStep },
     { name: "groupChatRepair", run: () => repairBlindMeetingGroupChatsStep(ctx) },
     { name: "automaticReplacement", run: () => processBlindMeetingReplacementSearches(ctx) },
     { name: "scheduleVotes", run: () => finalizeBlindMeetingScheduleVotesStep(ctx) },

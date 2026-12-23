@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/terms_acceptance.dart';
 import 'adult_verification_result.dart';
 import 'protected_local_store.dart';
+import 'support_draft_store.dart';
 
 class StorageService {
   /// RES-14: the personal values below (student e-mail, onboarding draft,
@@ -395,5 +396,8 @@ class StorageService {
     // collected it. Leaving it behind would let a NEXT account be created on
     // this device from someone else's consent.
     await clearPendingLegalConsents();
+    // An inquiry / issue report that was composed but not confirmed is the
+    // user's own free text, bound to the uid: it leaves with the session.
+    await SupportDraftStore.clearAllDrafts();
   }
 }

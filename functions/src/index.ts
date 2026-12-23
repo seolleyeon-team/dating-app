@@ -107,6 +107,7 @@ import {
   createSeasonMeetingReportNoShowFunction,
 } from "./seasonMeetingOperations";
 import { createSeasonScheduleLockTrigger } from "./seasonMeetingScheduleLock";
+import { closeOrdinaryRoomForUnmatch } from "./meetingRoomExitPolicy";
 import {
   createAvatarJobSourceRetentionTrigger,
   createAvatarSourceRetentionRecoveryTrigger,
@@ -125,7 +126,9 @@ import {
 } from "./applePurchaseVerification";
 import {
   type GooglePlayProductPurchase,
+  googlePlayLedgerEnvironment,
   googlePlayPurchaseIdentifiersMatch,
+  googlePlayPurchaseKind,
   googlePlayPurchaseLedgerKey,
   googlePlayPurchaseTokenHash,
   validateGooglePlayRefundProductPurchase,
@@ -138,12 +141,35 @@ import {
   refundReversalRestoration,
   type OpenRefundDebt,
 } from "./iapRefundReconciliation";
+import {
+  classifyPurchaseEnvironment,
+  debitTestHeartsInTransaction,
+  iapStoreGatewayOverrides,
+  locateIapLedgerRecord,
+  purchaseHoldRef,
+  purchaseVerificationPendingError,
+  purchaseVoidedError,
+  releasePurchaseHoldInRealGrant,
+  resolveIapVerificationMode,
+  selectHeartWallet,
+  settleNonRealHeartPurchase,
+  settleTestPurchaseRefund,
+  testHeartTransactionRef,
+  testPurchaseDesignationRef,
+  testPurchaseNotAllowedError,
+} from "./iapTestPurchase";
 import { createPurchaseRecommendationRefreshFunction } from "./recommendationRefresh";
 export { isSafePublicAvatarUrl as isSafePublicMediaUrl } from "./publicMediaUrlPolicy";
 import {
   createRespondTeamMeetingRequestFunction,
   createTeamMeetingRequestFunction,
+  findCrossTeamBlockedPair,
 } from "./teamMeetingRequest";
+import { createSeasonAttendanceDeadlineSchedule } from "./seasonMeetingAttendance";
+import {
+  createProposePromiseScheduleChangeFunction,
+  createRespondPromiseScheduleChangeFunction,
+} from "./promiseScheduleChange";
 import { createReportAndBlockUserFunction } from "./reportAndBlock";
 import { assertActiveAccountState, normaliseEndedTimedSuspension, requireActiveAccount } from "./accountStatePolicy";
 import {
@@ -167,6 +193,11 @@ import {
 } from "./contactBlocks";
 import { createBlockEdgeRecommendationTrigger } from "./contactBlocksEdgeTrigger";
 import {
+  createDailyRecExclusionTrigger,
+  createModelRecSourceExclusionTrigger,
+  createRecommendationExclusionEdgeTrigger,
+} from "./recommendationFeedExclusion";
+import {
   PHONE_HASH_HMAC_KEY,
   PhoneHashConfigError,
   readPhoneHashKeyring,
@@ -186,6 +217,14 @@ import {
 } from "./safety/appeals";
 import { createCommunitySafetyConsoleCallables } from "./communityModerationSafety";
 import { createRefreshMyAccountStateFunction } from "./accountStateRefresh";
+import {
+  createClaimRightsTicketsFunction,
+  createGetMyConsentStateFunction,
+  createRightsTicketActionFunction,
+  createSubmitPrivacyRightsInquiryFunction,
+  createUpdateMyOptionalConsentsFunction,
+  storeTermsReconsent,
+} from "./rightsAccess";
 import { createAccountDeletionRetentionPurgeSchedule } from "./accountDeletionRetentionPurge";
 import {
   createCommunityModerationCallables,
@@ -208,7 +247,6 @@ import {
   isKakaoFriendAvoidanceEnabled,
 } from "./kakaoFriendRecommendationPrivacy";
 import {
-  buildTermsAcceptanceRecord,
   createCompletePrimaryStudentEmailAuthFunction,
   createSendPrimaryStudentEmailLinkFunction,
   evaluateTermsAcceptancePayload,
@@ -1436,7 +1474,18 @@ type PurchaseVerificationInput = {
 
 type VerifiedPurchase = {
   receiptFingerprint: string;
-  environment: "storekit_local" | "production" | "sandbox" | "google_play";
+  // AUD-15: only `production` and `google_play` are real purchases
+  // (classifyPurchaseEnvironment in iapTestPurchase.ts is the one rule).
+  environment:
+    | "storekit_local"
+    | "production"
+    | "sandbox"
+    | "google_play"
+    | "google_play_test"
+    | "google_play_unverified"
+    | "google_play_pending";
+  /** Google Play only: the Developer API's purchase kind, kept as ledger evidence. */
+  storePurchaseKind?: "standard" | "test" | "promo" | "unknown";
   provider: IapProvider;
   needsGooglePlayConsumption: boolean;
 };
@@ -1519,23 +1568,29 @@ class GooglePlayPurchaseVerifier implements PurchaseVerifier {
     input: PurchaseVerificationInput,
     expectedAccountId: string
   ): Promise<VerifiedPurchase> {
-    const auth = new GoogleAuth({
-      scopes: ["https://www.googleapis.com/auth/androidpublisher"],
-    });
     try {
-      const client = await auth.getClient();
-      const response = await client.request<GooglePlayProductPurchase>({
-        url:
-          "https://androidpublisher.googleapis.com/androidpublisher/v3/" +
-          `applications/${encodeURIComponent(GOOGLE_PLAY_PACKAGE_NAME)}/purchases/products/` +
-          `${encodeURIComponent(input.productId)}/tokens/` +
-          encodeURIComponent(input.verificationData),
+      const purchaseData = await fetchGooglePlayProductPurchase({
+        productId: input.productId,
+        purchaseToken: input.verificationData,
       });
       const validation = validateGooglePlayProductPurchase({
-        purchase: response.data,
+        purchase: purchaseData,
         expectedProductId: input.productId,
         expectedAccountId,
       });
+      if (!validation.ok && validation.reason === "pending") {
+        // The store has not received the payment yet (product and account
+        // are already bound). Held: nothing is granted or consumed now, and
+        // the same token is granted once when the store reports it paid.
+        return {
+          receiptFingerprint: googlePlayPurchaseTokenHash(
+            input.verificationData
+          ),
+          environment: "google_play_pending",
+          provider: "google_play",
+          needsGooglePlayConsumption: false,
+        };
+      }
       if (!validation.ok && validation.reason === "not_purchased") {
         throw new HttpsError(
           "failed-precondition",
@@ -1559,7 +1614,10 @@ class GooglePlayPurchaseVerifier implements PurchaseVerifier {
         receiptFingerprint: googlePlayPurchaseTokenHash(
           input.verificationData
         ),
-        environment: "google_play",
+        // AUD-15: the Developer API's purchaseType decides whether this is a
+        // license-tester purchase; the client's request never does.
+        environment: googlePlayLedgerEnvironment(purchaseData),
+        storePurchaseKind: googlePlayPurchaseKind(purchaseData),
         provider: "google_play",
         needsGooglePlayConsumption: validation.needsConsumption,
       };
@@ -1581,10 +1639,18 @@ class GooglePlayPurchaseVerifier implements PurchaseVerifier {
     verified: VerifiedPurchase
   ): Promise<void> {
     if (!verified.needsGooglePlayConsumption) return;
-    const auth = new GoogleAuth({
-      scopes: ["https://www.googleapis.com/auth/androidpublisher"],
-    });
     try {
+      const consumeOverride = iapStoreGatewayOverrides()?.consumeGooglePlayPurchase;
+      if (consumeOverride) {
+        await consumeOverride({
+          productId: input.productId,
+          purchaseToken: input.verificationData,
+        });
+        return;
+      }
+      const auth = new GoogleAuth({
+        scopes: ["https://www.googleapis.com/auth/androidpublisher"],
+      });
       const client = await auth.getClient();
       await client.request({
         method: "POST",
@@ -1608,21 +1674,19 @@ class GooglePlayPurchaseVerifier implements PurchaseVerifier {
 }
 
 function getIapVerificationMode(): IapVerificationMode {
-  const configured = (process.env.IAP_VERIFICATION_MODE ?? "production")
-    .trim()
-    .toLowerCase();
-  if (configured === "storekit_local") return "storekit_local";
-  if (configured === "production") return "production";
-  throw new HttpsError(
-    "failed-precondition",
-    "IAP_VERIFICATION_MODE는 production 또는 storekit_local이어야 해요."
-  );
+  // production | storekit_local (never on a deployed revision) — the values
+  // and the refusal are documented and tested in iapTestPurchase.ts.
+  return resolveIapVerificationMode(process.env);
 }
 
 function createPurchaseVerifier(input: PurchaseVerificationInput): PurchaseVerifier {
   // StoreKit local verifier는 Android token에 절대 적용하지 않는다. Android는
   // Play Console 상품/License Tester 여부와 관계없이 Developer API 검증이 필수다.
   if (input.platform === "android") return new GooglePlayPurchaseVerifier();
+  // Emulator test processes only (iapTestPurchase.ts refuses everywhere else):
+  // an Apple-signed transaction cannot be produced by a test.
+  const override = iapStoreGatewayOverrides()?.appleVerifier;
+  if (override) return override as PurchaseVerifier;
   return getIapVerificationMode() === "storekit_local"
     ? new LocalStoreKitPurchaseVerifier()
     : new ProductionApplePurchaseVerifier();
@@ -1680,6 +1744,73 @@ function readIapRequest(request: {
 }
 
 /**
+ * AUD-15: a verified purchase that is NOT a real purchase (Apple Sandbox /
+ * StoreKit local, a Google Play license-tester purchase, an unverified
+ * environment, a pending payment). It is settled in iapTestPurchase.ts and
+ * never reaches heartBalance, the refund debts or the paid-purchase counters:
+ *   designated developer / review account -> test ledger + test balance;
+ *   any other account                     -> recorded as rejected, stable code;
+ *   unverified / pending                  -> held, stable code, granted once later.
+ */
+async function settleNonRealPurchaseForCaller(params: {
+  userId: string;
+  purchase: PurchaseVerificationInput;
+  verified: VerifiedPurchase;
+  verifier: PurchaseVerifier;
+  heartAmount: number;
+  transactionKey: string;
+}): Promise<Record<string, unknown>> {
+  const { purchase, verified, transactionKey } = params;
+  const outcome = await settleNonRealHeartPurchase(db, {
+    uid: params.userId,
+    platform: purchase.platform,
+    provider: verified.provider,
+    productId: purchase.productId,
+    heartAmount: params.heartAmount,
+    transactionKey,
+    environment: verified.environment,
+    receiptFingerprint: verified.receiptFingerprint,
+    verificationSource: purchase.verificationSource,
+    ...(purchase.platform === "ios"
+      ? { storeTransactionId: purchase.transactionId }
+      : {}),
+  });
+  logger.info("IAP non-real purchase processed", {
+    userId: params.userId,
+    productId: purchase.productId,
+    transactionKey,
+    environment: verified.environment,
+    outcome: outcome.kind,
+  });
+  // A held purchase must stay grantable: nothing is consumed.
+  if (outcome.kind === "held") {
+    throw purchaseVerificationPendingError(outcome.reason);
+  }
+  if (outcome.kind === "voided") throw purchaseVoidedError();
+  // Every settled outcome finishes the store side (Google Play consumption),
+  // the rejected one included: a license tester's item must not stay owned
+  // and be redelivered forever. The ledger record makes a retry idempotent.
+  await params.verifier.complete(purchase, verified);
+  if (outcome.kind === "rejected") throw testPurchaseNotAllowedError();
+  if (outcome.kind === "legacy_replay") {
+    return {
+      granted: false,
+      alreadyGranted: true,
+      heartBalance: outcome.heartBalance,
+    };
+  }
+  return {
+    granted: !outcome.alreadyGranted,
+    alreadyGranted: outcome.alreadyGranted,
+    // The REAL balance, unchanged by a test purchase.
+    heartBalance: outcome.heartBalance,
+    heartWallet: "test",
+    testPurchase: true,
+    testHeartBalance: outcome.testHeartBalance,
+  };
+}
+
+/**
  * StoreKit/Google Play 구매를 검증하고 단 한 번만 하트를 지급한다.
  * transaction 문서와 users/{kakaoUserId}.heartBalance 변경은 하나의 Firestore
  * transaction으로 커밋되어 이벤트 재전달/앱 강제 종료에도 중복 지급되지 않는다.
@@ -1712,19 +1843,36 @@ export const grantPurchasedHearts = onCall(withAppCheck(), async (request) => {
     purchase.platform === "android"
       ? googlePlayPurchaseLedgerKey(purchase.verificationData)
       : createHash("sha256").update(purchase.transactionId).digest("hex");
+  // AUD-15: only a server-verified REAL purchase reaches the real ledger
+  // below. The environment comes from the verifier, never from the request.
+  if (classifyPurchaseEnvironment(verified.environment) !== "real") {
+    return settleNonRealPurchaseForCaller({
+      userId: user.userId,
+      purchase,
+      verified,
+      verifier,
+      heartAmount,
+      transactionKey,
+    });
+  }
   const transactionRef = db.collection("iapTransactions").doc(transactionKey);
   const userRef = db.collection("users").doc(user.userId);
+  // The hold of this key, if the purchase was ever held (unverified / pending).
+  const holdRef = purchaseHoldRef(db, transactionKey);
   const openRefundDebtQuery = userRef
     .collection("iapRefundDebts")
     .where("status", "==", "open")
     .limit(100);
 
   const result = await db.runTransaction(async (transaction) => {
-    const [existing, userSnap, openRefundDebtSnapshots] = await Promise.all([
-      transaction.get(transactionRef),
-      transaction.get(userRef),
-      transaction.get(openRefundDebtQuery),
-    ]);
+    // One getAll for the documents (one lock order for every caller), then
+    // the caller's own open debts.
+    const [existing, userSnap, holdSnap] = await transaction.getAll(
+      transactionRef,
+      userRef,
+      holdRef
+    );
+    const openRefundDebtSnapshots = await transaction.get(openRefundDebtQuery);
 
     if (existing.exists) {
       const existingData = (existing.data() ?? {}) as Record<string, unknown>;
@@ -1755,6 +1903,9 @@ export const grantPurchasedHearts = onCall(withAppCheck(), async (request) => {
     if (!userSnap.exists) {
       throw new HttpsError("not-found", "사용자 정보를 찾을 수 없어요.");
     }
+    // AUD-15: a held purchase the store refunded / voided is never granted by
+    // a late verification; a held one that is now real is released here.
+    releasePurchaseHoldInRealGrant(transaction, holdSnap);
 
     const purchaseCountRaw = userSnap.get("iapPurchaseCount");
     const purchaseCount =
@@ -1849,6 +2000,10 @@ export const grantPurchasedHearts = onCall(withAppCheck(), async (request) => {
       platform: purchase.platform,
       provider: verified.provider,
       environment: verified.environment,
+      // Google Play: the Developer API's purchase kind (standard / promo).
+      ...(verified.storePurchaseKind
+        ? { storePurchaseKind: verified.storePurchaseKind }
+        : {}),
       status: "granted",
       heartBalanceAfter: heartBalance,
       createdAt: FieldValue.serverTimestamp(),
@@ -2193,10 +2348,16 @@ export const appStoreServerNotifications = onRequest(
     }
     let notification;
     try {
-      notification = await verifyAppleRefundNotification(
-        signedPayload,
-        appleIapVerificationConfig()
-      );
+      const verifyOverride =
+        iapStoreGatewayOverrides()?.verifyAppleRefundNotification;
+      notification = verifyOverride
+        ? ((await verifyOverride(signedPayload)) as Awaited<
+            ReturnType<typeof verifyAppleRefundNotification>
+          >)
+        : await verifyAppleRefundNotification(
+            signedPayload,
+            appleIapVerificationConfig()
+          );
     } catch (error) {
       logger.warn("Apple IAP refund notification signature rejected", {
         error: error instanceof Error ? error.message : String(error),
@@ -2223,6 +2384,30 @@ export const appStoreServerNotifications = onRequest(
         eventId: notification.notificationId,
         expectedProductId: notification.productId,
       };
+      // AUD-15: a notification of the Sandbox environment belongs to a test
+      // purchase. It is settled against the test ledger and the test balance
+      // only; the real balance and the real refund debts are never touched.
+      if (notification.environment !== "production") {
+        const testResult = await settleTestPurchaseRefund(db, {
+          ...input,
+          kind:
+            notification.notificationType === "REFUND"
+              ? "refund"
+              : "refund_reversed",
+          requestedHeartAmount: refundHeartsForRevocation(
+            APPLE_HEART_PRODUCT_AMOUNTS[notification.productId] ?? 0,
+            notification.revocationPercentage
+          ),
+        });
+        logger.info("Apple IAP test refund notification processed", {
+          transactionKey,
+          notificationType: notification.notificationType,
+          environment: notification.environment,
+          outcome: testResult.outcome,
+        });
+        response.status(200).send("OK");
+        return;
+      }
       const result =
         notification.notificationType === "REFUND"
           ? await reconcileStoreRefund({
@@ -2250,17 +2435,13 @@ export const appStoreServerNotifications = onRequest(
   }
 );
 
-async function verifyGooglePlayRefundWithDeveloperApi(params: {
-  transactionKey: string;
+async function fetchGooglePlayProductPurchase(params: {
+  productId: string;
   purchaseToken: string;
-}): Promise<void> {
-  const iapSnap = await db.collection("iapTransactions").doc(params.transactionKey).get();
-  if (!iapSnap.exists) throw new Error("google_play_refund_transaction_not_found");
-  const iap = (iapSnap.data() ?? {}) as Record<string, unknown>;
-  const productId = asNonEmptyString(iap.productId);
-  const userId = asNonEmptyString(iap.uid);
-  if (iap.platform !== "android" || !productId || !userId) {
-    throw new Error("google_play_refund_ledger_invalid");
+}): Promise<GooglePlayProductPurchase> {
+  const fetchOverride = iapStoreGatewayOverrides()?.fetchGooglePlayPurchase;
+  if (fetchOverride) {
+    return (await fetchOverride(params)) as GooglePlayProductPurchase;
   }
   const auth = new GoogleAuth({
     scopes: ["https://www.googleapis.com/auth/androidpublisher"],
@@ -2270,17 +2451,53 @@ async function verifyGooglePlayRefundWithDeveloperApi(params: {
     url:
       "https://androidpublisher.googleapis.com/androidpublisher/v3/" +
       `applications/${encodeURIComponent(GOOGLE_PLAY_PACKAGE_NAME)}/purchases/products/` +
-      `${encodeURIComponent(productId)}/tokens/` +
+      `${encodeURIComponent(params.productId)}/tokens/` +
       encodeURIComponent(params.purchaseToken),
   });
+  return response.data;
+}
+
+async function verifyGooglePlayRefundWithDeveloperApi(params: {
+  transactionKey: string;
+  purchaseToken: string;
+}): Promise<{
+  ledger: "real_ledger" | "test_ledger";
+  storeVerifiedTestPurchase: boolean;
+}> {
+  // AUD-15: the token may be recorded in the real ledger, in the test ledger
+  // (granted or rejected test purchase) or as a held purchase.
+  const located = await locateIapLedgerRecord(db, params.transactionKey);
+  if (!located) throw new Error("google_play_refund_transaction_not_found");
+  const productId = located.productId;
+  const userId = located.uid;
+  if (located.platform !== "android" || !productId || !userId) {
+    throw new Error("google_play_refund_ledger_invalid");
+  }
+  const purchaseData = await fetchGooglePlayProductPurchase({
+    productId,
+    purchaseToken: params.purchaseToken,
+  });
   const validation = validateGooglePlayRefundProductPurchase({
-    purchase: response.data,
+    purchase: purchaseData,
     expectedProductId: productId,
     expectedAccountId: sha256Hex(userId),
   });
   if (!validation.ok) {
     throw new Error(`google_play_refund_${validation.reason}`);
   }
+  // Only a record of the real ledger whose token the Developer API does not
+  // report as a license-tester purchase is a real refund. A test purchase
+  // that was granted on the real balance before AUD-15 is not: its void must
+  // not take real hearts or open a real debt.
+  const storeVerifiedTestPurchase =
+    googlePlayPurchaseKind(purchaseData) === "test";
+  return {
+    ledger:
+      located.ledger === "real" && !storeVerifiedTestPurchase
+        ? "real_ledger"
+        : "test_ledger",
+    storeVerifiedTestPurchase,
+  };
 }
 
 /** Google Play Real-time Developer Notification handler for one-time IAP refunds. */
@@ -2301,10 +2518,27 @@ export const googlePlayRefundRtdn = onMessagePublished(
     const transactionKey = googlePlayPurchaseLedgerKey(purchaseToken);
     const eventId = event.data.message.messageId;
     if (!eventId) throw new Error("google_play_rtdn_message_id_missing");
-    await verifyGooglePlayRefundWithDeveloperApi({
+    const refundRoute = await verifyGooglePlayRefundWithDeveloperApi({
       transactionKey,
       purchaseToken,
     });
+    if (refundRoute.ledger === "test_ledger") {
+      // Test ledger / test balance / hold only (iapTestPurchase.ts).
+      const testResult = await settleTestPurchaseRefund(db, {
+        platform: "android",
+        transactionKey,
+        source: "google_play_rtdn",
+        eventId,
+        kind: "refund",
+        requestedHeartAmount: Number.MAX_SAFE_INTEGER,
+        storeVerifiedTestPurchase: refundRoute.storeVerifiedTestPurchase,
+      });
+      logger.info("Google Play IAP test refund RTDN processed", {
+        transactionKey,
+        outcome: testResult.outcome,
+      });
+      return;
+    }
     const result = await reconcileStoreRefund({
       platform: "android",
       transactionKey,
@@ -2388,15 +2622,23 @@ export const unlockDirectChat = onCall(withAppCheck(), async (request) => {
   const spendRef = db
     .collection("heartTransactions")
     .doc(createHash("sha256").update(`direct_chat:${roomId}`).digest("hex"));
+  // AUD-15: a designated developer / review account pays from its test
+  // balance when that covers the whole price; the charge is then recorded in
+  // the test spend ledger (same deterministic id) and not in heartTransactions.
+  const testSpendRef = testHeartTransactionRef(db, `direct_chat:${roomId}`);
+  const designationRef = testPurchaseDesignationRef(db, user.userId);
   const currentProfile = user.profileSnapshot;
   const partnerProfile = buildFriendProfileSnapshot(partnerId, partnerData);
 
   return db.runTransaction(async (transaction) => {
-    const [roomSnap, userSnap, spendSnap] = await Promise.all([
-      transaction.get(roomRef),
-      transaction.get(userRef),
-      transaction.get(spendRef),
-    ]);
+    const [roomSnap, userSnap, realSpendSnap, designationSnap, testSpendSnap] =
+      await transaction.getAll(
+        roomRef,
+        userRef,
+        spendRef,
+        designationRef,
+        testSpendRef
+      );
     if (roomSnap.exists) {
       const participantIds = normalizeStringList(roomSnap.get("participantIds"));
       if (!participantIds.includes(user.userId)) {
@@ -2413,13 +2655,30 @@ export const unlockDirectChat = onCall(withAppCheck(), async (request) => {
     }
 
     const amount = HEART_FEATURE_COSTS.directChat;
-    const heartBalance = debitHeartsInTransaction({
-      transaction,
-      userRef,
-      userSnap,
+    // One charge comes wholly from one wallet. Without an active designation
+    // a testHeartBalance value on the document is never spendable.
+    const wallet = selectHeartWallet({
+      uid: user.userId,
       amount,
-      feature: "채팅",
+      userSnap,
+      designationSnap,
     });
+    const testHeartBalance =
+      wallet === "test"
+        ? debitTestHeartsInTransaction({ transaction, userRef, userSnap, amount })
+        : null;
+    const heartBalance =
+      wallet === "test"
+        ? heartBalanceFromSnapshot(userSnap)
+        : debitHeartsInTransaction({
+            transaction,
+            userRef,
+            userSnap,
+            amount,
+            feature: "채팅",
+          });
+    const walletSpendRef = wallet === "test" ? testSpendRef : spendRef;
+    const spendSnap = wallet === "test" ? testSpendSnap : realSpendSnap;
     const participantIds = [user.userId, partnerId].sort();
     transaction.create(roomRef, {
       roomId,
@@ -2449,7 +2708,9 @@ export const unlockDirectChat = onCall(withAppCheck(), async (request) => {
       feature: "direct_chat",
       resourceId: roomId,
       amount,
-      heartBalanceAfter: heartBalance,
+      ...(wallet === "test"
+        ? { wallet: "test", testHeartBalanceAfter: testHeartBalance }
+        : { heartBalanceAfter: heartBalance }),
       createdAt: FieldValue.serverTimestamp(),
     };
     if (spendSnap.exists) {
@@ -2466,11 +2727,16 @@ export const unlockDirectChat = onCall(withAppCheck(), async (request) => {
       ) {
         throw new HttpsError("internal", "채팅 결제 기록이 올바르지 않아요.");
       }
-      transaction.set(spendRef, spendData);
+      transaction.set(walletSpendRef, spendData);
     } else {
-      transaction.create(spendRef, spendData);
+      transaction.create(walletSpendRef, spendData);
     }
-    return { roomId, charged: true, heartBalance };
+    return {
+      roomId,
+      charged: true,
+      heartBalance,
+      ...(wallet === "test" ? { heartWallet: "test", testHeartBalance } : {}),
+    };
   });
 });
 
@@ -2546,6 +2812,20 @@ export const refundSeasonMeetingDeposit =
   createSeasonMeetingRefundFunction(db, resolveAuthedAppUser);
 // P1-13: the server-observed schedule the season callables rely on.
 export const onSeasonMeetingPromiseWritten = createSeasonScheduleLockTrigger(db);
+// AUD-04: attendance deadline of season meetings (no-show inputs, team release).
+export const closeOverdueSeasonMeetingAttendance =
+  createSeasonAttendanceDeadlineSchedule(db);
+// AUD-07: either party of a confirmed promise proposes a schedule change.
+export const proposePromiseScheduleChange =
+  createProposePromiseScheduleChangeFunction(
+    db,
+    (request) => resolveReviewCapableAppUser(request.auth),
+  );
+export const respondPromiseScheduleChange =
+  createRespondPromiseScheduleChangeFunction(
+    db,
+    (request) => resolveReviewCapableAppUser(request.auth),
+  );
 
 export const purgeExpiredEmailLinkTokens =
   createPurgeExpiredEmailLinkTokensSchedule(db);
@@ -2860,6 +3140,17 @@ export const completePrimaryStudentEmailAuth =
 export const submitSafetyAppeal = createSubmitSafetyAppealFunction(db, getAuth());
 export const submitSafetyAppealWithTicket = createSubmitSafetyAppealWithTicketFunction(db);
 
+// OWNER-Q-01 / OWNER-Q-04 (rightsAccess.ts): the rights an account keeps in
+// ANY state — consent state, optional-consent change, privacy / rights
+// inquiry (own session), and the same plus withdrawal and the own appeal
+// result without a session (purpose-bound single-use tickets). Deliberately
+// not behind the active-account gate.
+export const getMyConsentState = createGetMyConsentStateFunction(db);
+export const updateMyOptionalConsents = createUpdateMyOptionalConsentsFunction(db);
+export const submitPrivacyRightsInquiry = createSubmitPrivacyRightsInquiryFunction(db);
+export const rightsTicketAction = createRightsTicketActionFunction(db);
+export const claimRightsTickets = createClaimRightsTicketsFunction(db);
+
 /**
  * Re-consent for an already-signed-in canonical user whose accepted terms
  * version went stale (terms-gate contract §6). Required because
@@ -2901,16 +3192,12 @@ export const recordTermsAcceptance = onCall(
       throw termsAcceptanceError(decision.reason);
     }
 
-    await userRef.set(
-      {
-        termsAcceptance: buildTermsAcceptanceRecord({
-          version: decision.version,
-          optionalConsents: decision.optionalConsents,
-          source: "authenticated_reconsent",
-        }),
-      },
-      { merge: true }
-    );
+    // OWNER-Q-04: one transaction; a version that is already the stored one
+    // is not re-stamped, and a changed optional consent gets a log entry.
+    await storeTermsReconsent(db, uid, {
+      version: decision.version,
+      optionalConsents: decision.optionalConsents,
+    });
 
     // Never log the acceptance payload itself.
     logger.info("recordTermsAcceptance stored", {
@@ -3094,7 +3381,10 @@ export const verifyAdultIdentityAfterLogin = onCall(
       );
     }
 
-    const phoneLast4 = phoneNumber.slice(-4);
+    // OWNER-Q-10: no partial copy of the number (`phoneLast4`) is written to
+    // the account document or returned any more — nothing ever read it. The
+    // one raw copy left is `userPrivateVerifications/{uid}.phoneNumber`
+    // (server-only; the index repair derives the keyed id from it).
     // FND-AUTHX-4: only the keyed id of the number is stored and indexed. A
     // broken keyring must not stop an adult verification: the record is then
     // written without `phoneHash` and the index repair adds it later.
@@ -3197,7 +3487,6 @@ export const verifyAdultIdentityAfterLogin = onCall(
             ? "adult_verified"
             : "adult_verification_under_age",
           birthYear,
-          phoneLast4,
           updatedAt: now,
         },
         { merge: true }
@@ -3231,7 +3520,6 @@ export const verifyAdultIdentityAfterLogin = onCall(
       realNameVerified: true,
       status: "adult_verified",
       birthYear,
-      phoneLast4,
     };
   }
 );
@@ -3990,6 +4278,23 @@ export const spinSeasonMeetingRoulette = onCall(withAppCheck(), async (request) 
         }
         logger.info("season roulette candidate refused at commit", {
           reason: commitVerdict.reason,
+        });
+        continue;
+      }
+      // OWNER-Q-03: the final transaction re-reads the block state as well. A
+      // block between any member of the two teams (either direction) makes
+      // the candidate unusable — the request / accept would refuse it later,
+      // after the hearts were spent. Skipped silently, like a zone mismatch.
+      if (
+        await findCrossTeamBlockedPair(
+          tx,
+          db,
+          requesterMemberUids,
+          liveCandidateMemberUids
+        )
+      ) {
+        logger.info("season roulette candidate refused at commit", {
+          reason: "blocked_pair",
         });
         continue;
       }
@@ -4782,6 +5087,14 @@ export const onAskCreated = onDocumentCreated(
       logger.info("Ask notification skipped: ineligible or blocked pair", { askId });
       return;
     }
+    // OWNER-Q-03 / AUD-26: same campus life zone is a hard constraint of every
+    // contact that starts from a recommendation. The asks rule accepts any
+    // toUserId, so a question across zones (or with no zone on either side)
+    // ends here like a like does in onInteractionCreated: no notification.
+    if (!usersShareCampusLifeZone(fromData, toData)) {
+      logger.info("Ask notification skipped: no shared campus life zone", { askId });
+      return;
+    }
 
     const notificationId = `ask_${askId}`;
     const actorInfo = await getUserDisplayInfo(fromUserId);
@@ -4842,33 +5155,18 @@ export const onMatchUpdated = onDocumentUpdated(
       );
       if (!chatRoomId) return;
 
-      await db
-        .collection("chat_rooms")
-        .doc(chatRoomId)
-        .set(
-          {
-            status: "closed",
-            closedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-
-      await db
-        .collection("chat_rooms")
-        .doc(chatRoomId)
-        .collection("messages")
-        .add({
-          senderId: "system",
-          text: "매칭이 해제되었습니다.",
-          content: "매칭이 해제되었습니다.",
-          type: "system",
-          createdAt: FieldValue.serverTimestamp(),
-        });
+      // AUD-02 / AUD-04: an unmatch closes an ORDINARY 1:1 room only. A
+      // meeting (or support) room is never closed by a participant's action
+      // (meetingRoomExitPolicy.ts).
+      const outcome = await closeOrdinaryRoomForUnmatch(db, {
+        matchId: event.params.matchId,
+        chatRoomId,
+      });
 
       logger.info("Match closed and chat room updated", {
         matchId: event.params.matchId,
         chatRoomId,
+        outcome,
       });
     }
   }
@@ -5435,6 +5733,16 @@ function verifiedPhoneHashIndexOwnerRef(phoneHash: string, uid: string) {
 // client can read only the edges its user chose. See contactBlocksEdgeTrigger.ts.
 export const onBlockEdgeCreated = createBlockEdgeRecommendationTrigger(db);
 
+// OWNER-Q-06: a client cannot read `recommendationExclusions` (a target id is
+// a Kakao friend's uid), so the server filters every feed document a client
+// can read. One trigger per event that could put an excluded account into
+// one: an exclusion edge becoming active, and the daily batch writing a feed
+// document from an older policy snapshot. See recommendationFeedExclusion.ts.
+export const onRecommendationExclusionEdgeWritten =
+  createRecommendationExclusionEdgeTrigger(db);
+export const onModelRecSourceWritten = createModelRecSourceExclusionTrigger(db);
+export const onDailyRecWritten = createDailyRecExclusionTrigger(db);
+
 // =============================================================================
 // syncContactBlocks — 연락처 차단 동기화 Callable
 // =============================================================================
@@ -5882,12 +6190,11 @@ export const syncKakaoTalkFriendBlocks = onCall(
         avoidanceEnabled: callerEnabled,
       });
 
+      // OWNER-Q-06: the counts stay in the server log above. Returned to the
+      // caller they were the size of "my Kakao friends who are members" (and,
+      // called again after one change of the friend list, a membership test
+      // for one friend). The answer carries the caller's own setting only.
       return {
-        submittedFriendCount: friendUserIds.length,
-        matchedUserCount,
-        activeExcludedPairCount,
-        clearedExistingPairCount,
-        skippedSelfCount,
         avoidanceEnabled: callerEnabled,
         recommendationPrivacyReady: true,
       };

@@ -70,7 +70,7 @@ import {
   isRecord,
 } from "./types";
 import { verifyMeetingIcebreakerEntry } from "./verify";
-import { requireActiveAccount } from "../accountStatePolicy";
+import { requireParticipationAccount } from "../participationGate";
 
 // =============================================================================
 // 1) 3:3 시즌 미팅 안전도장 → 반복 알림 활성 / 중단
@@ -462,7 +462,8 @@ export const meetingIcebreakerAction = onCall(
   async (request) => {
     const uid = requireUid(request);
     // NEW-24: membership alone is not enough; a restricted account is refused.
-    await requireActiveAccount(db(), uid);
+    // OWNER-Q-07: so is an account without a verified school mailbox.
+    await requireParticipationAccount(db(), request.auth);
     const data = getCallableData(request);
     const action = asStr(data.action, "");
 

@@ -1,4 +1,3 @@
-import 'package:seolleyeon/shared/utils/privacy_log_utils.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
@@ -87,6 +86,9 @@ import '../features/profile/screens/asks_inbox_screen.dart';
 import '../features/profile/screens/notification_settings_screen.dart';
 import '../features/profile/screens/settings_screen.dart';
 import '../features/profile/screens/account_management_screen.dart';
+import '../features/account_rights/screens/consent_settings_screen.dart';
+import '../features/account_rights/screens/privacy_rights_inquiry_screen.dart';
+import '../features/account_rights/services/rights_gateway.dart';
 import '../features/profile/screens/safety_stamp_log_screen.dart';
 import '../features/profile/screens/contact_block_screen.dart';
 import '../features/profile/screens/kakao_friend_message_test_screen.dart';
@@ -339,6 +341,14 @@ class AppRouter {
         return _cupertino(const NotificationSettingsScreen());
       case RouteNames.accountManagement:
         return _cupertino(const AccountManagementScreen());
+      case RouteNames.consentSettings:
+        return _cupertino<ConsentSettingsExit>(
+          ConsentSettingsScreen(gateway: SessionRightsGateway()),
+        );
+      case RouteNames.privacyRightsInquiry:
+        return _cupertino<bool>(
+          PrivacyRightsInquiryScreen(gateway: SessionRightsGateway()),
+        );
       case RouteNames.safetyStampLogs:
         return _cupertino(const SafetyStampLogScreen());
       case RouteNames.contactBlock:
@@ -360,22 +370,19 @@ class AppRouter {
           IssueReportScreen(
             onSubmit:
                 ({
+                  required String clientRequestId,
                   required String category,
                   required String content,
                   required bool allowOperationsFollowUp,
-                }) async {
-                  try {
-                    return await IssueReportService().submitIssueReport(
-                      category: category,
-                      content: content,
-                      allowOperationsFollowUp: allowOperationsFollowUp,
-                    );
-                  } catch (e) {
-                    debugPrint(
-                      'Issue report submit error: ${PrivacyLogUtils.errorSummary(e)}',
-                    );
-                    return null;
-                  }
+                }) {
+                  // A refusal reaches the screen as its own state
+                  // (SupportSubmissionException); it is not flattened here.
+                  return IssueReportService().submitIssueReport(
+                    clientRequestId: clientRequestId,
+                    category: category,
+                    content: content,
+                    allowOperationsFollowUp: allowOperationsFollowUp,
+                  );
                 },
           ),
         );
@@ -384,22 +391,19 @@ class AppRouter {
           InquiryScreen(
             onSubmit:
                 ({
+                  required String clientRequestId,
                   required String category,
                   required String content,
                   required bool allowOperationsFollowUp,
-                }) async {
-                  try {
-                    return await InquiryService().submitInquiry(
-                      category: category,
-                      content: content,
-                      allowOperationsFollowUp: allowOperationsFollowUp,
-                    );
-                  } catch (e) {
-                    debugPrint(
-                      'Inquiry submit error: ${PrivacyLogUtils.errorSummary(e)}',
-                    );
-                    return null;
-                  }
+                }) {
+                  // A refusal reaches the screen as its own state
+                  // (SupportSubmissionException); it is not flattened here.
+                  return InquiryService().submitInquiry(
+                    clientRequestId: clientRequestId,
+                    category: category,
+                    content: content,
+                    allowOperationsFollowUp: allowOperationsFollowUp,
+                  );
                 },
           ),
         );

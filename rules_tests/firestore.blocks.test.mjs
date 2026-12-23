@@ -226,3 +226,53 @@ test("reports stay unreadable and immutable for clients", async () => {
   await assertFails(setDoc(doc(bob, "reports", "r1"), { status: "dismissed" }));
   await assertFails(deleteDoc(doc(bob, "reports", "r1")));
 });
+
+// ---------------------------------------------------------------------------
+// OWNER-Q-05: edges of unknown origin
+// ---------------------------------------------------------------------------
+
+test("OWNER-Q-05: an edge of unknown origin is never listed or readable — only the server's boolean marker shows an edge to its owner", async () => {
+  const unknown = {
+    // Written before the marker existed: nothing says where the edge came from.
+    kakao_legacy_bare: { blockedAt: new Date() },
+    kakao_legacy_pair: { fromUserId: ALICE, toUserId: "kakao_legacy_pair", reason: "user_report" },
+    kakao_legacy_block: { fromUserId: ALICE, toUserId: "kakao_legacy_block", source: "block" },
+    kakao_unknown_source: { fromUserId: ALICE, toUserId: "kakao_unknown_source", source: "something_else" },
+    // A direct-looking source without the marker is still not the owner's to see (no back-fill).
+    kakao_report_unmarked: { fromUserId: ALICE, toUserId: "kakao_report_unmarked", reason: "user_report", source: "report" },
+    // Anything but the boolean true is not the marker.
+    kakao_marker_string: { fromUserId: ALICE, toUserId: "kakao_marker_string", source: "report", ownerVisible: "true" },
+    kakao_marker_number: { fromUserId: ALICE, toUserId: "kakao_marker_number", source: "report", ownerVisible: 1 },
+    kakao_marker_null: { fromUserId: ALICE, toUserId: "kakao_marker_null", source: "report", ownerVisible: null },
+    kakao_marker_false: { fromUserId: ALICE, toUserId: "kakao_marker_false", source: "report", ownerVisible: false },
+    kakao_marker_map: { fromUserId: ALICE, toUserId: "kakao_marker_map", source: "report", ownerVisible: { value: true } },
+    // A contact match stays hidden whatever else it carries.
+    kakao_contact: { fromUserId: ALICE, toUserId: "kakao_contact", reason: "contact_block", source: "contacts" },
+  };
+  await withClearedDb(async (db) => {
+    for (const [target, data] of Object.entries(unknown)) await setDoc(blockRef(db, ALICE, target), data);
+    // The one new direct block, as reportAndBlockUser writes it.
+    await setDoc(blockRef(db, ALICE, BOB), {
+      fromUserId: ALICE, toUserId: BOB, reason: "user_report", source: "report", ownerVisible: true,
+    });
+  });
+  const alice = await kakaoSession(ALICE);
+  const listed = await assertSucceeds(getDocs(visibleEdges(alice, ALICE)));
+  assert.deepEqual(listed.docs.map((entry) => entry.id), [BOB], "only the direct block the owner made");
+  for (const target of Object.keys(unknown)) {
+    await assertFails(getDoc(blockRef(alice, ALICE, target)), target);
+    // The owner cannot turn one into a visible edge (no client back-fill).
+    await assertFails(updateDoc(blockRef(alice, ALICE, target), { ownerVisible: true }), `${target}: mark`);
+    await assertFails(setDoc(blockRef(alice, ALICE, target), { ownerVisible: true }, { merge: true }), `${target}: merge mark`);
+  }
+  // Queries that would reach them are refused as a whole.
+  for (const value of ["true", 1, null, false]) {
+    await assertFails(getDocs(query(collection(alice, "blocks", ALICE, "targets"), where("ownerVisible", "==", value))), String(value));
+  }
+  await assertFails(getDocs(query(collection(alice, "blocks", ALICE, "targets"), where("ownerVisible", "in", [true, "true"]))));
+  await assertFails(getDocs(query(collection(alice, "blocks", ALICE, "targets"), where("ownerVisible", "!=", false))));
+  // Nobody else sees any of them, the visible one included.
+  const bob = await kakaoSession(BOB);
+  await assertFails(getDoc(blockRef(bob, ALICE, BOB)));
+  await assertFails(getDocs(visibleEdges(bob, ALICE)));
+});

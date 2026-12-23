@@ -131,12 +131,15 @@ test("the redacted alias is a fixed-length digest that does not contain the key"
   assert.ok(!id.includes("uid"));
 });
 
-test("the collection is touched by exactly three production modules", () => {
+test("the collection is touched by exactly four production modules", () => {
   assert.equal(NOTIFICATION_DISPATCH_LOG_COLLECTION, "notificationDispatchLog");
   const users = productionSources().filter((rel) => (read(rel).match(COLLECTION_USE) ?? []).length > 0);
   assert.deepEqual(users, [
     "blindMeeting/ops.ts",
     "notificationDispatchLogAccountDeletion.ts",
+    // OWNER-Q-09: the one-off back-fill of `expireAt` on records written
+    // before the field existed (pinned below).
+    "notificationDispatchLogExpiryBackfill.ts",
     "shared/notify.ts",
   ]);
   // The name is spelled once (the constant); nothing reaches the collection around it.
@@ -237,3 +240,22 @@ test("FND-BLINDX-8: a blind-meeting dispatch key carries a digest instead of uid
   assert.doesNotMatch(source, /userIds\.slice\(\)\.sort\(\)\.join\("-"\),\s*params\.dedupeSuffix,\s*\]\),\s*\{ checkRedactedAlias/);
 });
 
+
+test("OWNER-Q-09: the expiry back-fill only ever sets expireAt on a record that has none, from the record's own creation time", () => {
+  const source = read("notificationDispatchLogExpiryBackfill.ts");
+  assert.equal((source.match(COLLECTION_USE) ?? []).length, 1);
+  // Reads two fields in id order; one kind of write: `expireAt`, guarded by the read version.
+  assert.match(source, /\.orderBy\(FieldPath\.documentId\(\)\)\s*\.select\("createdAt", "expireAt"\)\s*\.limit\(pageSize\)/);
+  assert.equal((source.match(/batch\.(?:update|set|create|delete)\(/g) ?? []).length, 1);
+  assert.match(source, /batch\.update\(\s*doc\.ref,\s*\{\s*expireAt: Timestamp\.fromMillis\(\s*backfilledExpireAtMs\(doc\.get\("createdAt"\), startedAt\)\s*\),\s*\},\s*\{ lastUpdateTime: doc\.updateTime \}\s*\)/);
+  assert.doesNotMatch(source, /\.delete\(|recursiveDelete|tx\.|userIds|relatedUserIds|logger\.|console\./);
+  // A record that already has a Timestamp expiry is never a candidate.
+  assert.match(source, /if \(expireAt instanceof Timestamp\) \{[\s\S]*?continue;\s*\}/);
+  // The period is the one constant of the writer.
+  assert.match(source, /return base \+ NOTIFICATION_DISPATCH_LOG_RETENTION_MS;/);
+  // Called by its CLI only: no deployed function runs it.
+  const callers = productionSources().filter(
+    (rel) => rel !== "notificationDispatchLogExpiryBackfill.ts" && read(rel).includes("backfillNotificationDispatchLogExpiry(")
+  );
+  assert.deepEqual(callers, ["notificationDispatchLogExpiryBackfillCli.ts"]);
+});

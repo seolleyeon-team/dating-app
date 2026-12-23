@@ -14,6 +14,7 @@ import '../../../providers/theme_provider.dart';
 import '../../../router/route_names.dart';
 import '../../../services/storage_service.dart';
 import '../../../services/user_service.dart';
+import '../../account_rights/screens/consent_settings_screen.dart';
 
 const bool _showKakaoReviewTools =
     kDebugMode || bool.fromEnvironment('KAKAO_REVIEW_TOOLS');
@@ -451,6 +452,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           Navigator.of(
                             context,
                           ).pushNamed(RouteNames.termsWebview);
+                        },
+                      ),
+                      _SettingsItem(
+                        icon: CupertinoIcons.checkmark_shield,
+                        title: '동의 내역',
+                        subtitle: '필수·선택 동의 현황 확인, 선택 동의 변경·철회',
+                        hasChevron: true,
+                        onTap: () async {
+                          HapticFeedback.selectionClick();
+                          final navigator = Navigator.of(context);
+                          final exit = await navigator.pushNamed(
+                            RouteNames.consentSettings,
+                          );
+                          // A required consent is withdrawn by leaving.
+                          if (exit == ConsentSettingsExit.accountWithdrawal) {
+                            navigator.pushNamed(RouteNames.accountManagement);
+                          }
+                        },
+                      ),
+                      _SettingsItem(
+                        icon: CupertinoIcons.lock_shield,
+                        title: '개인정보 관련 문의',
+                        subtitle: '열람·정정·삭제·처리정지 요청',
+                        hasChevron: true,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          Navigator.of(
+                            context,
+                          ).pushNamed(RouteNames.privacyRightsInquiry);
                         },
                       ),
                     ],

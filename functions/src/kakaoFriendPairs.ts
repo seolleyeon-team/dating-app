@@ -15,6 +15,7 @@ import {
   resolveFriendExclusionAppUserIds,
   type FriendResolutionCandidate,
 } from "./kakaoIdentityLink";
+import { removeExcludedPairsFromFeeds } from "./recommendationFeedExclusion";
 
 /**
  * One-time Kakao friend snapshot (kakao-friend-pairs contract v2).
@@ -206,8 +207,11 @@ export function isDeletableKakaoPairExclusion(
   return isKakaoPairIdForMembers(data.pairId, uidA, uidB);
 }
 
+// OWNER-Q-06: the number of pairs is the size of "my Kakao friends who are
+// members". It is not stored on the member's own (client-readable) document
+// and not returned by any callable; a count left by an older build is ignored.
 export type SnapshotLeaseDecision =
-  | { action: "alreadyCompleted"; pairCount: number }
+  | { action: "alreadyCompleted" }
   | { action: "inProgress" }
   | { action: "acquire" };
 
@@ -224,12 +228,7 @@ export function decideSnapshotLease(params: {
   const state = isRecord(params.state) ? params.state : {};
   const status = state.status;
   if (status === "completed") {
-    const rawPairCount = state.pairCount;
-    const pairCount =
-      typeof rawPairCount === "number" && Number.isFinite(rawPairCount)
-        ? Math.max(0, Math.trunc(rawPairCount))
-        : 0;
-    return { action: "alreadyCompleted", pairCount };
+    return { action: "alreadyCompleted" };
   }
   if (status === "in_progress") {
     const startedAtMillis = toMillis(state.startedAt);
@@ -276,10 +275,13 @@ export function snapshotRunOwnsLease(
   );
 }
 
-/** Terminal success map — snapshotRunId is dropped (lease released). */
+/**
+ * Terminal success map — snapshotRunId is dropped (lease released). The whole
+ * map is replaced, so a `pairCount` written by an older build does not
+ * survive a new completion (OWNER-Q-06).
+ */
 export function buildSnapshotCompletionUpdate(params: {
   previousState: unknown;
-  pairCount: number;
   now: Date;
 }): Record<string, unknown> {
   const previous = isRecord(params.previousState) ? params.previousState : {};
@@ -289,7 +291,6 @@ export function buildSnapshotCompletionUpdate(params: {
       ? { startedAt: previous.startedAt }
       : {}),
     completedAt: params.now,
-    pairCount: Math.max(0, Math.trunc(params.pairCount)),
     schemaVersion: 1,
   };
 }
@@ -684,7 +685,19 @@ export type CreateKakaoFriendPairsOnceDeps = {
   now?: () => Date;
   /** Test-injectable lease id source; defaults to randomUUID. */
   newSnapshotRunId?: () => string;
+  /** See [FeedExclusionApplier]; defaults to the real feed documents. */
+  applyExclusionsToFeeds?: FeedExclusionApplier;
 };
+
+/**
+ * OWNER-Q-06: takes freshly excluded pairs out of the feed documents that
+ * already exist (the client cannot read an exclusion, so it cannot filter).
+ * Runs BEFORE the callable answers: "completed" means the feed is clean. A
+ * failure fails the call, which every caller retries idempotently.
+ */
+export type FeedExclusionApplier = (
+  pairs: readonly (readonly [string, string])[],
+) => Promise<unknown>;
 
 function exclusionRef(db: Firestore, ownerUid: string, targetUid: string) {
   return db
@@ -735,6 +748,9 @@ export function createCreateKakaoFriendPairsOnceFunction(
   const nowProvider = deps.now ?? (() => new Date());
   const newRunId = deps.newSnapshotRunId ?? (() => randomUUID());
   const db = deps.db;
+  const applyExclusionsToFeeds: FeedExclusionApplier =
+    deps.applyExclusionsToFeeds ??
+    ((pairs) => removeExcludedPairsFromFeeds(db, pairs, nowProvider()));
 
   return onCall(
     withAppCheck({ timeoutSeconds: 180, memory: "512MiB" }),
@@ -790,11 +806,7 @@ export function createCreateKakaoFriendPairsOnceFunction(
       });
       if (leaseResult.action === "alreadyCompleted") {
         // Immutable completed snapshot: NO Kakao API call (contract §3).
-        return {
-          completed: true,
-          pairCount: leaseResult.pairCount,
-          alreadyCompleted: true,
-        };
+        return { completed: true, alreadyCompleted: true };
       }
 
       try {
@@ -1002,6 +1014,13 @@ export function createCreateKakaoFriendPairsOnceFunction(
           for (const targetUid of chunkResult.chunkActiveTargets) {
             activeTargetUids.add(targetUid);
           }
+          // OWNER-Q-06: the pairs excluded by this chunk leave both members'
+          // existing feed documents before the next chunk starts.
+          await applyExclusionsToFeeds(
+            chunkResult.chunkActiveTargets.map(
+              (targetUid) => [authUid, targetUid] as const,
+            ),
+          );
         }
 
         // Step 5: legacy `kakao_talk_friend` sweep (idempotent, same run).
@@ -1063,7 +1082,6 @@ export function createCreateKakaoFriendPairsOnceFunction(
           transaction.update(userRef, {
             kakaoFriendSnapshot: buildSnapshotCompletionUpdate({
               previousState: state,
-              pairCount,
               now: nowProvider(),
             }),
           });
@@ -1078,7 +1096,8 @@ export function createCreateKakaoFriendPairsOnceFunction(
           legacySweptCount,
         });
 
-        return { completed: true, pairCount };
+        // No count in the answer: see SnapshotLeaseDecision.
+        return { completed: true };
       } catch (error) {
         // Step 7: guarded failure transaction — never `completed` on partial
         // pages; partial pair docs stay for the idempotent retry.
@@ -1134,6 +1153,8 @@ export type SetKakaoFriendAvoidanceEnabledDeps = {
    */
   onBeforeReconcile?: () => Promise<void>;
   onBeforeFinalize?: () => Promise<void>;
+  /** See [FeedExclusionApplier]; defaults to the real feed documents. */
+  applyExclusionsToFeeds?: FeedExclusionApplier;
 };
 
 export type AvoidanceReconcileResult = {
@@ -1141,6 +1162,8 @@ export type AvoidanceReconcileResult = {
   activePairCount: number;
   /** True when a newer generation superseded this run mid-reconcile. */
   staleAborted: boolean;
+  /** Pairs whose exclusion this run left active (server-side use only). */
+  activePairs: (readonly [string, string])[];
 };
 
 /**
@@ -1171,6 +1194,7 @@ export async function reconcileKakaoFriendAvoidanceForUser(params: {
   let pairCount = 0;
   let activePairCount = 0;
   let staleAborted = false;
+  const activePairs: (readonly [string, string])[] = [];
   for (
     let offset = 0;
     offset < pairRefs.length && !staleAborted;
@@ -1179,7 +1203,9 @@ export async function reconcileKakaoFriendAvoidanceForUser(params: {
     const chunk = pairRefs.slice(offset, offset + TOGGLE_PAIR_CONCURRENCY);
     const results = await Promise.all(
       chunk.map((pairRef) =>
-        db.runTransaction<{ active: boolean } | "stale" | null>(
+        db.runTransaction<
+          { active: boolean; memberUids: readonly [string, string] } | "stale" | null
+        >(
           async (transaction) => {
             const [userSnap, pairSnap] = await transaction.getAll(
               userRef,
@@ -1255,7 +1281,10 @@ export async function reconcileKakaoFriendAvoidanceForUser(params: {
                 }
               }
             }
-            return { active: decision.avoidanceActive };
+            return {
+              active: decision.avoidanceActive,
+              memberUids: [memberA, memberB] as const,
+            };
           },
         ),
       ),
@@ -1267,10 +1296,13 @@ export async function reconcileKakaoFriendAvoidanceForUser(params: {
       }
       if (!result) continue;
       pairCount++;
-      if (result.active) activePairCount++;
+      if (result.active) {
+        activePairCount++;
+        activePairs.push(result.memberUids);
+      }
     }
   }
-  return { pairCount, activePairCount, staleAborted };
+  return { pairCount, activePairCount, staleAborted, activePairs };
 }
 
 /**
@@ -1339,6 +1371,17 @@ export async function executeSetKakaoFriendAvoidanceEnabled(
       enabled,
       generation: start.generation,
     });
+
+    // OWNER-Q-06: every pair this run left excluded leaves both members'
+    // existing feed documents BEFORE the preference is committed and the
+    // call answers. A failure here fails the call in the over-exclusion
+    // direction, like every other failure of this function.
+    if (!reconcile.staleAborted && reconcile.activePairs.length > 0) {
+      await (
+        deps.applyExclusionsToFeeds ??
+        ((pairs) => removeExcludedPairsFromFeeds(db, pairs, nowProvider()))
+      )(reconcile.activePairs);
+    }
 
     if (deps.onBeforeFinalize) await deps.onBeforeFinalize();
 
@@ -1438,6 +1481,8 @@ export function createSetKakaoFriendAvoidanceEnabledFunction(
       activePairCount: result.activePairCount,
     });
 
-    return result;
+    // OWNER-Q-06: the counts stay in the server log. The answer carries the
+    // preference only — a pair count is the size of the caller's friend set.
+    return { enabled: result.enabled };
   });
 }

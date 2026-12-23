@@ -61,14 +61,21 @@
  * the same time (or safety-stamp writes) keeps the original observation.
  * Clients cannot read or write serverState (default-deny rules).
  */
-import { FieldValue, type DocumentSnapshot, type Firestore } from "firebase-admin/firestore";
+import {
+  FieldValue,
+  type DocumentSnapshot,
+  type Firestore,
+  type Transaction,
+} from "firebase-admin/firestore";
 import { onDocumentWritten } from "firebase-functions/v2/firestore";
 import * as logger from "firebase-functions/logger";
 
 import {
+  SEASON_ATTENDANCE_DUE_FIELD,
   SEASON_MATCHES,
   SEASON_SCHEDULE_LOCK_DOC,
   SEASON_SERVER_STATE,
+  expectedAttendanceDueAtMs,
   timestampMs,
 } from "./seasonMeetingAuthority";
 import { SEASON_MEETING_EVENT_TYPE } from "./seasonMeetingChat";
@@ -177,9 +184,22 @@ export async function reconcileSeasonScheduleLock(
       lockAfter: Record<string, unknown> | null,
     ): ScheduleLockOutcome => {
       const mirror = activeScheduleMirrorOf(lockAfter);
+      const patch: Record<string, unknown> = {};
       if (!sameMirror(match.get(SEASON_ACTIVE_SCHEDULE_FIELD), mirror)) {
-        tx.update(matchRef, { [SEASON_ACTIVE_SCHEDULE_FIELD]: mirror });
+        patch[SEASON_ACTIVE_SCHEDULE_FIELD] = mirror;
       }
+      // AUD-04: the attendance-deadline sweep finds a meeting through
+      // `attendanceDueAtMs` (seasonMeetingAttendance.ts). It follows the
+      // active schedule and is absent once that schedule's attendance has
+      // been recorded, so the sweep never reads a closed meeting again.
+      const matchData = (match.data() ?? {}) as Record<string, unknown>;
+      const due = expectedAttendanceDueAtMs(matchData, mirror?.meetupStartAtMs ?? null);
+      const storedDue = typeof matchData[SEASON_ATTENDANCE_DUE_FIELD] === "number"
+        ? matchData[SEASON_ATTENDANCE_DUE_FIELD] : null;
+      if (storedDue !== due) {
+        patch[SEASON_ATTENDANCE_DUE_FIELD] = due == null ? FieldValue.delete() : due;
+      }
+      if (Object.keys(patch).length > 0) tx.update(matchRef, patch);
       return outcome;
     };
     const status = lower(promise.exists ? promise.get("status") : "");
@@ -266,6 +286,62 @@ export async function reconcileSeasonScheduleLock(
     tx.update(lockRef, { detached: true, pending: FieldValue.delete() });
     return finish("kept", { ...lockData, pending: null });
   });
+}
+
+/**
+ * AUD-07 — a schedule change accepted through respondPromiseScheduleChange
+ * (promiseScheduleChange.ts) confirms a new time for a promise that stays
+ * `confirmed`. The lock and its mirror move in THAT transaction, so there is no
+ * moment in which the promise says the new time and the lock the old one. The
+ * trigger above then finds the lock already in line ("unchanged").
+ *
+ * Returns false (and writes nothing) when this is not a linked season match,
+ * or when another promise holds the active schedule — the trigger decides
+ * those cases exactly as before. Call it before any other write that depends
+ * on its result; both snapshots must have been read in `tx`.
+ */
+export function applyAcceptedScheduleChangeToLock(
+  tx: Transaction,
+  params: {
+    roomId: string;
+    promiseId: string;
+    startMs: number;
+    /** `chat_rooms/{roomId}.activePromise.promiseId` as read in `tx`, if any. */
+    roomActivePromiseId: string | null;
+    matchSnap: DocumentSnapshot;
+    lockSnap: DocumentSnapshot;
+  },
+): boolean {
+  const { roomId, promiseId, startMs, matchSnap, lockSnap } = params;
+  if (!matchSnap.exists) return false;
+  // Same condition as the trigger ("not_active_promise").
+  if (params.roomActivePromiseId != null && params.roomActivePromiseId !== promiseId) return false;
+  if (matchSnap.get("eventType") !== SEASON_MEETING_EVENT_TYPE || matchSnap.get("chatRoomId") !== roomId) {
+    return false;
+  }
+  const lockData = lockSnap.exists ? (lockSnap.data() ?? {}) : null;
+  if (lockData != null && lockData.promiseId !== promiseId) return false;
+  if (
+    lockData != null && lockData.meetupStartAtMs === startMs &&
+    lockData.pending == null && lockData.detached !== true
+  ) {
+    return false;
+  }
+  tx.set(lockSnap.ref, {
+    promiseId,
+    meetupStartAtMs: startMs,
+    observedAt: FieldValue.serverTimestamp(),
+    version: (typeof lockData?.version === "number" ? lockData.version : 0) + 1,
+    promiseUpdateTimeMicros: null,
+  });
+  const matchData = (matchSnap.data() ?? {}) as Record<string, unknown>;
+  const due = expectedAttendanceDueAtMs(matchData, startMs);
+  const mirror: SeasonActiveScheduleMirror = { promiseId, meetupStartAtMs: startMs, pendingPromiseId: null };
+  tx.update(matchSnap.ref, {
+    [SEASON_ACTIVE_SCHEDULE_FIELD]: mirror,
+    [SEASON_ATTENDANCE_DUE_FIELD]: due == null ? FieldValue.delete() : due,
+  });
+  return true;
 }
 
 export function createSeasonScheduleLockTrigger(db: Firestore) {

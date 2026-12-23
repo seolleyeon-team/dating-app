@@ -150,10 +150,13 @@ export function resolveCancellation(params: {
   }
 
   if (params.isNoShowWithoutContact) {
+    // D-G (owner decision 2026-12-22): a no-show is recorded as an input of
+    // the no-show procedure; it never applies a restriction by itself. A
+    // sanction is an operator's per-person decision.
     return {
       outcome: "no_show",
       triggersWaitlistFill: false,
-      appliesRestriction: true,
+      appliesRestriction: false,
     };
   }
 

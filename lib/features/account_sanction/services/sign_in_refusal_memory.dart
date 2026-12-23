@@ -8,7 +8,11 @@ import '../models/account_sanction.dart';
 ///  - the single-use appeal ticket of a refusal stays usable while it has
 ///    not expired, also when a later sign-in is refused without details (the
 ///    server issues at most three unexpired tickets; the fourth refusal
-///    inside 30 minutes carries none);
+///    inside 30 minutes carries none). The same holds for the rights tickets
+///    of that refusal (RIGHTS-C5): a second tap of the same mail link is
+///    refused without details because the link is spent, and the tickets
+///    of the first tap are still the only way to an inquiry, a consent
+///    withdrawal or an account withdrawal;
 ///  - one refusal is shown once, although the same completion error reaches
 ///    both the verification screen and the app-wide link handler.
 class SignInRefusalMemory {
@@ -18,25 +22,49 @@ class SignInRefusalMemory {
   static bool _heldTicketUsed = false;
   static Object? _presentedError;
 
-  /// Keeps [refusal] when it carries a ticket; a refusal without one never
-  /// replaces a ticket that is still held.
+  /// Keeps [refusal] when it carries an appeal ticket or rights tickets; a
+  /// refusal with neither never replaces what is still held. A refusal that
+  /// carries rights tickets but no appeal ticket keeps an appeal ticket
+  /// that is still held and usable.
   static void remember(SanctionSignInRefusal refusal) {
-    if (refusal.appealTicket == null) return;
+    final hasRights = refusal.rightsTickets?.hasAny ?? false;
+    if (refusal.appealTicket == null && !hasRights) return;
+    final heldAppeal = _usableHeldAppealTicket();
+    if (refusal.appealTicket == null && heldAppeal != null) {
+      _held = SanctionSignInRefusal(
+        notice: refusal.notice,
+        appealTicket: heldAppeal,
+        rightsTickets: refusal.rightsTickets,
+      );
+      return;
+    }
     _held = refusal;
     _heldTicketUsed = false;
   }
 
-  /// The last refusal whose ticket is neither used nor expired, or null.
-  static SanctionSignInRefusal? held(DateTime now) {
+  static SafetyAppealTicket? _usableHeldAppealTicket() {
+    final ticket = _held?.appealTicket;
+    if (ticket == null || _heldTicketUsed || ticket.isExpired) return null;
+    return ticket;
+  }
+
+  /// The last refusal that still has something usable — an appeal ticket
+  /// that is neither used nor over (its age on the monotonic clock), or a
+  /// rights ticket that is in hand — or null. A used / expired appeal
+  /// ticket is not part of what is returned.
+  static SanctionSignInRefusal? held() {
     final held = _held;
-    final ticket = held?.appealTicket;
-    if (held == null || ticket == null) return null;
-    if (_heldTicketUsed || ticket.isExpired(now)) {
+    if (held == null) return null;
+    final appealUsable = _usableHeldAppealTicket() != null;
+    final rights = held.rightsTickets;
+    final rightsUsable = rights != null && rights.hasAny;
+    if (!appealUsable && !rightsUsable) {
       _held = null;
       _heldTicketUsed = false;
       return null;
     }
-    return held;
+    if (appealUsable) return held;
+    return SanctionSignInRefusal(notice: held.notice, rightsTickets: rights);
   }
 
   /// The ticket was sent with an appeal: it is single use.

@@ -25,6 +25,7 @@ import '../../domain/blind_meeting_public_profile.dart';
 import '../../domain/blind_meeting_session.dart';
 import '../../domain/blind_meeting_availability.dart';
 import '../blind_meeting_route_args.dart';
+import '../blind_meeting_stable_refusal.dart';
 import '../theme/blind_meeting_palette.dart';
 import '../widgets/blind_meeting_action_sheets.dart';
 import '../widgets/blind_meeting_common.dart';
@@ -173,7 +174,7 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _error = '$error';
+        _error = meetingActionErrorMessage(error, fallback: '$error');
         _loading = false;
       });
     }
@@ -196,7 +197,12 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
       await _load();
     } catch (error) {
       if (!mounted) return;
-      setState(() => _actionError = '$error');
+      // A stable refusal (MEET-A / RIGHTS-C6) is a decision with its own
+      // message, never the raw error.
+      setState(
+        () =>
+            _actionError = meetingActionErrorMessage(error, fallback: '$error'),
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -537,18 +543,9 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
                         ),
                 ),
               ],
-              const SizedBox(height: 10),
-              BlindMeetingSecondaryButton(
-                label: '참가 취소 요청',
-                onPressed: _busy
-                    ? null
-                    : () => _run(
-                        () => _repository.requestCancellation(
-                          meetingId: meetingId,
-                        ),
-                        successNotice: '취소 요청을 접수했어요. 대체 참가자를 찾아볼게요.',
-                      ),
-              ),
+              // MEET-A-C1: a matched meeting has no cancel / leave /
+              // "cannot attend" entry. Block, report and support stay where
+              // they are (the group chat and the settings).
             ],
           ),
         );
@@ -599,7 +596,7 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                '정상 참석 예정이던 분께는 다음 미팅 우선 재매칭을 드려요.',
+                '신청 상태는 블라인드 취향 미팅 화면에서 확인할 수 있어요. 대기 중인 신청이 없다면 다시 신청할 수 있어요.',
                 style: BlindMeetingText.caption(palette.inkSoft),
               ),
             ],
@@ -666,23 +663,8 @@ class _BlindMeetingResultScreenState extends State<BlindMeetingResultScreen> {
                   () => _repository.confirmAttendance(
                     meetingId: session.meetingId,
                     phase: phase,
-                    attending: true,
                   ),
                   successNotice: '참석 확인을 보냈어요.',
-                ),
-        ),
-        const SizedBox(height: 8),
-        BlindMeetingSecondaryButton(
-          label: isFinalPhase ? '문제가 생겼어요' : '참석이 어려워요',
-          onPressed: _busy
-              ? null
-              : () => _run(
-                  () => _repository.confirmAttendance(
-                    meetingId: session.meetingId,
-                    phase: phase,
-                    attending: false,
-                  ),
-                  successNotice: '대체 참가자를 찾아볼게요.',
                 ),
         ),
       ],

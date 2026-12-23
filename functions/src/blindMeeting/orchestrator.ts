@@ -36,7 +36,7 @@ import {
 } from "./matching";
 import { CURRENT_MATCHING_CONFIG } from "./matchingConfig";
 import { finalRosterSharesCampusLifeZone } from "./automaticReplacement";
-import { confirmLegacyAwaitingAcceptanceMeeting } from "./legacyAcceptance";
+import { refuseMeetingExit } from "./exitPolicy";
 import { openGroupChatForConfirmedMeeting } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
 import { dissolveBlindMeetingPartyForWithdrawnMembers } from "./party";
@@ -51,11 +51,7 @@ import {
   type TickBudget,
 } from "./tickRuntime";
 import { formatDateKey, kstDayOf, selectableDateKeys } from "./types";
-import {
-  BlindMeetingPolicy,
-  resolveCancellation,
-  resolveNoShowSanction,
-} from "./policy";
+import { BlindMeetingPolicy, resolveCancellation } from "./policy";
 import {
   onBlindMeetingCheckIn,
   onBlindMeetingCheckOut,
@@ -66,9 +62,7 @@ import {
   ApplicationDoc,
   BLIND_MEETING_GROUP_CHAT_WELCOME,
   MeetingDoc,
-  addSafetyFlag,
   appendSystemMessage,
-  applyRestriction,
   blindMeetingCampusLifeZones,
   buildPublicProfile,
   createOpsReview,
@@ -89,11 +83,11 @@ import {
   loadParticipants,
   loadPolicy,
   deletePublicProfilesOfCancelledMeeting,
-  loadRecentNoShowCount,
   loadSafetyFlags,
   pairKey,
   recordMetUsers,
-  recordNoShow,
+  recordReporterProtection,
+  releasePartiesOfEndedMeeting,
   reopenApplicationIfBoundTo,
   setApplication,
   setGroupChatWritable,
@@ -1079,6 +1073,17 @@ export async function confirmAttendance(params: {
   phase: "24h" | "3h";
   attending: boolean;
 }): Promise<void> {
+  // D-G (owner decision 2026-12-22): absence is never self-declared. "I
+  // cannot come" used to enter the cancellation path; it is refused with the
+  // one exit refusal before anything is written (exitPolicy.ts).
+  if (!params.attending) {
+    logger.info("blindMeeting exit request refused", {
+      meetingId: params.meetingId,
+      kind: "declared_absence",
+    });
+    await refuseMeetingExit({ meetingId: params.meetingId, userId: params.userId });
+  }
+
   const meeting = await loadMeeting(params.meetingId);
   if (!meeting.participantIds.includes(params.userId)) {
     throw new HttpsError("permission-denied", "참가 중인 미팅이 아니에요.");
@@ -1091,61 +1096,38 @@ export async function confirmAttendance(params: {
 
   await updateParticipant(params.meetingId, params.userId, {
     extra: {
-      [field]: params.attending ? "attending" : "unable",
+      [field]: "attending",
       [`${field}RespondedAt`]: FieldValue.serverTimestamp(),
     },
   });
-
-  if (!params.attending) {
-    await requestCancellation({
-      meetingId: params.meetingId,
-      userId: params.userId,
-      reason: `attendance_${params.phase}_unable`,
-      emergency: false,
-    });
-  }
 }
 
 // -----------------------------------------------------------------------------
 // 취소 / 대체 충원
 // -----------------------------------------------------------------------------
 
+/**
+ * A participant's cancellation request for a meeting.
+ *
+ * D-G (owner decision 2026-12-22): refused, always. A seat exists only in a
+ * meeting whose chat room is open (the room is created with the meeting), and
+ * after that a participant cannot cancel, leave or declare absence. This used
+ * to mark the seat `cancel_requested` and enter the legacy replacement-OFFER
+ * flow (handleVacancy), which no client can complete (AUD-02). `reason` and
+ * `emergency` are accepted for the old request shape and ignored: an emergency
+ * goes through the safety report / support paths, not through an exit.
+ */
 export async function requestCancellation(params: {
   meetingId: string;
   userId: string;
   reason: string | null;
   emergency: boolean;
 }): Promise<void> {
-  const meeting = await loadMeeting(params.meetingId);
-  if (!meeting.participantIds.includes(params.userId)) {
-    throw new HttpsError("permission-denied", "참가 중인 미팅이 아니에요.");
-  }
-
-  await updateParticipant(params.meetingId, params.userId, {
-    status: "cancel_requested",
-    extra: {
-      cancelRequestedAt: FieldValue.serverTimestamp(),
-      cancelReason: params.reason,
-      emergencyReviewRequested: params.emergency,
-    },
-  });
-
-  const policy = await loadPolicy();
-  // 시간 미확정 구간에서는 '긴급 취소'로 취급하지 않는다.
-  const untilMeetingMs =
-    meeting.scheduledStartAtMs == null
-      ? null
-      : meeting.scheduledStartAtMs - Date.now();
-  const urgent =
-    untilMeetingMs != null && untilMeetingMs < policy.lateCancellationBeforeMs;
-
-  await handleVacancy({
+  logger.info("blindMeeting exit request refused", {
     meetingId: params.meetingId,
-    vacantUserId: params.userId,
-    urgent,
-    emergency: params.emergency,
-    reason: params.reason,
+    kind: "cancellation_request",
   });
+  await refuseMeetingExit({ meetingId: params.meetingId, userId: params.userId });
 }
 
 /**
@@ -1153,6 +1135,13 @@ export async function requestCancellation(params: {
  *
  * 임의 대타는 허용되지 않으며, 모든 대체 후보는 학교 인증과
  * hard constraint 검증을 통과해야 한다. 긴급 상황에서도 완화하지 않는다.
+ *
+ * D-G / AUD-02 (2026-12-22): this legacy replacement-OFFER flow is not
+ * reachable from a user request any more — the participant's cancellation
+ * request and declared absence are refused (exitPolicy.ts), the candidate's
+ * offer response is no longer an action of the dispatcher, and the attendance
+ * tick no longer calls it for a member who did not answer a reminder. The only
+ * caller left is the operator action `triggerBlindMeetingReplacement` (ops.ts).
  */
 export async function handleVacancy(params: {
   meetingId: string;
@@ -1352,11 +1341,14 @@ export async function respondReplacementOffer(params: {
 
     // 활성 단계에서만 대체 합류를 허용한다. 취소·완료·보관된 미팅의
     // 참가자 명단은 교체하지 않는다 (알 수 없는 상태 포함 fail-closed).
+    // T04 (2026-12-23): a document still in the removed pre-confirmation
+    // status (`awaiting_acceptance`, or an older value the parser reads as it)
+    // is not joinable. Nothing confirms such a meeting any more, so a
+    // joiner's application would stay bound to it for ever.
     const meetingServerStatus = String(
       meetingData.serverStatus ?? meetingData.status ?? ""
     );
     const replacementOpenStatuses = new Set([
-      "awaiting_acceptance",
       "confirmed",
       "chat_open",
       "schedule_confirmed",
@@ -1641,14 +1633,6 @@ export async function respondReplacementOffer(params: {
     emergency: false,
   });
 
-  // LEGACY_COMPATIBILITY_ONLY: 수락 대기(legacy) 미팅에 대체 참가자가 합류해
-  // 여섯 좌석이 모두 찼으면 새 계약(매칭 = 확정)대로 바로 확정하고 채팅방을
-  // 연다. 신규 미팅은 confirmed 로 태어나므로 이 분기를 타지 않는다.
-  const afterJoin = await loadMeeting(meetingId);
-  if (afterJoin.status === "awaiting_acceptance") {
-    await confirmLegacyAwaitingAcceptanceMeeting(meetingId);
-  }
-
   return result;
 }
 
@@ -1842,27 +1826,21 @@ export async function settleCancellation(params: {
     });
   }
 
-  if (decision.appliesRestriction) {
-    await recordNoShow(params.userId, params.meetingId);
-    const count = await loadRecentNoShowCount(
-      params.userId,
-      policy.noShowLookbackMs
-    );
-    const sanction = resolveNoShowSanction(policy, count);
-    await applyRestriction({
-      userId: params.userId,
-      days: sanction.restrictedDays,
-      reason: "no_show",
-      requiresOpsReview: sanction.requiresOpsReview,
-    });
-  }
+  // D-G (owner decision 2026-12-22): a seat closed without a stamp is an
+  // INPUT of the no-show procedure, not a finding. No restriction, no
+  // no-show record that a sanction is computed from, no heart movement — this
+  // used to write blindMeetingStats/{uid}/noShows and an automatic
+  // restriction (policy.resolveNoShowSanction). A sanction is an operator's
+  // decision (ops `setBlindMeetingRestriction`).
+  //
   // RES-08: counted exactly once per (meeting, participant) — see
   // claimSettlementStats. This was an unconditional increment, so a second
-  // call for the same seat counted the no-show / cancellation twice.
+  // call for the same seat counted the no-show / cancellation twice. The
+  // counter is an operational statistic; nothing reads it for a decision.
   await claimSettlementStats({
     meetingId: params.meetingId,
     userId: params.userId,
-    counter: decision.appliesRestriction ? "noShowCount" : "earlyCancellationCount",
+    counter: params.isNoShowWithoutContact ? "noShowCount" : "earlyCancellationCount",
   });
 }
 
@@ -2242,11 +2220,26 @@ async function maybeCompleteMeeting(meetingId: string): Promise<void> {
   const attended = participants.filter((p) => p.checkedIn);
   if (attended.length === 0) return;
   if (attended.some((p) => !p.checkedOut)) return;
+  await completeMeeting(meetingId, attended);
+}
 
+/**
+ * Moves a started meeting to `completed` and closes the seats and
+ * applications of the members who attended. Shared by the normal end (every
+ * attendee stamped out) and by the closure at the check-out deadline
+ * (noShowClosure.ts). False when the meeting did not move (already completed,
+ * or not in progress).
+ */
+export async function completeMeeting(
+  meetingId: string,
+  attended: ReadonlyArray<{ userId: string }>,
+  extra: Record<string, unknown> = {}
+): Promise<boolean> {
   const moved = await transitionMeetingStatus(meetingId, "completed", {
     completedAt: FieldValue.serverTimestamp(),
+    ...extra,
   });
-  if (!moved) return;
+  if (!moved) return false;
 
   // 미팅 전체가 종료됐으면 남아 있는 아이스브레이킹 알림도 모두 정리한다.
   await stopBlindMeetingSessionPrompts({
@@ -2265,6 +2258,10 @@ async function maybeCompleteMeeting(meetingId: string): Promise<void> {
       open: false,
     });
   }
+
+  // D-H (AUD-03): the meeting is over; no friend party stays matched to it.
+  await releasePartiesOfEndedMeeting(meetingId, "meeting_completed");
+  return true;
 }
 
 export async function submitFeedback(params: {
@@ -2298,15 +2295,18 @@ export async function submitFeedback(params: {
     );
 
   if (params.safetyConcernReported) {
-    // 심각한 신고가 있으면 후속 선택과 1:1 채팅 생성을 막는다.
-    for (const otherId of meeting.participantIds) {
-      if (otherId === params.userId) continue;
-      await addSafetyFlag({
-        meetingId: params.meetingId,
-        reporterId: params.userId,
-        reportedId: otherId,
-      });
-    }
+    // D-I (AUD-10): the report is about the incident. It is accepted, the
+    // reporter is protected at once (no follow-up choice, mutual match or
+    // 1:1 room with any other participant; no re-match), and an operator
+    // review is opened. It is NOT a finding about the other five: nobody is
+    // restricted, sanctioned or left out of the follow-up by the report
+    // alone (this used to put all five on `restrictedUserIds`). A finding is
+    // the operator's per-person decision (ops `setBlindMeetingRestriction`).
+    await recordReporterProtection({
+      meetingId: params.meetingId,
+      reporterId: params.userId,
+      otherIds: meeting.participantIds,
+    });
     await createOpsReview({
       meetingId: params.meetingId,
       userId: params.userId,

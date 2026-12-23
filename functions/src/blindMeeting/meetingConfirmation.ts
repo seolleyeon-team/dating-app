@@ -8,8 +8,7 @@
  * (만남 이력 recentlyMet 은 매칭이 아니라 실제 도착 안전도장 시점에
  * orchestrator.markSafetyStamp 가 기록한다 — 여기서는 쓰지 않는다.)
  * 트랜잭션 직후 실패했더라도 스케줄러(groupChatRepair)가
- * repairConfirmedMeetingGroupChat 으로 복구한다. legacy 수락 대기 미팅
- * 확정(legacyAcceptance.ts)도 같은 경로로 채팅방을 연다.
+ * repairConfirmedMeetingGroupChat 으로 복구한다.
  *
  * 복구 정책 (groupChatRepair):
  *  - 3남+3녀 재검증은 확정 시점 스냅샷(미팅 participantGenders → 참가자 gender

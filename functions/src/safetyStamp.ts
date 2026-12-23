@@ -26,7 +26,8 @@ import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 import * as logger from "firebase-functions/logger";
 
-import { isRestrictedAccountData, requireActiveAccount } from "./accountStatePolicy";
+import { isRestrictedAccountData } from "./accountStatePolicy";
+import { requireParticipationAccount } from "./participationGate";
 import { withAppCheck } from "./appCheckPolicy";
 import {
   blindSeatRefs,
@@ -349,7 +350,8 @@ export const submitSafetyStamp = onCall(
       throw new HttpsError("unauthenticated", "로그인이 필요해요.");
     }
     // NEW-24: state is read from Firestore on every call, never from the token.
-    await requireActiveAccount(db(), uid);
+    // OWNER-Q-07: a verified school mailbox is part of that state.
+    await requireParticipationAccount(db(), request.auth);
 
     const data = isRecord(request.data) ? request.data : {};
     const roomId = asTrimmed(data.roomId);
@@ -808,7 +810,8 @@ export const submitSafetyStampFollowUp = onCall(
       throw new HttpsError("unauthenticated", "로그인이 필요해요.");
     }
     // NEW-24: state is read from Firestore on every call, never from the token.
-    await requireActiveAccount(db(), uid);
+    // OWNER-Q-07: a verified school mailbox is part of that state.
+    await requireParticipationAccount(db(), request.auth);
 
     const data = isRecord(request.data) ? request.data : {};
     const roomId = asTrimmed(data.roomId);

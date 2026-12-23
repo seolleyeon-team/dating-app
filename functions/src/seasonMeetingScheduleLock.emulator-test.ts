@@ -26,7 +26,10 @@ type Runner = { run: (request: unknown) => Promise<unknown> };
 const noShowFn = createSeasonMeetingReportNoShowFunction(db, async (auth) => ({ userId: auth?.uid ?? "" })) as unknown as Runner;
 const trigger = createSeasonScheduleLockTrigger(db) as unknown as Runner;
 let seq = 0;
-const fresh = (p: string) => `${p}${Date.now().toString(36)}${++seq}`;
+// The file tag keeps these ids apart from the ones of seasonMeetingSecurity.emulator-test,
+// which runs in the same emulator session as a separate process with the same
+// counter: two seeds in the same millisecond used to produce the same documents.
+const fresh = (p: string) => `${p}lk${Date.now().toString(36)}${++seq}`;
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const DAY_MS = 24 * HOUR;
@@ -345,7 +348,7 @@ test("R7 concurrent schedule changes converge on the promise's final state", asy
   assert.equal((bLock?.pending as Record<string, unknown>).proposedStartAtMs, next);
 });
 
-test("R8 [end to end] no-show and cancel during a re-request are judged against the active schedule", async () => {
+test("R8 [end to end] a no-show during a re-request is judged against the active schedule; a cancel request is refused", async () => {
   const cancelFn = createSeasonMeetingCancelFunction(db, async (auth) => ({ userId: auth?.uid ?? "" })) as unknown as Runner;
   const start = Date.now() + 2 * MIN;
   const s = await confirmedSeed(start);
@@ -373,16 +376,23 @@ test("R8 [end to end] no-show and cancel during a re-request are judged against 
     await db.collection("meetingGroups").doc(teamId).set({ leaderUid: leader, memberUids: members });
   }
   await db.collection("eventThreeVsThreeMatches").doc(c.matchId).update({ leftTeamId: "tl" + c.matchId, rightTeamId: "tr" + c.matchId });
-  await cancelFn.run({ data: { meetingId: c.matchId }, auth: { uid: c.left[0], token: {} }, rawRequest: {} });
+  // CHANGED (AUD-02, owner decision 2026-12-22): this used to assert the
+  // cancel window ("day_of_meetup") of a whole-meeting cancellation. After the
+  // room is open the cancel request is refused; the active schedule stays.
+  await assert.rejects(
+    cancelFn.run({ data: { meetingId: c.matchId }, auth: { uid: c.left[0], token: {} }, rawRequest: {} }),
+    (error: Error & { code?: string }) => error.code === "failed-precondition" && error.message === "meeting_room_open_exit_forbidden",
+  );
   const audit = await db.collection("seasonMeetingCancelAudit").where("meetingId", "==", c.matchId).get();
-  assert.equal(audit.size, 1);
-  assert.equal(audit.docs[0].get("window"), "day_of_meetup");
+  assert.equal(audit.size, 0);
+  assert.equal((await lockOf(c.matchId))?.meetupStartAtMs, cStart, "the active schedule is untouched by the refused request");
+  assert.equal((await db.collection("eventThreeVsThreeMatches").doc(c.matchId).get()).get("seasonPhase"), "matched");
 });
 
 // ---------------------------------------------------------------------------
 // FND-ZONE-7 — an outright cancel of the confirmed promise on the day.
 // ---------------------------------------------------------------------------
-test("Z1 [end to end] cancelling the confirmed promise on the day does not release the schedule: no-show and the cancel window still use it", async () => {
+test("Z1 [end to end] cancelling the confirmed promise on the day does not release the schedule: no-show still uses it, a meeting cancel is refused", async () => {
   const s = await confirmedSeed(Date.now() + 3 * HOUR);
   const shifted = Date.now() - 20 * MIN;
   await promiseRef(s).set({ dateTime: Timestamp.fromMillis(shifted) }, { merge: true });
@@ -414,9 +424,16 @@ test("Z1 [end to end] cancelling the confirmed promise on the day does not relea
   }
   await db.collection("eventThreeVsThreeMatches").doc(c.matchId).update({ leftTeamId: "tl" + c.matchId, rightTeamId: "tr" + c.matchId });
   const cancelFn = createSeasonMeetingCancelFunction(db, async (auth) => ({ userId: auth?.uid ?? "" })) as unknown as Runner;
-  await cancelFn.run({ data: { meetingId: c.matchId }, auth: { uid: c.left[0], token: {} }, rawRequest: {} });
+  // CHANGED (AUD-02): was the cancel window of a whole-meeting cancellation
+  // ("day_of_meetup", not "after_match_before_schedule"). The request is
+  // refused now; what this test still pins is that the schedule stays in force.
+  await assert.rejects(
+    cancelFn.run({ data: { meetingId: c.matchId }, auth: { uid: c.left[0], token: {} }, rawRequest: {} }),
+    (error: Error & { code?: string }) => error.code === "failed-precondition" && error.message === "meeting_room_open_exit_forbidden",
+  );
   const audit = await db.collection("seasonMeetingCancelAudit").where("meetingId", "==", c.matchId).get();
-  assert.equal(audit.docs[0].get("window"), "day_of_meetup", "not after_match_before_schedule");
+  assert.equal(audit.size, 0);
+  assert.equal((await lockOf(c.matchId))?.meetupStartAtMs, cStart, "the cancelled promise did not release the schedule");
 });
 
 test("Z2 after a cancelled promise a NEW promise replaces the schedule only when it is confirmed", async () => {

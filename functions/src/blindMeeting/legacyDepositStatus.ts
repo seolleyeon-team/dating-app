@@ -14,7 +14,13 @@
  * 이 파일은 그 값을 canonical(비보증금) 상태로 읽어 들이는 **유일한** 자리다.
  * 여기 밖의 business code 는 legacy 상태 문자열을 알지 못하며, 결제 화면이나
  * payment intent 로 이어지는 경로는 존재하지 않는다 (LEGACY_STATE_NORMALIZATION
- * 만 허용). 실제 문서 복구는 legacyDepositNormalizer.ts 가 fail-closed 로 한다.
+ * 만 허용).
+ *
+ * T04 (2026-12-23): the code that repaired such documents
+ * (legacyDepositNormalizer.ts, legacyAcceptance.ts) is removed — production
+ * holds no document in a legacy status. What stays is this read-time
+ * normalisation: a legacy document is still parsed, into a status that no
+ * live code path confirms, joins or opens a room for (fail closed).
  */
 
 /** legacy 미팅 상태 (서버 표기 / 앱 표기) */
@@ -32,55 +38,6 @@ export const LEGACY_PARTICIPANT_STATUS_DEPOSIT_PENDING_APP = "depositPending";
  */
 export const LEGACY_DEPOSIT_LEDGER_COLLECTION = "blindMeetingDeposits";
 
-/**
- * 과거 문서에 남아 있을 수 있는 deposit/refund 필드. 신규 코드는 이 필드를
- * 요구하지 않고 그대로 무시한다 (삭제하지 않는다).
- */
-export const LEGACY_DEPOSIT_FIELDS: readonly string[] = [
-  "depositStatus",
-  "serverDepositStatus",
-  "depositAmount",
-  "depositPaidAt",
-  "depositIntentId",
-  "depositsOpenedAt",
-  "depositDeadline",
-  "refundStatus",
-  "refundAmount",
-  "refundedAmount",
-  "refundOutcome",
-  "refundIdempotencyKey",
-  "paymentProvider",
-];
-
-/**
- * Fields that prove money was taken or returned under the removed deposit
- * model. A status, an amount due or a deadline alone does not.
- */
-const LEGACY_DEPOSIT_EVIDENCE_FIELDS: readonly string[] = [
-  "depositPaidAt",
-  "depositIntentId",
-  "refundStatus",
-  "refundAmount",
-  "refundedAmount",
-  "refundOutcome",
-  "refundIdempotencyKey",
-  "paymentProvider",
-];
-
-/**
- * Whether a legacy meeting or seat document carries evidence of a payment or
- * of money returned. Read-only: used by legacyAcceptanceClosure.ts to leave
- * such a meeting for a ledger decision instead of closing it.
- */
-export function carriesLegacyPaymentEvidence(raw: unknown): boolean {
-  if (raw == null || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const record = raw as Record<string, unknown>;
-  return LEGACY_DEPOSIT_EVIDENCE_FIELDS.some((field) => {
-    const value = record[field];
-    return value != null && value !== "" && value !== 0;
-  });
-}
-
 export function isLegacyAwaitingDepositsStatus(raw: unknown): boolean {
   return (
     raw === LEGACY_MEETING_STATUS_AWAITING_DEPOSITS ||
@@ -90,10 +47,9 @@ export function isLegacyAwaitingDepositsStatus(raw: unknown): boolean {
 
 /**
  * legacy `awaiting_deposits` 는 "매칭은 끝났지만 아직 확정되지 않은" 미팅이다.
- * 파서는 이를 LEGACY_COMPATIBILITY_ONLY 상태인 `awaiting_acceptance` 로 읽어
- * FSM(awaiting_acceptance → confirmed)을 통과시킬 수 있게 한다. 이 값은 읽기
- * 전용 표현이며, legacyDepositNormalizer 는 이 값을 문서에 쓰지 않는다
- * (온전한 match → confirmed, 아니면 repair).
+ * 파서는 이를 LEGACY_COMPATIBILITY_ONLY 상태인 `awaiting_acceptance` 로 읽는다.
+ * 이 값은 읽기 전용 표현이며 문서에 쓰이지 않는다. 그 상태의 미팅을 확정하는
+ * 경로는 없다 (T04, 2026-12-23).
  */
 export function normalizeLegacyMeetingStatus(raw: string): string {
   return isLegacyAwaitingDepositsStatus(raw) ? "awaiting_acceptance" : raw;

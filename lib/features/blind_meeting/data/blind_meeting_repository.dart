@@ -36,7 +36,6 @@ class BlindMeetingCollections {
   static const String participants = 'participants';
   static const String publicProfiles = 'publicProfiles';
   static const String followUpChoices = 'followUpChoices';
-  static const String replacementOffers = 'blindMeetingReplacementOffers';
   static const String feedback = 'feedback';
 }
 
@@ -665,11 +664,15 @@ class BlindMeetingRepository {
   }
 
   // ---------------------------------------------------------------------------
-  // 일정 / 참석 / 대체
+  // 일정 / 참석
   //
   // 매칭 후 참가 수락/거절 callable 은 없다 (2026-09-03). 매칭이 commit 되면
   // 미팅은 곧바로 confirmed 이고 서버가 같은 트랜잭션에서 6인 채팅방을 만든다.
-  // 매칭 뒤 참여가 어려우면 requestCancellation(참가 취소 요청)만 존재한다.
+  //
+  // MEET-A-C1: once matched (= the room is open) there is no way out of the
+  // meeting from the app — no cancellation request, no leave, no "cannot
+  // attend", no replacement offer. The server refuses all of them with
+  // CANNOT_CANCEL_ALREADY_MATCHED; this repository has no method for them.
   // ---------------------------------------------------------------------------
 
   Future<void> voteSchedule({
@@ -684,25 +687,16 @@ class BlindMeetingRepository {
     });
   }
 
+  /// Confirms that the caller will attend. Declaring absence is not a
+  /// client action any more (MEET-A-C1), so there is no `attending` flag.
   Future<void> confirmAttendance({
     required String meetingId,
     required String phase,
-    required bool attending,
   }) async {
     await _call('confirmBlindMeetingAttendance', {
       'meetingId': meetingId,
       'phase': phase,
-      'attending': attending,
-    });
-  }
-
-  Future<void> respondReplacementOffer({
-    required String offerId,
-    required bool accept,
-  }) async {
-    await _call('respondBlindMeetingReplacementOffer', {
-      'offerId': offerId,
-      'accept': accept,
+      'attending': true,
     });
   }
 
@@ -713,18 +707,6 @@ class BlindMeetingRepository {
     await _call('voteBlindMeetingFivePersonException', {
       'meetingId': meetingId,
       'agree': agree,
-    });
-  }
-
-  Future<void> requestCancellation({
-    required String meetingId,
-    String? reason,
-    bool emergency = false,
-  }) async {
-    await _call('requestBlindMeetingCancellation', {
-      'meetingId': meetingId,
-      if (reason != null) 'reason': reason,
-      'emergency': emergency,
     });
   }
 

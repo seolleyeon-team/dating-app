@@ -565,8 +565,8 @@ class AuthProvider with ChangeNotifier {
             AdultVerificationService.isTemporarilyDisabled,
       );
       // One-time-snapshot architecture: bootstrap never touches Kakao
-      // friends. Pair-based recommendationExclusions are server-maintained
-      // and applied at serving time only.
+      // friends. The pair-based friend exclusion is maintained and applied by
+      // the server only; the client reads none of it (MATCH-C1).
     } catch (e) {
       debugPrint(
         'Error checking auth status: ${PrivacyLogUtils.errorSummary(e)}',
@@ -844,7 +844,7 @@ class AuthProvider with ChangeNotifier {
       arguments: refusal != null
           ? AccountSanctionRouteArgs.refusedSignIn(refusal)
           : AccountSanctionRouteArgs.refusedWithoutDetails(
-              refusal: SignInRefusalMemory.held(DateTime.now()),
+              refusal: SignInRefusalMemory.held(),
             ),
     );
   }

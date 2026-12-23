@@ -32,7 +32,15 @@ import {
   RECOMMENDATION_CONFIG_DOC,
 } from "./campusLifeZoneActivation";
 import { readPersistedCampusLifeZones } from "./campusLifeZones";
+import {
+  debitTestHeartsInTransaction,
+  selectHeartWallet,
+  testHeartBalanceOf,
+  testHeartTransactionRef,
+  testPurchaseDesignationRef,
+} from "./iapTestPurchase";
 import { isSafePublicAvatarUrl } from "./publicMediaUrlPolicy";
+import { filterUidsVisibleToViewer } from "./recommendationFeedExclusion";
 import { kstDateKeyCompact } from "./shared/kstDate";
 
 export const ONE_TO_ONE_REFRESH_PRODUCT = "one_to_one_daily_refresh";
@@ -572,7 +580,14 @@ export async function loadCompletedRefreshReplay(
     remainingHearts,
     displayRankStart: ONE_TO_ONE_REFRESH_DISPLAY_RANK_START,
     displayRankEnd: ONE_TO_ONE_REFRESH_DISPLAY_RANK_END,
-    displayCandidateUids,
+    // OWNER-Q-06: the stored identity is from purchase time. An account that
+    // has been excluded (Kakao friend) or blocked since then is not handed
+    // back: the client cannot read an exclusion and so cannot drop it itself.
+    displayCandidateUids: await filterUidsVisibleToViewer(
+      firestore,
+      userId,
+      displayCandidateUids,
+    ),
   };
 }
 
@@ -706,18 +721,39 @@ export function createPurchaseRecommendationRefreshFunction(
           .doc(candidate.uid),
       ]);
 
+      // AUD-15: a designated developer / review account pays from its test
+      // balance when that covers the whole price (iapTestPurchase.ts). The
+      // charge then leaves heartBalance untouched and is recorded in the test
+      // spend ledger.
+      const designationRef = testPurchaseDesignationRef(firestore, user.userId);
+      let testWalletCharge: { testHeartBalance: number } | null = null;
+
       const result = await firestore.runTransaction(async (tx) => {
-        const [entSnap, userSnap, sourceSnap, configSnap, ...candidateSnaps] =
-          await tx.getAll(
-            entitlementRef,
-            viewerRef,
-            sourceRef,
-            configRef,
-            ...candidateCheckRefs,
-          );
+        testWalletCharge = null;
+        const [
+          entSnap,
+          userSnap,
+          sourceSnap,
+          configSnap,
+          designationSnap,
+          ...candidateSnaps
+        ] = await tx.getAll(
+          entitlementRef,
+          viewerRef,
+          sourceRef,
+          configRef,
+          designationRef,
+          ...candidateCheckRefs,
+        );
         if (!userSnap.exists) {
           throw new HttpsError("not-found", "user_missing");
         }
+        const wallet = selectHeartWallet({
+          uid: user.userId,
+          amount: ONE_TO_ONE_REFRESH_COST_HEARTS,
+          userSnap,
+          designationSnap,
+        });
         const currentRaw = userSnap.get("heartBalance");
         const currentBalance =
           typeof currentRaw === "number" &&
@@ -780,7 +816,9 @@ export function createPurchaseRecommendationRefreshFunction(
             expectedCount: ONE_TO_ONE_WINDOW_SIZE,
           }),
           eligibleCandidateCount: eligible.length,
-          heartBalance: currentBalance,
+          // The balance of the wallet that pays this charge.
+          heartBalance:
+            wallet === "test" ? testHeartBalanceOf(userSnap) : currentBalance,
         });
 
         switch (decision.kind) {
@@ -815,15 +853,43 @@ export function createPurchaseRecommendationRefreshFunction(
             break;
         }
 
-        tx.set(
-          viewerRef,
-          {
-            heartBalance: decision.balanceAfter,
-            heartBalanceUpdatedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
+        // The real balance after this purchase (unchanged by a test charge).
+        const realBalanceAfter =
+          wallet === "test" ? currentBalance : decision.balanceAfter;
+        if (wallet === "test") {
+          const testHeartBalance = debitTestHeartsInTransaction({
+            transaction: tx,
+            userRef: viewerRef,
+            userSnap,
+            amount: ONE_TO_ONE_REFRESH_COST_HEARTS,
+          });
+          tx.set(
+            testHeartTransactionRef(
+              firestore,
+              `recommendation_refresh:${user.userId}:${resolved.dateKey}`,
+            ),
+            {
+              uid: user.userId,
+              feature: "recommendation_refresh",
+              resourceId: resolved.dateKey,
+              amount: ONE_TO_ONE_REFRESH_COST_HEARTS,
+              wallet: "test",
+              testHeartBalanceAfter: testHeartBalance,
+              createdAt: FieldValue.serverTimestamp(),
+            },
+          );
+          testWalletCharge = { testHeartBalance };
+        } else {
+          tx.set(
+            viewerRef,
+            {
+              heartBalance: decision.balanceAfter,
+              heartBalanceUpdatedAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+        }
         // create: 동시 요청이 둘 다 여기 도달하면 한쪽 커밋이 실패하고,
         // 재시도 트랜잭션이 entitlement 를 읽어 already_purchased 로 끝난다.
         tx.create(entitlementRef, {
@@ -848,13 +914,14 @@ export function createPurchaseRecommendationRefreshFunction(
             ? sourceUpdateTime.toMillis()
             : null,
           status: "completed",
-          heartBalanceAfter: decision.balanceAfter,
+          heartBalanceAfter: realBalanceAfter,
+          ...(wallet === "test" ? { heartWallet: "test" } : {}),
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         });
         return {
           status: "purchased" as const,
-          remainingHearts: decision.balanceAfter,
+          remainingHearts: realBalanceAfter,
           displayCandidateUids: displayCandidates.map((c) => c.uid),
         };
       });
@@ -875,9 +942,25 @@ export function createPurchaseRecommendationRefreshFunction(
         algo: resolved.algo,
         costHearts: ONE_TO_ONE_REFRESH_COST_HEARTS,
         remainingHearts: result.remainingHearts,
+        ...(result.status === "purchased" && testWalletCharge !== null
+          ? {
+              heartWallet: "test",
+              testHeartBalance: (testWalletCharge as { testHeartBalance: number })
+                .testHeartBalance,
+            }
+          : {}),
         displayRankStart: ONE_TO_ONE_REFRESH_DISPLAY_RANK_START,
         displayRankEnd: ONE_TO_ONE_REFRESH_DISPLAY_RANK_END,
-        displayCandidateUids: result.displayCandidateUids,
+        // A fresh purchase was re-checked inside the transaction; a replayed
+        // one is filtered now (see loadCompletedRefreshReplay).
+        displayCandidateUids:
+          result.status === "already_purchased"
+            ? await filterUidsVisibleToViewer(
+                firestore,
+                user.userId,
+                result.displayCandidateUids,
+              )
+            : result.displayCandidateUids,
       };
     },
   );

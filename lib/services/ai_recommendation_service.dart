@@ -67,12 +67,19 @@ class RecommendationFeedResult {
     this.dateKey,
     this.source,
     this.privacyFingerprint,
+    this.servedCandidateUids,
   });
 
   final RecommendationFeedStatus status;
   final List<AiRecommendedProfile> profiles;
   final String? dateKey;
   final String? source;
+
+  /// `items[].uid` of the served source document this feed was built from
+  /// (see [servedCandidateUidsOf]). Only compared with the live document.
+  /// Null when the feed was not built from such a document (nothing to
+  /// follow).
+  final List<String>? servedCandidateUids;
 
   /// The viewer-side inputs this feed was filtered with (see
   /// [RecommendationPrivacyFingerprint]). Null when the load ended before it
@@ -109,24 +116,21 @@ class AiRecommendationService {
     return snap.docs.map((d) => d.id).toSet();
   }
 
-  /// Recommendation-only exclusions are separate from safety blocks because
-  /// Kakao friend and same-department privacy must not disable chat, push, or
-  /// other meeting flows. A read failure is allowed to propagate so the feed
-  /// fails closed.
-  Future<Set<String>> _fetchRecommendationExcludedUids(String uid) async {
-    final snapshots = await Future.wait([
-      _firestore
-          .collection('recommendationExclusions')
-          .doc(uid)
-          .collection('targets')
-          .get(const GetOptions(source: Source.server)),
-      _firestore
-          .collection('departmentRecommendationExclusions')
-          .doc(uid)
-          .collection('targets')
-          .get(const GetOptions(source: Source.server)),
-    ]);
-    return {for (final snapshot in snapshots) ..._activeExclusionIds(snapshot)};
+  /// Same-department avoidance, materialised by the server for this viewer.
+  /// Separate from safety blocks because a recommendation-only exclusion must
+  /// not disable chat, push, or other meeting flows. A read failure is
+  /// allowed to propagate so the feed fails closed.
+  ///
+  /// MATCH-C1: the Kakao-friend exclusion (`recommendationExclusions`) is NOT
+  /// read here or anywhere in the client — Rules refuse every client read of
+  /// it. The server removes those pairs from the feed documents themselves.
+  Future<Set<String>> _fetchDepartmentExcludedUids(String uid) async {
+    final snapshot = await _firestore
+        .collection('departmentRecommendationExclusions')
+        .doc(uid)
+        .collection('targets')
+        .get(const GetOptions(source: Source.server));
+    return _activeExclusionIds(snapshot);
   }
 
   static Set<String> _activeExclusionIds(
@@ -162,6 +166,11 @@ class AiRecommendationService {
       'campusLifeZones': zones,
       'department': _departmentOf(viewerProfile),
       'avoidSameDepartment': _avoidSameDepartmentEnabled(viewerProfile),
+      // MATCH-C1: the avoidance switch is written by the server
+      // (`setKakaoFriendAvoidanceEnabled`); when it flips, the feed is read
+      // again. It is a preference of the viewer, not a friend.
+      'kakaoFriendAvoidanceEnabled':
+          viewerProfile?['kakaoFriendAvoidanceEnabled'] == true,
       'privacySettings': viewerProfile?['privacySettings'],
     });
   }
@@ -169,7 +178,7 @@ class AiRecommendationService {
   /// Keeps already-rendered cards from surviving an ON/OFF change made in a
   /// different tab or on the other member's device.
   ///
-  /// Emits the current [RecommendationPrivacyFingerprint] once the three
+  /// Emits the current [RecommendationPrivacyFingerprint] once the two
   /// sources have loaded, and again only when it changes. A snapshot of the
   /// viewer document that touches no recommendation input emits nothing.
   Stream<String> watchRecommendationPrivacyChanges(String uid) {
@@ -179,12 +188,6 @@ class AiRecommendationService {
           .doc(uid)
           .snapshots()
           .map((snapshot) => viewerRecommendationInputs(snapshot.data())),
-      pairExclusions: _firestore
-          .collection('recommendationExclusions')
-          .doc(uid)
-          .collection('targets')
-          .snapshots()
-          .map(_activeExclusionIds),
       departmentExclusions: _firestore
           .collection('departmentRecommendationExclusions')
           .doc(uid)
@@ -192,6 +195,30 @@ class AiRecommendationService {
           .snapshots()
           .map(_activeExclusionIds),
     );
+  }
+
+  /// MATCH-C1: follows the served source document the feed was built from.
+  /// Emits its candidate uids ([servedCandidateUidsOf]) on every snapshot;
+  /// the screen re-reads the feed from the server when they are no longer
+  /// the ones it rendered (a pair the server has just excluded disappears
+  /// from this document).
+  Stream<List<String>> watchServedCandidateUids({
+    required String uid,
+    required String dateKey,
+    required String source,
+  }) {
+    return _firestore
+        .collection('modelRecs')
+        .doc(uid)
+        .collection('daily')
+        .doc(dateKey)
+        .collection('sources')
+        .doc(source)
+        .snapshots()
+        // Only what the server confirmed: a cached copy is never compared
+        // with (or preferred to) the feed that was just read from the server.
+        .where((snapshot) => !snapshot.metadata.isFromCache)
+        .map((snapshot) => servedCandidateUidsOf(snapshot.data()));
   }
 
   /// Watches only the small set of cards currently rendered. An account that
@@ -390,9 +417,9 @@ class AiRecommendationService {
           .get(const GetOptions(source: Source.server));
       final userProfile = publicSnapshot.data();
       if (userProfile == null) continue; // 삭제/탈퇴된 유저 패스
-      // Kakao friend privacy is pair-based: the recommendationExclusions
-      // union in blockedUids is the only Kakao gate (no whole-user
-      // pending flag on either side).
+      // Kakao friend privacy is pair-based and applied by the server to the
+      // served document (MATCH-C1); the client holds no Kakao gate and no
+      // whole-user pending flag on either side.
       final schemaVersion =
           (userProfile['schemaVersion'] as num?)?.toInt() ?? 1;
       final isDisplayable = schemaVersion >= 2
@@ -582,7 +609,7 @@ class AiRecommendationService {
         );
       }
 
-      final excludedUids = await _fetchRecommendationExcludedUids(uid);
+      final excludedUids = await _fetchDepartmentExcludedUids(uid);
       final blockedUids = <String>{
         ...await _fetchBlockedUids(uid),
         ...excludedUids,
@@ -625,6 +652,7 @@ class AiRecommendationService {
           dateKey: dateKey,
           source: algoUsed,
           privacyFingerprint: privacyFingerprint,
+          servedCandidateUids: servedCandidateUidsOf(data),
         );
       }
       await _emptyFeedBecauseNoModelRecs('mystery_feed_no_modelRecs');

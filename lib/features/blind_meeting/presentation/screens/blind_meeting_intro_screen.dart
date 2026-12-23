@@ -20,6 +20,7 @@ import '../../../onboarding/onboarding_route_args.dart';
 import '../../../shop/services/heart_economy.dart';
 import '../../../shop/widgets/heart_spend_confirmation.dart';
 import '../blind_meeting_route_args.dart';
+import '../blind_meeting_stable_refusal.dart';
 import '../theme/blind_meeting_palette.dart';
 import '../widgets/blind_meeting_common.dart';
 import '../widgets/blind_meeting_lifestyle_required_dialog.dart';
@@ -243,8 +244,13 @@ class _BlindMeetingIntroScreenState extends State<BlindMeetingIntroScreen> {
       if (mounted) await _load();
     } on FirebaseFunctionsException catch (error) {
       if (!mounted) return;
+      // MEET-A-C3 / RIGHTS-C6: a stable refusal is raised before any heart
+      // is deducted and has its own message.
+      final refusal = meetingStableRefusalOf(error);
       setState(() {
-        _error = error.code == 'resource-exhausted'
+        _error = refusal != null
+            ? meetingStableRefusalMessage(refusal)
+            : error.code == 'resource-exhausted'
             ? '하트가 부족해요. ${HeartFeatureCosts.label(HeartFeatureCosts.blindMeeting)}가 필요해요.'
             : (error.message ?? '미팅 DNA 작성을 시작하지 못했어요.');
       });

@@ -35,6 +35,9 @@ class _Env implements AccountSanctionEnvironment {
   final List<AccountStateRefreshOutcome> refreshAnswers = [
     const AccountStateRefreshOutcome.unknown(),
   ];
+
+  /// When set, the next ask waits for it (an answer that is on its way).
+  Completer<AccountStateRefreshOutcome>? pending;
   int refreshCalls = 0;
   int reads = 0;
   int signOuts = 0;
@@ -58,6 +61,11 @@ class _Env implements AccountSanctionEnvironment {
         ? refreshCalls
         : refreshAnswers.length - 1;
     refreshCalls += 1;
+    final waiting = pending;
+    if (waiting != null) {
+      pending = null;
+      return waiting.future;
+    }
     return refreshAnswers[index];
   }
 
@@ -124,29 +132,54 @@ const Map<String, dynamic> _activeAccount = <String, dynamic>{
   'isActive': true,
 };
 
+/// One answer of `refreshMyAccountState`. `restriction` is the decision:
+/// in force for a suspended / banned state unless [inForce] says otherwise.
+/// [remaining] is the server's `remainingMs`; [endsAt] is display only and
+/// is deliberately independent of it in these tests.
 AccountStateRefreshOutcome _known({
   String state = 'suspended',
   String? actionType = 'temporary_suspension',
   DateTime? endsAt,
+  Duration? remaining,
   DateTime? serverNow,
   Map<String, Object?>? appeal,
   bool normalised = false,
-  bool storedStatusActive = false,
+  bool? storedStatusActive,
+  bool? inForce,
+  String? kind,
 }) {
   final restricted = state == 'suspended' || state == 'banned';
+  final held = inForce ?? restricted;
+  final shownEnd =
+      endsAt ??
+      (remaining == null ? null : (serverNow ?? _start).add(remaining));
   return AccountStateRefreshOutcome.known(
     AccountStateRefresh.fromCallable(<String, Object?>{
       'serverNow': (serverNow ?? _start).millisecondsSinceEpoch,
       'state': state,
       'normalised': normalised,
-      'storedStatusActive': storedStatusActive,
+      'storedStatusActive': storedStatusActive ?? !held,
       'sanction': restricted
           ? <String, Object?>{
               'actionType': actionType,
               'categoryCode': 'harassment',
-              'endsAtMs': endsAt?.millisecondsSinceEpoch,
+              'endsAtMs': shownEnd?.millisecondsSinceEpoch,
             }
           : null,
+      'restriction': <String, Object?>{
+        'inForce': held,
+        'kind':
+            kind ??
+            (!held
+                ? 'none'
+                : state == 'banned'
+                ? 'permanent_ban'
+                : remaining != null
+                ? 'timed_suspension'
+                : 'indefinite_suspension'),
+        'endsAtMs': shownEnd?.millisecondsSinceEpoch,
+        'remainingMs': remaining?.inMilliseconds,
+      },
       'appeal': appeal,
     })!,
   );
@@ -181,14 +214,19 @@ SanctionSignInRefusal _refusal({bool withTicket = true, DateTime? expiresAt}) {
 }
 
 class _Harness {
-  _Harness(this.tester);
+  _Harness(this.tester) {
+    // The feature's only time source: monotonic, moved by the test. The
+    // wall clock of the test machine plays no part.
+    sanctionMonotonicNow = () => mono;
+    addTearDown(resetSanctionMonotonicNow);
+  }
 
   final WidgetTester tester;
   final _Env env = _Env();
   final _Gateway gateway = _Gateway();
   final List<String> pushedRoutes = <String>[];
   final List<Uri> opened = <Uri>[];
-  DateTime clock = _start;
+  Duration mono = Duration.zero;
 
   Future<void> pump({
     SanctionSignInRefusal? refusal,
@@ -205,7 +243,6 @@ class _Harness {
               refusedWithoutDetails: refusedWithoutDetails,
               environment: env,
               appealGateway: gateway,
-              now: () => clock,
               openExternal: (uri) async => opened.add(uri),
             ),
           ),
@@ -230,16 +267,25 @@ class _Harness {
     }
   }
 
-  /// Moves the device clock and the test's fake timers together.
+  /// Moves the monotonic clock and the test's fake timers together, in
+  /// small steps so that a timer never sees the clock ahead of itself.
   Future<void> advance(Duration by) async {
-    clock = clock.add(by);
-    await tester.pump(by);
+    var step = by ~/ 600;
+    if (step < const Duration(seconds: 1)) step = const Duration(seconds: 1);
+    var left = by;
+    while (left > Duration.zero) {
+      final now = left < step ? left : step;
+      mono += now;
+      left -= now;
+      await tester.pump(now);
+    }
     await settle();
   }
 
-  /// A route transition (push / pop) to its end.
+  /// A route transition (push / pop) to its end, including the answer that
+  /// starts it.
   Future<void> transition() async {
-    await tester.pump();
+    await settle();
     await tester.pump(const Duration(milliseconds: 600));
     await settle();
   }
@@ -269,6 +315,9 @@ class _Harness {
 
 Finder _key(String key) => find.byKey(ValueKey(key));
 
+/// The wait between the end of the server's remaining time and the ask.
+const Duration _endAskDelay = Duration(seconds: 2);
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -276,11 +325,13 @@ void main() {
   });
 
   group('A1: the own account document is followed live', () {
-    testWidgets('a changed sanction is shown at once', (tester) async {
+    testWidgets('a changed sanction is shown at once, and the server is '
+        'asked about it', (tester) async {
       final h = _Harness(tester);
       h.env.account = _suspension();
       await h.pump();
       expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
+      expect(h.env.refreshCalls, 1);
 
       h.env.documents.add(<String, dynamic>{
         'status': 'banned',
@@ -296,22 +347,52 @@ void main() {
       );
       expect(_key('account-sanction-ends-at'), findsNothing);
       expect(_key('account-sanction-remaining'), findsNothing);
+      expect(h.env.refreshCalls, 2, reason: 'a changed document is a trigger');
       expect(h.pushedRoutes, isEmpty);
     });
 
-    testWidgets('a lifted sanction returns to the launch routing', (
+    // REPLACED (OWNER-Q-08 / T02). Before: "a lifted sanction returns to the
+    // launch routing" — a document snapshot alone unlocked the screen. Now a
+    // document that stops reading as a sanction only makes the screen ASK;
+    // the answer unlocks.
+    testWidgets('a document that stops reading as a sanction asks the server; '
+        'its "not in force" answer returns to the launch routing', (
       tester,
     ) async {
       final h = _Harness(tester);
-      h.env.account = _suspension();
+      h.env
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(days: 3))
+        ..refreshAnswers.add(_known(state: 'active'));
+      await h.pump();
+      expect(h.env.refreshCalls, 1);
+
+      h.env.documents.add(_activeAccount);
+      await h.transition();
+
+      expect(h.env.refreshCalls, 2);
+      expect(h.pushedRoutes, [RouteNames.splash]);
+      expect(find.byType(AccountSanctionScreen), findsNothing);
+      expect(find.text('route:${RouteNames.splash}'), findsOneWidget);
+    });
+
+    testWidgets('a document that stops reading as a sanction does NOT unlock '
+        'when the server cannot be asked', (tester) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(days: 3))
+        ..refreshAnswers.add(const AccountStateRefreshOutcome.unknown());
       await h.pump();
 
       h.env.documents.add(_activeAccount);
       await h.transition();
 
-      expect(h.pushedRoutes, [RouteNames.splash]);
-      expect(find.byType(AccountSanctionScreen), findsNothing);
-      expect(find.text('route:${RouteNames.splash}'), findsOneWidget);
+      expect(h.env.refreshCalls, 2);
+      expect(h.pushedRoutes, isEmpty, reason: 'only the server unlocks');
+      expect(find.byType(AccountSanctionScreen), findsOneWidget);
+      expect(_key('account-sanction-unconfirmed'), findsOneWidget);
+      expect(_key('account-sanction-recheck'), findsOneWidget);
     });
 
     testWidgets('a listener error leaves the notice and asks the server once', (
@@ -351,12 +432,69 @@ void main() {
     );
   });
 
-  group('A2: remaining time and the end of a timed suspension', () {
-    testWidgets('the remaining time counts down on a timer', (tester) async {
+  group('K1: the server decides, never the device clock', () {
+    testWidgets('until the first answer the screen shows "checking": neither '
+        'the app nor a lock decided from the stored end time', (tester) async {
       final h = _Harness(tester);
-      h.env.account = _suspension(
-        endsAt: _start.add(const Duration(hours: 2, minutes: 3, seconds: 30)),
-      );
+      final pending = Completer<AccountStateRefreshOutcome>();
+      h.env
+        // The stored end is long past on any device clock.
+        ..account = _suspension(endsAt: DateTime(2020, 1, 1))
+        ..pending = pending;
+      await h.pump();
+
+      expect(_key('account-sanction-checking'), findsOneWidget);
+      expect(_key('account-sanction-headline'), findsNothing);
+      expect(_key('account-sanction-remaining'), findsNothing);
+      expect(h.pushedRoutes, isEmpty, reason: 'not unlocked by the stored end');
+
+      pending.complete(_known(remaining: const Duration(minutes: 10)));
+      await h.settle();
+      expect(_key('account-sanction-checking'), findsNothing);
+      expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
+      expect(h.text('account-sanction-remaining'), '10분');
+      expect(h.pushedRoutes, isEmpty);
+    });
+
+    testWidgets('the device clock set far AHEAD (the end looks long past) '
+        'unlocks nothing: the server says "in force"', (tester) async {
+      final h = _Harness(tester);
+      final longPast = DateTime(2000, 1, 1);
+      h.env
+        ..account = _suspension(endsAt: longPast)
+        ..refreshAnswers[0] = _known(
+          endsAt: longPast,
+          remaining: const Duration(hours: 5),
+        );
+      await h.pump();
+
+      expect(h.pushedRoutes, isEmpty);
+      expect(find.byType(AccountSanctionScreen), findsOneWidget);
+      // The server's remaining time, not `end - device now`.
+      expect(h.text('account-sanction-remaining'), '5시간');
+    });
+
+    testWidgets('the device clock set far BEHIND (the end looks far away) '
+        'holds nothing: the server says "not in force"', (tester) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = _suspension(endsAt: DateTime(2100, 1, 1))
+        ..refreshAnswers[0] = _known(state: 'active');
+      await h.pump();
+      await h.transition();
+
+      expect(h.pushedRoutes, [RouteNames.splash]);
+      expect(find.byType(AccountSanctionScreen), findsNothing);
+    });
+
+    testWidgets('the remaining time is the server\'s number, drawn down on '
+        'the monotonic clock', (tester) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(
+          remaining: const Duration(hours: 2, minutes: 3, seconds: 30),
+        );
       await h.pump();
       expect(h.text('account-sanction-remaining'), '2시간 3분');
 
@@ -369,20 +507,15 @@ void main() {
       expect(h.env.refreshCalls, 1, reason: 'only the call made on open');
     });
 
-    testWidgets('reaching the end calls refreshMyAccountState once; an active '
-        'answer returns to the app', (tester) async {
+    testWidgets('when the server\'s remaining time has run out the server is '
+        'asked again; its "not in force" answer returns to the app', (
+      tester,
+    ) async {
       final h = _Harness(tester);
-      final endsAt = _start.add(const Duration(seconds: 150));
       h.env
-        ..account = _suspension(endsAt: endsAt)
-        ..refreshAnswers.add(
-          _known(
-            state: 'active',
-            serverNow: endsAt,
-            normalised: true,
-            storedStatusActive: true,
-          ),
-        );
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(seconds: 150))
+        ..refreshAnswers.add(_known(state: 'active', normalised: true));
       await h.pump();
       expect(h.text('account-sanction-remaining'), '2분');
       expect(h.env.refreshCalls, 1);
@@ -391,70 +524,152 @@ void main() {
       expect(h.env.refreshCalls, 1);
       expect(h.pushedRoutes, isEmpty);
 
+      // The time ran out: NOT unlocked, the server is asked.
       await h.advance(const Duration(seconds: 1));
+      expect(h.pushedRoutes, isEmpty);
+      expect(h.text('account-sanction-remaining'), contains('서버에서 확인'));
+      await h.advance(_endAskDelay);
       await h.transition();
       expect(h.env.refreshCalls, 2);
       expect(h.pushedRoutes, [RouteNames.splash]);
     });
 
-    testWidgets('a still-restricted answer at the end keeps the screen and is '
-        'never asked again (no polling)', (tester) async {
+    // REPLACED. Before: "unknown at the end: the ended document returns to
+    // the launch routing" — with the server unreachable the screen unlocked
+    // from `suspensionEndsAt` and the device clock.
+    testWidgets('remaining time ran out and the server cannot be asked: the '
+        'restriction stays, with a re-check', (tester) async {
       final h = _Harness(tester);
-      final endsAt = _start.add(const Duration(seconds: 90));
       h.env
-        ..account = _suspension(endsAt: endsAt)
-        ..refreshAnswers.add(_known(endsAt: endsAt, serverNow: endsAt));
-      await h.pump();
-
-      await h.advance(const Duration(seconds: 90));
-      expect(h.env.refreshCalls, 2);
-      expect(h.text('account-sanction-remaining'), '곧 종료돼요');
-
-      await h.advance(const Duration(minutes: 30));
-      await h.advance(const Duration(hours: 5));
-      expect(h.env.refreshCalls, 2);
-      expect(h.pushedRoutes, isEmpty);
-      expect(find.byType(AccountSanctionScreen), findsOneWidget);
-    });
-
-    testWidgets('an extended end time re-arms one more call for the new end', (
-      tester,
-    ) async {
-      final h = _Harness(tester);
-      final endsAt = _start.add(const Duration(seconds: 60));
-      final extended = endsAt.add(const Duration(minutes: 10));
-      h.env
-        ..account = _suspension(endsAt: endsAt)
-        ..refreshAnswers.add(_known(endsAt: extended, serverNow: endsAt));
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(seconds: 60))
+        ..refreshAnswers.add(const AccountStateRefreshOutcome.unknown());
       await h.pump();
 
       await h.advance(const Duration(seconds: 60));
+      await h.advance(_endAskDelay);
+      await h.transition();
+      expect(h.env.refreshCalls, 2);
+      expect(h.pushedRoutes, isEmpty, reason: 'a failed call never unlocks');
+      expect(find.byType(AccountSanctionScreen), findsOneWidget);
+      expect(_key('account-sanction-unconfirmed'), findsOneWidget);
+      expect(_key('account-sanction-remaining'), findsNothing);
+
+      // Never a poll: nothing more is asked by itself.
+      await h.advance(const Duration(hours: 5));
+      expect(h.env.refreshCalls, 2);
+      expect(h.pushedRoutes, isEmpty);
+
+      // The user asks again; the server now answers.
+      h.env.refreshAnswers.add(_known(state: 'active'));
+      await h.tap('account-sanction-recheck');
+      expect(h.env.refreshCalls, 3);
+      expect(h.pushedRoutes, [RouteNames.splash]);
+    });
+
+    testWidgets('a still-restricted answer keeps the screen and re-arms from '
+        'the NEW remaining time (no polling in between)', (tester) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(seconds: 60))
+        // An operator extended it.
+        ..refreshAnswers.add(_known(remaining: const Duration(minutes: 10)));
+      await h.pump();
+
+      await h.advance(const Duration(seconds: 60));
+      await h.advance(_endAskDelay);
       expect(h.env.refreshCalls, 2);
       expect(h.text('account-sanction-remaining'), '10분');
+      expect(h.pushedRoutes, isEmpty);
 
       await h.advance(const Duration(minutes: 9, seconds: 59));
       expect(h.env.refreshCalls, 2);
       await h.advance(const Duration(seconds: 1));
+      await h.advance(_endAskDelay);
       expect(h.env.refreshCalls, 3);
     });
 
-    testWidgets(
-      'the countdown follows the server clock, not the device clock',
-      (tester) async {
-        final h = _Harness(tester);
-        final endsAt = _start.add(const Duration(hours: 3));
-        h.env
-          ..account = _suspension(endsAt: endsAt)
-          // The device clock is one hour behind the server.
-          ..refreshAnswers[0] = _known(
-            endsAt: endsAt,
-            serverNow: _start.add(const Duration(hours: 1)),
-          );
-        await h.pump();
+    testWidgets('a failed call keeps what the server last decided', (
+      tester,
+    ) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(hours: 1))
+        ..refreshAnswers.add(const AccountStateRefreshOutcome.unknown());
+      await h.pump();
+      expect(h.text('account-sanction-remaining'), '1시간');
 
-        expect(h.text('account-sanction-remaining'), '2시간');
-      },
-    );
+      // Back from the background with no network.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await h.settle();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await h.settle();
+
+      expect(h.env.refreshCalls, 2);
+      expect(h.pushedRoutes, isEmpty);
+      expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
+      expect(_key('account-sanction-unconfirmed'), findsOneWidget);
+      expect(h.text('account-sanction-unconfirmed'), contains('마지막으로 확인된'));
+    });
+
+    testWidgets('an answer that arrives after the session ended changes '
+        'nothing', (tester) async {
+      final h = _Harness(tester);
+      final pending = Completer<AccountStateRefreshOutcome>();
+      h.env
+        ..account = _suspension()
+        ..pending = pending;
+      await h.pump();
+      h.env.session.add(false);
+      await h.settle();
+
+      pending.complete(_known(state: 'active'));
+      await h.transition();
+      expect(h.pushedRoutes, isEmpty, reason: 'a late answer does not unlock');
+      expect(_key('account-sanction-session-ended'), findsOneWidget);
+    });
+
+    testWidgets('"pending restore": still locked, with a re-check', (
+      tester,
+    ) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = _suspension(endsAt: DateTime(2020, 1, 1))
+        ..refreshAnswers[0] = _known(
+          state: 'active',
+          inForce: true,
+          kind: 'pending_restore',
+        )
+        ..refreshAnswers.add(_known(state: 'active'));
+      await h.pump();
+
+      expect(h.pushedRoutes, isEmpty);
+      expect(_key('account-sanction-pending-restore'), findsOneWidget);
+      expect(_key('account-sanction-remaining'), findsNothing);
+
+      await h.tap('account-sanction-recheck');
+      expect(h.env.refreshCalls, 2);
+      expect(h.pushedRoutes, [RouteNames.splash]);
+    });
+
+    testWidgets('in force without a sanction notice (deletion in progress, '
+        'no account): locked, never a way in', (tester) async {
+      final h = _Harness(tester);
+      h.env
+        ..account = null
+        ..refreshAnswers[0] = _known(
+          state: 'withdrawn',
+          inForce: true,
+          kind: 'deletion_pending',
+        );
+      await h.pump();
+
+      expect(h.pushedRoutes, isEmpty);
+      expect(find.text('지금은 이 계정을 이용할 수 없어요'), findsOneWidget);
+      expect(_key('account-sanction-leave'), findsOneWidget);
+    });
 
     testWidgets('app resume asks the server once more', (tester) async {
       final h = _Harness(tester);
@@ -474,7 +689,9 @@ void main() {
       tester,
     ) async {
       final h = _Harness(tester);
-      h.env.account = _suspension(actionType: 'indefinite_suspension');
+      h.env
+        ..account = _suspension(actionType: 'indefinite_suspension')
+        ..refreshAnswers[0] = _known(actionType: 'indefinite_suspension');
       await h.pump();
 
       expect(find.text('계정 이용이 정지되었어요'), findsOneWidget);
@@ -482,50 +699,52 @@ void main() {
       await h.advance(const Duration(days: 30));
       expect(h.env.refreshCalls, 1);
     });
+
+    test('no restriction decision in lib/ reads the wall clock', () {
+      // The feature, the launch gate and the two services that read the own
+      // account state.
+      final files = <File>[
+        ...Directory('lib/features/account_sanction')
+            .listSync(recursive: true)
+            .whereType<File>()
+            .where((file) => file.path.endsWith('.dart')),
+        File('lib/models/account_setup_state.dart'),
+        File('lib/services/account_setup_flow.dart'),
+      ];
+      for (final file in files) {
+        expect(
+          file.readAsStringSync(),
+          isNot(contains('DateTime.now')),
+          reason: '${file.path} must not read the device clock',
+        );
+      }
+      final userService = File(
+        'lib/services/user_service.dart',
+      ).readAsStringSync();
+      final start = userService.indexOf('Future<bool> isRejoinRestricted(');
+      final rejoin = userService.substring(
+        start,
+        userService.indexOf('Future<', start + 10),
+      );
+      expect(rejoin, isNot(contains('DateTime.now')));
+      expect(rejoin, isNot(contains("data['rejoinRestrictedUntil']")));
+    });
   });
 
-  group('A3: an unknown server answer falls back to the document', () {
-    testWidgets('unknown on open: the document decides, never "active"', (
-      tester,
-    ) async {
+  group('A3: what the screen shows when the server did not answer', () {
+    testWidgets('unknown on open: the stored document\'s notice, locked, '
+        'never "active"', (tester) async {
       final h = _Harness(tester);
       h.env.account = _suspension();
       await h.pump();
 
       expect(h.env.refreshCalls, 1);
       expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
+      expect(_key('account-sanction-unconfirmed'), findsOneWidget);
+      // The end is shown as a date; no countdown is computed on the device.
+      expect(_key('account-sanction-ends-at'), findsOneWidget);
+      expect(_key('account-sanction-remaining'), findsNothing);
       expect(h.pushedRoutes, isEmpty);
-    });
-
-    testWidgets('unknown at the end: the ended document returns to the launch '
-        'routing', (tester) async {
-      final h = _Harness(tester);
-      h.env.account = _suspension(
-        endsAt: _start.add(const Duration(seconds: 60)),
-      );
-      await h.pump();
-
-      await h.advance(const Duration(seconds: 60));
-      await h.transition();
-      expect(h.env.refreshCalls, 2);
-      expect(h.pushedRoutes, [RouteNames.splash]);
-    });
-
-    testWidgets('unknown at the end of what the SERVER extended keeps the '
-        'screen: no document says it ended', (tester) async {
-      final h = _Harness(tester);
-      final endsAt = _start.add(const Duration(seconds: 60));
-      h.env
-        ..account = _suspension(actionType: 'indefinite_suspension')
-        ..refreshAnswers[0] = _known(endsAt: endsAt)
-        ..refreshAnswers.add(const AccountStateRefreshOutcome.unknown());
-      await h.pump();
-      expect(h.text('account-sanction-remaining'), '1분');
-
-      await h.advance(const Duration(seconds: 60));
-      expect(h.env.refreshCalls, 2);
-      expect(h.pushedRoutes, isEmpty);
-      expect(find.byType(AccountSanctionScreen), findsOneWidget);
     });
 
     testWidgets('a server answer replaces the document reading', (
@@ -546,29 +765,24 @@ void main() {
       expect(find.text('2026년 12월 1일'), findsOneWidget);
     });
 
-    testWidgets('"active" from the server while the stored document still '
-        'reads as a sanction does not bounce through the launch routing', (
-      tester,
-    ) async {
+    // REPLACED. Before: '"active" from the server while the stored document
+    // still reads as a sanction does not bounce through the launch routing'
+    // — the screen waited for the DEVICE clock to reach the stored end. The
+    // server's `inForce: false` (which it gives only once the stored status
+    // is restored) is the decision now; nothing waits for a device clock.
+    testWidgets('"not in force" leaves at once, whatever the stored end reads '
+        'on this device', (tester) async {
       final h = _Harness(tester);
-      final endsAt = _start.add(const Duration(minutes: 10));
       h.env
-        ..account = _suspension(endsAt: endsAt)
-        // The server clock is past the end, the normalisation failed and
-        // the device clock is ten minutes behind.
+        ..account = _suspension(endsAt: DateTime(2100, 1, 1))
         ..refreshAnswers[0] = _known(
           state: 'active',
-          serverNow: endsAt.add(const Duration(seconds: 5)),
+          normalised: true,
+          storedStatusActive: true,
         );
       await h.pump();
-
-      expect(h.pushedRoutes, isEmpty);
-      expect(find.byType(AccountSanctionScreen), findsOneWidget);
-      expect(h.text('account-sanction-remaining'), '곧 종료돼요');
-
-      // The device clock reaches the end: the launch routing now agrees.
-      await h.advance(const Duration(minutes: 10));
       await h.transition();
+
       expect(h.pushedRoutes, [RouteNames.splash]);
     });
   });
@@ -723,7 +937,11 @@ void main() {
         find.text(accountSanctionCategoryCopy['harassment']!),
         findsOneWidget,
       );
-      expect(_key('account-sanction-remaining'), findsOneWidget);
+      // CHANGED (T02): without a session nobody answers any more, so no
+      // countdown is drawn (it was computed from the device clock before).
+      // The end stays on screen as a date.
+      expect(_key('account-sanction-ends-at'), findsOneWidget);
+      expect(_key('account-sanction-remaining'), findsNothing);
       expect(_key('account-sanction-session-ended'), findsOneWidget);
       // Nothing that needs a session is offered any more.
       expect(_key('account-sanction-account-management'), findsNothing);
@@ -758,17 +976,23 @@ void main() {
     testWidgets('a later document or timer does not pull the sessionless '
         'screen away', (tester) async {
       final h = _Harness(tester);
-      h.env.account = _suspension(
-        endsAt: _start.add(const Duration(seconds: 60)),
-      );
+      h.env
+        ..account = _suspension()
+        ..refreshAnswers[0] = _known(remaining: const Duration(seconds: 60));
       await h.pump();
       h.env.session.add(false);
       await h.settle();
 
       await h.advance(const Duration(seconds: 60));
+      await h.advance(_endAskDelay);
       expect(h.env.refreshCalls, 1, reason: 'no session, nothing to ask');
       expect(h.pushedRoutes, isEmpty);
-      expect(_key('account-sanction-ended-sign-in'), findsOneWidget);
+      // CHANGED (T02). Before: 'account-sanction-ended-sign-in' ("the period
+      // is over, sign in again") appeared when the DEVICE clock passed the
+      // end. The client no longer says a restriction is over; it says what
+      // signing in again does.
+      expect(_key('account-sanction-ended-sign-in'), findsNothing);
+      expect(_key('account-sanction-after-end-sign-in'), findsOneWidget);
       expect(_key('account-sanction-sign-in'), findsOneWidget);
     });
 
@@ -805,7 +1029,10 @@ void main() {
       expect(h.env.reads, 0);
       expect(h.env.refreshCalls, 0, reason: 'no session, nothing to ask');
       expect(find.text('계정 이용이 일시 정지되었어요'), findsOneWidget);
-      expect(_key('account-sanction-remaining'), findsOneWidget);
+      // CHANGED (T02): a refusal carries an end, not a server "remaining";
+      // the end is shown as a date and no countdown is computed here.
+      expect(_key('account-sanction-ends-at'), findsOneWidget);
+      expect(_key('account-sanction-remaining'), findsNothing);
       expect(find.textContaining(_ticketValue), findsNothing);
 
       await h.tap('account-sanction-appeal');
@@ -823,7 +1050,7 @@ void main() {
         SafetyAppealFormScreen.ticketSentMessage,
       );
       // Single use, also for a later refusal without details.
-      expect(SignInRefusalMemory.held(h.clock), isNull);
+      expect(SignInRefusalMemory.held(), isNull);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getKeys(), isEmpty);
       expect(h.pushedRoutes, isEmpty);
@@ -833,7 +1060,7 @@ void main() {
       final h = _Harness(tester);
       final refusal = _refusal();
       await h.pump(refusal: refusal);
-      expect(SignInRefusalMemory.held(h.clock), same(refusal));
+      expect(SignInRefusalMemory.held(), same(refusal));
     });
 
     testWidgets('without details: the generic refusal and "try again later"', (
@@ -867,7 +1094,7 @@ void main() {
       final earlier = _refusal();
       SignInRefusalMemory.remember(earlier);
       await h.pump(
-        refusal: SignInRefusalMemory.held(h.clock),
+        refusal: SignInRefusalMemory.held(),
         refusedWithoutDetails: true,
       );
 
@@ -894,9 +1121,10 @@ void main() {
     ) async {
       final h = _Harness(tester);
       SignInRefusalMemory.remember(_refusal());
-      h.clock = _start.add(const Duration(minutes: 31));
+      // 31 minutes on the monotonic clock since the ticket was received.
+      h.mono += const Duration(minutes: 31);
       await h.pump(
-        refusal: SignInRefusalMemory.held(h.clock),
+        refusal: SignInRefusalMemory.held(),
         refusedWithoutDetails: true,
       );
 

@@ -18,6 +18,9 @@
  *  H. (NEW-19) 이미 시작·종료된 미팅의 탐색은 채우지도 취소하지도 않고 닫는다.
  *  I–K. (NEW-19 리뷰) 체크인이 열린 당일 미팅, 열린 자리 없이 남은 플래그, app 형식 status 만
  *     가진 문서 — 모두 취소·환불 없이 탐색만 닫는다.
+ *  M. (T04, 2026-12-23) a search open on a meeting in the removed pre-confirmation status
+ *     (either notation, and the older payment-waiting value the parser reads as it) neither
+ *     fills nor cancels — it is closed. Nothing confirms such a meeting any more.
  *
  * 실행 (repo root, JDK 21):
  *   npx tsc -p functions --outDir functions/.p02-lib
@@ -39,9 +42,11 @@ initializeApp({ projectId: process.env.GCLOUD_PROJECT ?? "demo-blind-replacement
 import {
   cancelReplacementFailedMeeting,
   fillBlindMeetingVacancies,
-  leaveBlindMeeting,
   processBlindMeetingReplacementSearches,
 } from "./automaticReplacement";
+// D-G: no user request vacates a seat any more; the vacancy these tests start
+// from is produced by the shared seat-release transition (fixture).
+import { recordPaidSeat, vacateSeat } from "./testing/emulatorFixtures";
 import { cancelMeeting, runMatchingForDate } from "./orchestrator";
 import { blindMeetingMatchingTick } from "./scheduled";
 
@@ -142,7 +147,7 @@ test("A: leave → vacancy kept open → a same-gender candidate appears → the
   const leaver = males[0];
   const roundBefore = Number((await meetingData(meetingId)).scheduleVoteRound ?? 0);
 
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   let meeting = await meetingData(meetingId);
   assert.equal(meeting.replacementSearchActive, true, "search opened");
   assert.ok(meeting.replacementSearchDeadlineAt instanceof Timestamp, "deadline set");
@@ -200,7 +205,7 @@ test("B: both ticks running the search concurrently fill a vacancy exactly once"
   const dateKey = dateKeyInWindow(5);
   const { meetingId, females } = await matchMeeting(dateKey);
   const leaver = females[1];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const tag = tagOf();
   await seedApplicant({ userId: `${tag}_f_a`, gender: "female" }, [dateKey], new Date(Date.now() - 2_000));
   await seedApplicant({ userId: `${tag}_f_b`, gender: "female" }, [dateKey], new Date(Date.now() - 1_000));
@@ -228,8 +233,12 @@ test("B: both ticks running the search concurrently fill a vacancy exactly once"
 test("C: deadline passed → meeting cancelled, room archived, remaining members refunded 30 hearts exactly once", async () => {
   const dateKey = dateKeyInWindow(6);
   const { meetingId, males, females } = await matchMeeting(dateKey);
+  // D-I (AUD-10): the refund is the seat's actual deduction, so the seats of
+  // this fixture are seats that were paid for (30 each). Free seats are in
+  // refundByDeduction.emulator-test.ts.
+  for (const uid of [...males, ...females]) await recordPaidSeat(uid);
   const leaver = males[2];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   await db.collection("blindMeetings").doc(meetingId).set(
     { replacementSearchDeadlineAt: Timestamp.fromMillis(Date.now() - 1_000) },
     { merge: true }
@@ -263,7 +272,7 @@ test("C: deadline passed → meeting cancelled, room archived, remaining members
 test("D: matching tick defers new 3:3s while a replacement search is open, and resumes after it closes", async () => {
   const meetingDate = dateKeyInWindow(7);
   const { meetingId, males } = await matchMeeting(meetingDate);
-  await leaveBlindMeeting({ meetingId, userId: males[1] });
+  await vacateSeat({ meetingId, userId: males[1] });
   assert.equal((await meetingData(meetingId)).replacementSearchActive, true);
 
   // A full new pool on another date only (cannot fill the vacancy: no common date).
@@ -315,7 +324,7 @@ async function meetingsOf(uid: string) {
 
 test("E: a meeting cancelled through another path while its search is open must not pause ordinary matching forever", async () => {
   const { meetingId, males } = await matchMeeting(dateKeyInWindow(4));
-  await leaveBlindMeeting({ meetingId, userId: males[0] });
+  await vacateSeat({ meetingId, userId: males[0] });
   assert.equal((await meetingData(meetingId)).replacementSearchActive, true);
 
   // e.g. lifecycle `finalizeExpiredScheduleVotes` → cancelMeeting("schedule_window_expired"),
@@ -338,7 +347,7 @@ test("F: a fill that commits before the deadline cancel runs must not end in a c
   const dateKey = dateKeyInWindow(5);
   const { meetingId, males, females } = await matchMeeting(dateKey);
   const leaver = males[1];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   const replacement = `${tagOf()}_m_late`;
   await seedApplicant({ userId: replacement, gender: "male" }, [dateKey]);
   // The deadline passes while a tick's search snapshot still lists the meeting...
@@ -362,12 +371,14 @@ test("F: a fill that commits before the deadline cancel runs must not end in a c
 
 test("G: the deadline cancel refunds exactly the members confirmed at commit time (read inside the transaction)", async () => {
   const { meetingId, males, females } = await matchMeeting(dateKeyInWindow(6));
+  // D-I (AUD-10): seats that were paid for (see test C).
+  for (const uid of [...males, ...females]) await recordPaidSeat(uid);
   const first = males[0];
-  await leaveBlindMeeting({ meetingId, userId: first });
+  await vacateSeat({ meetingId, userId: first });
   await db.collection("blindMeetings").doc(meetingId).set({ replacementSearchDeadlineAt: Timestamp.fromMillis(Date.now() - 1_000) }, { merge: true });
   // A second member leaves right before the cancel commits.
   const second = females[0];
-  await leaveBlindMeeting({ meetingId, userId: second });
+  await vacateSeat({ meetingId, userId: second });
   await cancelReplacementFailedMeeting(meetingId);
   const expectedRefunded = [...males, ...females].filter((u) => u !== first && u !== second);
   for (const uid of expectedRefunded) {
@@ -380,9 +391,10 @@ test("G: the deadline cancel refunds exactly the members confirmed at commit tim
 });
 
 test("H: a search still open when the meeting has already started or finished neither fills nor cancels it — it is closed", async () => {
-  // leaveBlindMeeting only requires a confirmed participant, so a member can
-  // leave on the day (checkin_open / in_progress) and the lifecycle tick keeps
-  // moving the meeting forward while the search is open.
+  // A seat release only requires a confirmed participant, so a seat can be
+  // vacated on the day (an account deleted during checkin_open / in_progress)
+  // and the lifecycle tick keeps moving the meeting forward while the search
+  // is open.
   const cases: Array<{ status: string; deadlinePassed: boolean; day: number }> = [
     { status: "in_progress", deadlinePassed: false, day: 9 },
     { status: "completed", deadlinePassed: true, day: 10 },
@@ -392,7 +404,7 @@ test("H: a search still open when the meeting has already started or finished ne
     const dateKey = dateKeyInWindow(c.day);
     const { meetingId, males, females } = await matchMeeting(dateKey);
     const leaver = males[0];
-    await leaveBlindMeeting({ meetingId, userId: leaver });
+    await vacateSeat({ meetingId, userId: leaver });
     const newcomer = `${tagOf()}_m_new`;
     await seedApplicant({ userId: newcomer, gender: "male" }, [dateKey]);
     await db.collection("blindMeetings").doc(meetingId).set({
@@ -421,7 +433,7 @@ test("I: on meeting day (checkin_open, members already stamped in) the deadline 
   const dateKey = dateKeyInWindow(12);
   const { meetingId, males, females } = await matchMeeting(dateKey);
   const leaver = males[0];
-  await leaveBlindMeeting({ meetingId, userId: leaver });
+  await vacateSeat({ meetingId, userId: leaver });
   // The meeting cannot start while a listed seat has not checked in, so it stays in checkin_open.
   await db.collection("blindMeetings").doc(meetingId).set({
     serverStatus: "checkin_open",
@@ -465,7 +477,7 @@ test("J: a flag left on with no seat actually open does not let the deadline can
 
 test("K: a meeting document carrying only the app-format status is judged by it (no fail-open)", async () => {
   const { meetingId, males } = await matchMeeting(dateKeyInWindow(14));
-  await leaveBlindMeeting({ meetingId, userId: males[0] });
+  await vacateSeat({ meetingId, userId: males[0] });
   const { FieldValue } = await import("firebase-admin/firestore");
   await db.collection("blindMeetings").doc(meetingId).set({
     serverStatus: FieldValue.delete(),
@@ -482,7 +494,7 @@ test("K: a meeting document carrying only the app-format status is judged by it 
 test("L: a deadline left behind by an earlier, already filled search is not reused — a later vacancy gets its own search window", async () => {
   const dateKey = dateKeyInWindow(8);
   const { meetingId, males, females } = await matchMeeting(dateKey);
-  await leaveBlindMeeting({ meetingId, userId: males[0] });
+  await vacateSeat({ meetingId, userId: males[0] });
   const replacement = `${tagOf()}_m_first`;
   await seedApplicant({ userId: replacement, gender: "male" }, [dateKey]);
   assert.equal(await fillBlindMeetingVacancies(meetingId), 1);
@@ -493,7 +505,7 @@ test("L: a deadline left behind by an earlier, already filled search is not reus
     { merge: true }
   );
 
-  await leaveBlindMeeting({ meetingId, userId: females[0] });
+  await vacateSeat({ meetingId, userId: females[0] });
   let meeting = await meetingData(meetingId);
   assert.equal(meeting.replacementSearchActive, true);
   assert.ok((meeting.replacementSearchDeadlineAt as Timestamp).toMillis() > Date.now(), "the new search has a window of its own");
@@ -508,6 +520,50 @@ test("L: a deadline left behind by an earlier, already filled search is not reus
 
   // A seat opened while that search is still running shares its window (unchanged contract, see G).
   const openDeadline = (meeting.replacementSearchDeadlineAt as Timestamp).toMillis();
-  await leaveBlindMeeting({ meetingId, userId: males[1] });
+  await vacateSeat({ meetingId, userId: males[1] });
   assert.equal(((await meetingData(meetingId)).replacementSearchDeadlineAt as Timestamp).toMillis(), openDeadline);
+});
+
+test("M: a search open on a meeting in the removed pre-confirmation status neither fills nor cancels it — it is closed (T04)", async () => {
+  // Until T04 such a meeting was replaceable, because the legacy confirmation
+  // confirmed it once its six seats were held again. That code is removed: a
+  // newcomer who joined would stay bound to a meeting nothing ever confirms.
+  const { FieldValue } = await import("firebase-admin/firestore");
+  const cases: Array<{ label: string; status: Record<string, unknown>; deadlinePassed: boolean; day: number }> = [
+    { label: "awaiting_acceptance", status: { serverStatus: "awaiting_acceptance", status: "awaitingAcceptance" }, deadlinePassed: false, day: 9 },
+    { label: "awaiting_acceptance past the deadline", status: { serverStatus: "awaiting_acceptance", status: "awaitingAcceptance" }, deadlinePassed: true, day: 10 },
+    { label: "awaitingAcceptance (app format only)", status: { serverStatus: FieldValue.delete(), status: "awaitingAcceptance" }, deadlinePassed: false, day: 11 },
+    { label: "the older payment-waiting status", status: { serverStatus: "awaiting_deposits", status: "awaitingDeposits" }, deadlinePassed: true, day: 12 },
+  ];
+  for (const c of cases) {
+    await isolate();
+    const dateKey = dateKeyInWindow(c.day);
+    const { meetingId, males, females } = await matchMeeting(dateKey);
+    const leaver = males[0];
+    await vacateSeat({ meetingId, userId: leaver });
+    const newcomer = `${tagOf()}_m_legacy`;
+    await seedApplicant({ userId: newcomer, gender: "male" }, [dateKey]);
+    await db.collection("blindMeetings").doc(meetingId).set({
+      ...c.status,
+      replacementSearchDeadlineAt: Timestamp.fromMillis(Date.now() + (c.deadlinePassed ? -1_000 : 3_600_000)),
+    }, { merge: true });
+    assert.equal((await meetingData(meetingId)).replacementSearchActive, true, `${c.label}: the search is open before the run`);
+
+    assert.equal(await fillBlindMeetingVacancies(meetingId), 0, `${c.label}: the direct fill joins nobody`);
+    await processBlindMeetingReplacementSearches();
+
+    const meeting = await meetingData(meetingId);
+    assert.equal(meeting.status, c.status.status, `${c.label}: the status is not rewritten`);
+    assert.notEqual(meeting.serverStatus, "cancelled", `${c.label}: the meeting is not cancelled`);
+    assert.notEqual(meeting.serverStatus, "confirmed", `${c.label}: the meeting is not confirmed`);
+    assert.equal(meeting.replacementSearchActive, false, `${c.label}: the search is closed`);
+    assert.ok(!(meeting.participantIds as string[]).includes(newcomer), `${c.label}: nobody joins`);
+    const app = (await db.collection("blindMeetingApplications").doc(newcomer).get()).data() ?? {};
+    assert.deepEqual([app.open, app.serverStatus, app.meetingId], [true, "applied", null], `${c.label}: the newcomer stays in the pool, unbound`);
+    const room = (await (await roomOf(meetingId)).get()).data() ?? {};
+    assert.notEqual(room.status, "archived", `${c.label}: the room is not archived by the search`);
+    for (const uid of [...males, ...females].filter((u) => u !== leaver)) {
+      assert.equal((await db.collection("users").doc(uid).get()).data()?.heartBalance, 0, `${c.label}/${uid}: no refund`);
+    }
+  }
 });

@@ -36,6 +36,7 @@ import {
   db,
   isApplicationCancellableRaw,
   readHeartRefundContexts,
+  resolveMatchedPartyBinding,
 } from "./store";
 import { notifyBlindMeetingParty } from "./notifications";
 
@@ -86,6 +87,34 @@ const ACTIVE_PARTY_STATUSES = new Set<BlindMeetingPartyStatus>([
   "ready",
   "matched",
 ]);
+
+/**
+ * D-H (AUD-03): application states that are over. An application document is
+ * reused across meetings, so after a meeting that ended (or a seat that was
+ * settled) it stays as `completed` / `no_show` / `cancelled`; that must not
+ * keep its owner from forming or joining a new party. These checks used to
+ * accept `cancelled` only, so nobody who had finished a meeting could ever
+ * join a friend party again. Anything else — including a value this code
+ * does not know — still counts as an application in progress (fail closed).
+ */
+const FINISHED_APPLICATION_STATUSES: ReadonlySet<string> = new Set([
+  "cancelled",
+  "completed",
+  "no_show",
+  "noShow",
+  "restricted",
+]);
+
+function hasApplicationInProgress(
+  snap: { exists: boolean; data(): Record<string, unknown> | undefined }
+): boolean {
+  if (!snap.exists) return false;
+  const data = snap.data() ?? {};
+  return (
+    !FINISHED_APPLICATION_STATUSES.has(asStr(data.serverStatus, "")) &&
+    !FINISHED_APPLICATION_STATUSES.has(asStr(data.status, ""))
+  );
+}
 
 function membershipRef(userId: string) {
   return db().collection(BLIND_MEETING_COLLECTIONS.partyMemberships).doc(userId);
@@ -209,7 +238,16 @@ export async function loadActivePartyForUser(
 
 export async function ensureBlindMeetingParty(userId: string): Promise<BlindMeetingPartyDoc> {
   const existing = await loadActivePartyForUser(userId);
-  if (existing) return existing;
+  // D-H (AUD-03): a party matched to a meeting that is over (or whose seat
+  // the caller no longer holds) does not bind the caller; it is released
+  // here and a new party is made below.
+  if (
+    existing &&
+    (existing.status !== "matched" ||
+      (await resolveMatchedPartyBinding(userId)) === "live")
+  ) {
+    return existing;
+  }
 
   const firestore = db();
   const userRef = firestore.collection("users").doc(userId);
@@ -240,12 +278,7 @@ export async function ensureBlindMeetingParty(userId: string): Promise<BlindMeet
     if (!gender) {
       throw new HttpsError("failed-precondition", "블라인드 미팅 성별 정보를 확인할 수 없어요.");
     }
-    const applicationData = application.data() ?? {};
-    if (
-      application.exists &&
-      applicationData.serverStatus !== "cancelled" &&
-      applicationData.status !== "cancelled"
-    ) {
+    if (hasApplicationInProgress(application)) {
       throw new HttpsError("failed-precondition", "이미 진행 중인 블라인드 미팅 신청이 있어요.");
     }
     if (draft.exists && draft.data()?.status === "in_progress") {
@@ -340,11 +373,7 @@ export async function createBlindMeetingPartyInvite(params: {
     if (inviteeMembership.data()?.active === true) {
       throw new HttpsError("already-exists", "이미 다른 블라인드 팀에 참여 중인 친구예요.");
     }
-    if (
-      inviteeApp.exists &&
-      inviteeApp.data()?.serverStatus !== "cancelled" &&
-      inviteeApp.data()?.status !== "cancelled"
-    ) {
+    if (hasApplicationInProgress(inviteeApp)) {
       throw new HttpsError("failed-precondition", "이미 블라인드 미팅을 신청한 친구예요.");
     }
     if (
@@ -446,12 +475,7 @@ export async function respondBlindMeetingPartyInvite(params: {
         "현재 설레연 친구인 경우에만 초대를 수락할 수 있어요."
       );
     }
-    const application = applicationSnap.data() ?? {};
-    if (
-      applicationSnap.exists &&
-      application.serverStatus !== "cancelled" &&
-      application.status !== "cancelled"
-    ) {
+    if (hasApplicationInProgress(applicationSnap)) {
       throw new HttpsError("failed-precondition", "진행 중인 블라인드 미팅 신청이 있어요.");
     }
     const user = (userSnap.data() ?? {}) as Record<string, unknown>;

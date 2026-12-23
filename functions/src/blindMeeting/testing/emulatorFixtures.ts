@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 
 import { getApps, initializeApp } from "firebase-admin/app";
-import { getFirestore, type Firestore } from "firebase-admin/firestore";
+import { FieldValue, getFirestore, type Firestore } from "firebase-admin/firestore";
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) {
   throw new Error(
@@ -30,7 +30,7 @@ import {
   planAccountDeletionPiiOperations,
   type CleanupOperation,
 } from "../../avatarCleanup";
-import { runMatchingForDate } from "../orchestrator";
+import { handleVacancy, runMatchingForDate } from "../orchestrator";
 import {
   createBlindMeetingPartyInvite,
   ensureBlindMeetingParty,
@@ -38,10 +38,15 @@ import {
   reconcileBlindMeetingParty,
   respondBlindMeetingPartyInvite,
 } from "../party";
+import { fillBlindMeetingVacancies } from "../automaticReplacement";
+import { planSeatRelease } from "../seatRelease";
 import { prepareBlindMeetingStampProximity } from "../stampProximity";
 import {
+  blindMeetingHeartSpendId,
   createPaidBlindMeetingApplication,
+  loadPolicy,
   startPaidBlindMeetingDna,
+  updateParticipant,
 } from "../store";
 
 export type Gender = "male" | "female";
@@ -123,6 +128,29 @@ export async function seedApplicant(
     meetingId: null,
     appliedAt,
   });
+}
+
+/**
+ * Turns a seeded (free) seat into one that was paid for: the spend ledger
+ * entry the paid path writes for charge no. 1 and the charge fields on the
+ * application. The balance is left alone — it is the balance AFTER that
+ * deduction. D-I (AUD-10): a refund needs an identified deduction, so the
+ * suites that assert a refund seed the deduction with this.
+ */
+export async function recordPaidSeat(userId: string, amount = 30): Promise<void> {
+  const db = firestore();
+  await db.collection("heartTransactions").doc(blindMeetingHeartSpendId(userId, 1)).set({
+    uid: userId,
+    feature: "blind_meeting",
+    resourceId: userId,
+    amount,
+    heartBalanceAfter: 0,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  await db.collection("blindMeetingApplications").doc(userId).set(
+    { heartChargeCount: 1, heartCost: amount },
+    { merge: true }
+  );
 }
 
 /** The paid application path of one member (DNA start charge + submit). */
@@ -210,6 +238,54 @@ export async function matchMeeting(
   const created = await runMatchingForDate(dateKey);
   assert.equal(created.length, 1, "exactly one meeting is created");
   return { meetingId: created[0], males, females };
+}
+
+/**
+ * A seat vacated by the system, followed by the automatic replacement.
+ *
+ * D-G (owner decision 2026-12-22): no user request vacates a seat any more
+ * (`leaveBlindMeeting` is refused, exitPolicy.ts), so the suites that test
+ * what happens AFTER a seat is vacated (replacement search, fill, timeout
+ * cancel, profile / room clean-up) produce the vacancy here. This is the body
+ * the leave callable had: the shared seat-release transition
+ * (seatRelease.planSeatRelease, the transition the account deletion uses),
+ * in the mode that also closes the member's application and leaves the
+ * `users` document alone, then one fill attempt. Refusals throw.
+ */
+export async function vacateSeat(params: { meetingId: string; userId: string }): Promise<void> {
+  const db = firestore();
+  const policy = await loadPolicy();
+  await db.runTransaction(async (tx) => {
+    const plan = await planSeatRelease(tx, db, {
+      meetingId: params.meetingId,
+      userId: params.userId,
+      replacementSearchWindowMs: policy.replacementSearchWindowMs,
+      mode: "leave",
+    });
+    if (plan.refusal != null) throw new Error(`seat release refused: ${plan.refusal}`);
+    plan.write();
+  });
+  await fillBlindMeetingVacancies(params.meetingId);
+}
+
+/**
+ * The legacy replacement-OFFER flow, entered the only way it still can be:
+ * the operator's replacement search (ops `triggerBlindMeetingReplacement` →
+ * orchestrator.handleVacancy). The seat is marked `cancel_requested` first —
+ * the state the participant's cancellation request (refused since D-G,
+ * 2026-12-22) left it in — so the offer suites keep their exact starting
+ * point. Returns the number of offers made.
+ */
+export async function openReplacementOffers(params: { meetingId: string; userId: string }): Promise<number> {
+  await updateParticipant(params.meetingId, params.userId, {
+    status: "cancel_requested",
+    extra: {
+      cancelRequestedAt: FieldValue.serverTimestamp(),
+      cancelReason: "operator_replacement",
+      emergencyReviewRequested: false,
+    },
+  });
+  return handleVacancy({ meetingId: params.meetingId, vacantUserId: params.userId, urgent: false });
 }
 
 /**

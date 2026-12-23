@@ -43,7 +43,6 @@ void main() {
       if (withSnapshot)
         'kakaoFriendSnapshot': <String, dynamic>{
           'status': 'completed',
-          'pairCount': 3,
           'schemaVersion': 1,
         },
       'initialSetupComplete': true,

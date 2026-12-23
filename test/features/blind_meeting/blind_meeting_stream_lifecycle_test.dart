@@ -120,16 +120,25 @@ class _Repository extends BlindMeetingRepository {
       viewerTeam: BlindMeetingTeam.teamA,
       myTeam: const [],
       opponentTeam: const [],
-      me: null,
+      // A seat whose attendance reminder is still unanswered: "참석할게요" is
+      // the action the result-screen tests run.
+      me: const BlindMeetingParticipant(
+        userId: 'u1',
+        team: BlindMeetingTeam.teamA,
+        status: BlindMeetingParticipantStatus.confirmed,
+      ),
     );
   }
 
+  int attendanceConfirmations = 0;
+
   @override
-  Future<void> requestCancellation({
+  Future<void> confirmAttendance({
     required String meetingId,
-    String? reason,
-    bool emergency = false,
-  }) async {}
+    required String phase,
+  }) async {
+    attendanceConfirmations += 1;
+  }
 }
 
 class _Auth extends AuthService {
@@ -306,11 +315,22 @@ void main() {
     });
   });
 
+  // REPLACED (MEET-A-C1 / AUD-02): both tests used the "참가 취소 요청" button
+  // of a matched meeting as their visibility probe and as the action that
+  // reloads the view (`find.text('참가 취소 요청')`, tap ->
+  // `requestCancellation`). A matched meeting has no cancellation entry any
+  // more, so the probe is the group-chat button of the same card and the
+  // action is the attendance confirmation ("참석할게요"). Every listener /
+  // reload assertion is unchanged; the first test now also pins that the
+  // cancellation entry is gone.
+  const groupChatButton = ValueKey('blind-meeting-open-group-chat');
+
   group('result screen', () {
     testWidgets('rebuilds and the reload after an action keep one listener', (
       tester,
     ) async {
-      final repository = _Repository();
+      final repository = _Repository()
+        ..loadedStatus = BlindMeetingStatus.scheduleConfirmed;
       addTearDown(repository.applications.close);
       var meetingId = 'm1';
       final host = await _pump(
@@ -320,7 +340,8 @@ void main() {
           repository: repository,
         ),
       );
-      expect(find.text('참가 취소 요청'), findsOneWidget);
+      expect(find.byKey(groupChatButton), findsOneWidget);
+      expect(find.text('참가 취소 요청'), findsNothing);
       expect(repository.meeting.listens, 1);
 
       await _rebuild(tester, host, 5);
@@ -328,10 +349,11 @@ void main() {
       expect(repository.meeting.listens, 1);
 
       // The action reloads the view: `_loading` goes true (spinner) and back.
-      await tester.ensureVisible(find.text('참가 취소 요청'));
-      await tester.tap(find.text('참가 취소 요청'));
+      await tester.ensureVisible(find.text('참석할게요'));
+      await tester.tap(find.text('참석할게요'));
       await tester.pump();
       await _settle(tester);
+      expect(repository.attendanceConfirmations, 1);
       expect(repository.recommendationLoads, 2);
       expect(repository.meeting.created, 1, reason: '${repository.meeting}');
       expect(repository.meeting.listens, 1);
@@ -340,7 +362,7 @@ void main() {
       // A status change still arrives on the kept listener.
       repository.meeting.add(_session('m1', BlindMeetingStatus.archived));
       await _settle(tester);
-      expect(find.text('참가 취소 요청'), findsNothing);
+      expect(find.byKey(groupChatButton), findsNothing);
 
       // Another meeting id: the old listener is cancelled, a new one opened.
       meetingId = 'm2';
@@ -358,7 +380,8 @@ void main() {
     testWidgets('a view reloaded after the last event is not shown stale', (
       tester,
     ) async {
-      final repository = _Repository();
+      final repository = _Repository()
+        ..loadedStatus = BlindMeetingStatus.scheduleConfirmed;
       addTearDown(repository.applications.close);
       await _pump(
         tester,
@@ -367,25 +390,29 @@ void main() {
           repository: repository,
         ),
       );
-      repository.meeting.add(_session('m1', BlindMeetingStatus.confirmed));
+      repository.meeting.add(
+        _session('m1', BlindMeetingStatus.scheduleConfirmed),
+      );
       await _settle(tester);
-      expect(find.text('참가 취소 요청'), findsOneWidget);
+      expect(find.byKey(groupChatButton), findsOneWidget);
 
       // The action changes the meeting; the reload reads the new state before
       // the listener reports it. The kept listener's older event must not
       // win over the reloaded view.
       repository.loadedStatus = BlindMeetingStatus.archived;
-      await tester.ensureVisible(find.text('참가 취소 요청'));
-      await tester.tap(find.text('참가 취소 요청'));
+      await tester.ensureVisible(find.text('참석할게요'));
+      await tester.tap(find.text('참석할게요'));
       await tester.pump();
       await _settle(tester);
       expect(repository.recommendationLoads, 2);
-      expect(find.text('참가 취소 요청'), findsNothing);
+      expect(find.byKey(groupChatButton), findsNothing);
 
       // A later event is newer than the view again.
-      repository.meeting.add(_session('m1', BlindMeetingStatus.confirmed));
+      repository.meeting.add(
+        _session('m1', BlindMeetingStatus.scheduleConfirmed),
+      );
       await _settle(tester);
-      expect(find.text('참가 취소 요청'), findsOneWidget);
+      expect(find.byKey(groupChatButton), findsOneWidget);
       expect(repository.meeting.listens, 1);
     });
   });

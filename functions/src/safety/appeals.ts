@@ -365,6 +365,53 @@ export const SAFETY_APPEAL_TICKET_MAX_LIVE = 3;
 const APPEAL_TICKET_PURPOSE = "safety_appeal";
 /** 32 random bytes, base64url. */
 const APPEAL_TICKET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * OWNER-Q-01 — rights of a sanctioned account without a session.
+ *
+ * The refusal that carries the appeal ticket carries, next to it, one ticket
+ * per further right the person keeps. They live in their own server-only
+ * collection (`safetyRightsTickets/{hash}`; the appeal tickets and their cap
+ * are untouched) and have the properties of the appeal ticket: 32 random
+ * bytes, only a SHA-256 stored, 30 minutes, bound to the identity and / or
+ * the live account — never to a mailbox string — and ONE purpose. The
+ * purpose is part of the hashed document id, so a ticket presented for
+ * another purpose does not even resolve:
+ *
+ *   appeal_result       read the state of the subject's own newest appeal
+ *   privacy_inquiry     file one privacy / rights inquiry
+ *   consent_read        read the account's consent state          (account)
+ *   consent_change      change / withdraw optional consents       (account)
+ *   account_withdrawal  delete the account (the normal pipeline)  (account)
+ *
+ * The last three need a live account and are only issued when the refusal
+ * concerns one. A ticket is redeemed for its purpose only: the redeeming
+ * callable names the purpose it serves and a ticket of any other purpose is
+ * refused exactly like an unknown one. No ticket mints a session or opens any
+ * other part of the service (rightsAccess.ts redeems them).
+ */
+export const RIGHTS_TICKET_PURPOSES = [
+  "appeal_result",
+  "privacy_inquiry",
+  "consent_read",
+  "consent_change",
+  "account_withdrawal",
+] as const;
+export type RightsTicketPurpose = (typeof RIGHTS_TICKET_PURPOSES)[number];
+/** Purposes that act on an account document: issued only with a live account. */
+const ACCOUNT_BOUND_PURPOSES: ReadonlySet<RightsTicketPurpose> = new Set([
+  "consent_read",
+  "consent_change",
+  "account_withdrawal",
+]);
+export type RightsTicketSet = Partial<Record<RightsTicketPurpose, string>>;
+export const SAFETY_RIGHTS_TICKET_COLLECTION = "safetyRightsTickets";
+
+function rightsTicketDocId(purpose: RightsTicketPurpose, ticket: string): string {
+  return createHash("sha256")
+    .update(`safety_rights_ticket_v1\u0000${purpose}\u0000${ticket}`, "utf8")
+    .digest("hex");
+}
 const NOTICE_CODE = /^[a-z0-9_]{1,40}$/;
 const DEFAULT_NOTICE_CATEGORY = "policy_violation";
 
@@ -380,6 +427,8 @@ export type SafetyAppealTicketGrant = {
   ticket: string;
   expiresAtMs: number;
   notice: SafetyRefusalNotice;
+  /** One ticket per further purpose (same expiry). Returned once, never stored or logged. */
+  rights: RightsTicketSet;
 };
 
 function appealTicketDocId(ticket: string): string {
@@ -536,23 +585,155 @@ export async function issueSafetyAppealTicket(
       // never crowd the page this check reads (the daily purge removes the rest).
       const batch = db.batch();
       for (const doc of expired) batch.delete(doc.ref);
+      // …and the rights tickets issued with them.
+      const rightsOfSubject = await db
+        .collection(SAFETY_RIGHTS_TICKET_COLLECTION)
+        .where(subjectField, "==", subjectValue)
+        .limit(200)
+        .get();
+      for (const doc of rightsOfSubject.docs) {
+        if ((toMillis(doc.get("expiresAt")) ?? 0) <= nowMs) batch.delete(doc.ref);
+      }
       await batch.commit();
     }
   }
 
   const ticket = randomBytes(32).toString("base64url");
   const expiresAtMs = nowMs + SAFETY_APPEAL_TICKET_TTL_MS;
-  await db.collection(SAFETY_APPEAL_TICKET_COLLECTION).doc(appealTicketDocId(ticket)).create({
+  const base = {
     schemaVersion: 1,
-    purpose: APPEAL_TICKET_PURPOSE,
     identityId,
     uid: liveUid,
     dataPartition: partition,
     usedAt: null,
     createdAt: Timestamp.fromMillis(nowMs),
     expiresAt: Timestamp.fromMillis(expiresAtMs),
-  });
-  return { ticket, expiresAtMs, notice };
+  };
+  const rights: RightsTicketSet = {};
+  // The appeal ticket and the purpose-bound rights tickets of this refusal
+  // are created together or not at all. The cap above counts the appeal
+  // tickets, i.e. refusals: the rights tickets are capped with them.
+  const batch = db.batch();
+  batch.create(
+    db.collection(SAFETY_APPEAL_TICKET_COLLECTION).doc(appealTicketDocId(ticket)),
+    { ...base, purpose: APPEAL_TICKET_PURPOSE }
+  );
+  for (const purpose of RIGHTS_TICKET_PURPOSES) {
+    if (ACCOUNT_BOUND_PURPOSES.has(purpose) && !liveUid) continue;
+    const value = randomBytes(32).toString("base64url");
+    rights[purpose] = value;
+    batch.create(
+      db.collection(SAFETY_RIGHTS_TICKET_COLLECTION).doc(rightsTicketDocId(purpose, value)),
+      { ...base, purpose }
+    );
+  }
+  await batch.commit();
+  return { ticket, expiresAtMs, notice, rights };
+}
+
+export type RightsTicketSubject = {
+  ref: DocumentReference;
+  /** Server-only. */
+  identityId: string | null;
+  uid: string | null;
+  partition: SafetyPartition;
+  expiresAtMs: number;
+  /** null: not used yet. */
+  usedAtMs: number | null;
+  /** The digest of the request that used it (purposes with a safe retry). */
+  usedRequestHash: string | null;
+  completedAtMs: number | null;
+  /** The stored outcome of the request that used it (never a secret). */
+  result: Record<string, unknown> | null;
+};
+
+/** The ticket reference for a presented value and purpose; null when it is not ticket-shaped. */
+export function rightsTicketRef(
+  db: Firestore,
+  purpose: RightsTicketPurpose,
+  ticket: unknown
+): DocumentReference | null {
+  if (typeof ticket !== "string" || !APPEAL_TICKET_PATTERN.test(ticket)) return null;
+  return db.collection(SAFETY_RIGHTS_TICKET_COLLECTION).doc(rightsTicketDocId(purpose, ticket));
+}
+
+/** The account-bound rights tickets of an account that no longer exists. */
+export async function deleteAccountBoundRightsTickets(
+  db: Firestore,
+  uid: string,
+  keep: DocumentReference | null = null
+): Promise<number> {
+  const page = await db.collection(SAFETY_RIGHTS_TICKET_COLLECTION).where("uid", "==", uid).limit(200).get();
+  const gone = page.docs.filter(
+    (doc) =>
+      ACCOUNT_BOUND_PURPOSES.has(doc.get("purpose") as RightsTicketPurpose) &&
+      (keep === null || doc.ref.path !== keep.path)
+  );
+  if (gone.length === 0) return 0;
+  const batch = db.batch();
+  for (const doc of gone) batch.delete(doc.ref);
+  await batch.commit();
+  return gone.length;
+}
+
+/**
+ * Reads what a ticket document allows for ONE purpose. Null for anything that
+ * is not an unexpired ticket of exactly that purpose (unknown, expired, or
+ * issued for another purpose — the caller answers the same for all three).
+ * Whether it was used already is reported, not decided here: a purpose with a
+ * safe retry lets the SAME request through again.
+ */
+export function parseRightsTicket(
+  snapshot: DocumentSnapshot,
+  purpose: RightsTicketPurpose,
+  nowMs: number
+): RightsTicketSubject | null {
+  if (!snapshot.exists) return null;
+  const data = (snapshot.data() ?? {}) as Record<string, unknown>;
+  const expiresAtMs = toMillis(data.expiresAt);
+  if (data.purpose !== purpose || expiresAtMs === null || nowMs >= expiresAtMs) return null;
+  const identityId = isSafetyIdentityDocId(data.identityId) ? data.identityId : null;
+  const uid = typeof data.uid === "string" && SAFE_ID.test(data.uid) ? data.uid : null;
+  if (ACCOUNT_BOUND_PURPOSES.has(purpose) && !uid && data.completedAt == null) return null;
+  if (!identityId && !uid && data.completedAt == null) return null;
+  return {
+    ref: snapshot.ref,
+    identityId,
+    uid,
+    partition: safetyPartitionOf(data),
+    expiresAtMs,
+    usedAtMs: toMillis(data.usedAt),
+    usedRequestHash: typeof data.usedRequestHash === "string" ? data.usedRequestHash : null,
+    completedAtMs: toMillis(data.completedAt),
+    result:
+      data.result && typeof data.result === "object" && !Array.isArray(data.result)
+        ? (data.result as Record<string, unknown>)
+        : null,
+  };
+}
+
+/** The sanction notice of a ticket's subject (codes and times only). */
+export async function safetyNoticeOfSubject(
+  db: Firestore,
+  subject: { identityId: string | null; uid: string | null },
+  nowMs: number
+): Promise<SafetyRefusalNotice | null> {
+  const [identitySnapshot, userSnapshot] = await Promise.all([
+    subject.identityId
+      ? db.collection(SAFETY_IDENTITY_COLLECTION).doc(subject.identityId).get()
+      : Promise.resolve(null),
+    subject.uid ? db.collection("users").doc(subject.uid).get() : Promise.resolve(null),
+  ]);
+  const fromIdentity = identitySnapshot?.exists
+    ? noticeFromSanctions(
+        parseIdentityState((identitySnapshot.data() ?? {}) as Record<string, unknown>, nowMs).sanctions,
+        nowMs
+      )
+    : null;
+  if (fromIdentity) return fromIdentity;
+  return userSnapshot?.exists
+    ? noticeFromUserData((userSnapshot.data() ?? {}) as Record<string, unknown>, nowMs)
+    : null;
 }
 
 const REFUSAL_DETAILS = new Set(["rejoin_restricted", "bound_to_other_account"]);
@@ -601,6 +782,8 @@ export async function withAppealTicketOnRefusal<T>(
       detail: "rejoin_restricted",
       sanction: grant.notice,
       appeal: { ticket: grant.ticket, expiresAtMs: grant.expiresAtMs },
+      // OWNER-Q-01: one purpose-bound, single-use ticket per further right.
+      rights: { expiresAtMs: grant.expiresAtMs, tickets: grant.rights },
     });
   }
 }
@@ -689,12 +872,33 @@ export function createSubmitSafetyAppealWithTicketFunction(db: Firestore) {
   });
 }
 
+/** Removes expired rights tickets (used or not). Idempotent; bounded per run. */
+export async function purgeSafetyRightsTickets(
+  db: Firestore,
+  options: { nowMs?: number; limit?: number } = {}
+): Promise<number> {
+  const nowMs = options.nowMs ?? Date.now();
+  const page = await db
+    .collection(SAFETY_RIGHTS_TICKET_COLLECTION)
+    .where("expiresAt", "<=", Timestamp.fromMillis(nowMs))
+    .limit(400)
+    .get();
+  if (page.empty) return 0;
+  const batch = db.batch();
+  for (const doc of page.docs) batch.delete(doc.ref);
+  await batch.commit();
+  return page.size;
+}
+
 /** Removes used and expired tickets (retention run; bounded, idempotent). */
 export async function purgeSafetyAppealTickets(
   db: Firestore,
   options: { nowMs?: number; limit?: number } = {}
 ): Promise<number> {
   const nowMs = options.nowMs ?? Date.now();
+  // The rights tickets of the same refusals expire with them. The number
+  // returned stays the appeal tickets' (the retention summary reports it).
+  await purgeSafetyRightsTickets(db, options);
   const page = await db
     .collection(SAFETY_APPEAL_TICKET_COLLECTION)
     .where("expiresAt", "<=", Timestamp.fromMillis(nowMs))

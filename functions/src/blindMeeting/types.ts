@@ -98,7 +98,8 @@ export const SMOKING_STATUSES: SmokingStatus[] = [
  *
  * `application_open` / `forming` / `awaiting_acceptance` 는
  * LEGACY_COMPATIBILITY_ONLY 다: 신규 business flow 는 이 값을 쓰지 않고,
- * 과거 문서를 읽고 legacyAcceptance.ts 가 canonical 상태로 옮길 때만 쓴다.
+ * 과거 문서를 읽을 때만 쓴다. 그 상태의 문서를 canonical 상태로 옮기던 코드는
+ * 제거됐다 (T04, 2026-12-23): 읽히기만 하고 확정·합류·채팅방 생성 대상이 아니다.
  */
 export type BlindMeetingStatus =
   | "application_open"
@@ -242,9 +243,9 @@ export const ALLOWED_MEETING_TRANSITIONS: Record<
   // edge 다. 신규 미팅은 매칭 tx 안에서 confirmed 로 생성된다.
   application_open: ["forming"],
   forming: ["awaiting_acceptance", "application_open"],
-  // legacy 수락 대기 미팅은 legacyAcceptance.ts 가 곧바로 확정한다
-  // (수락 단계 없음). 과거 결제 대기 상태는 legacyDepositStatus.ts 가
-  // 읽기 시점에 정규화한다.
+  // legacy 수락 대기 edge 는 표(앱 도메인 정의와 동일)에만 남아 있다: 이 전이를
+  // 실행하는 코드는 없다 (T04, 2026-12-23). 과거 결제 대기 상태는
+  // legacyDepositStatus.ts 가 읽기 시점에 정규화한다.
   awaiting_acceptance: ["confirmed", "forming"],
   confirmed: ["chat_open"],
   chat_open: ["schedule_confirmed"],

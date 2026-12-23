@@ -14,7 +14,10 @@
  *  - 알림에 수락/거절 요청 문구가 없고
  *  - Flutter production 코드에 수락/거절 액션·문구가 없음
  * 을 소스 스캔으로 고정하고, 하트 환불 판정(pure) 을 검증한다.
- * legacy 어댑터(legacyAcceptance.ts / legacyDeposit*.ts)만 예외다.
+ * 읽기 전용 legacy 어댑터(legacyDepositStatus.ts)만 예외다. 과거 상태의 문서를
+ * 확정으로 옮기던 코드(legacyAcceptance.ts / legacyDepositNormalizer.ts /
+ * legacyAcceptanceClosure.ts)는 T04(2026-12-23)에 제거됐고, 이 파일이 그 제거를
+ * 고정한다.
  */
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -39,12 +42,15 @@ const LIB_DIR = resolve(__dirname, "..");
 const REPO_ROOT = resolve(__dirname, "../../../..");
 const FLUTTER_BLIND_DIR = resolve(REPO_ROOT, "lib/features/blind_meeting");
 
-/** 수락 단계를 아는 것이 허용되는 서버 모듈 (LEGACY_COMPATIBILITY_ONLY). */
-const LEGACY_SERVER_FILES = new Set([
-  "legacyAcceptance.ts",
-  "legacyDepositStatus.ts",
-  "legacyDepositNormalizer.ts",
-]);
+/** 수락 단계를 아는 것이 허용되는 서버 모듈 (LEGACY_COMPATIBILITY_ONLY, 읽기 전용). */
+const LEGACY_SERVER_FILES = new Set(["legacyDepositStatus.ts"]);
+
+/** Removed by T04 (2026-12-23): the repair / closure code of the legacy statuses. */
+const REMOVED_LEGACY_MODULES = [
+  "legacyAcceptance",
+  "legacyDepositNormalizer",
+  "legacyAcceptanceClosure",
+];
 
 function isTestFile(name: string): boolean {
   return name.endsWith(".test.ts") || name.endsWith(".emulator-test.ts");
@@ -178,6 +184,7 @@ describe("heart refund decision (pure)", () => {
       applicationRaw: charged,
       spendExists: true,
       refundExists: false,
+      spendAmount: 30,
     });
     assert.deepEqual(decision, {
       applicable: true,
@@ -192,6 +199,7 @@ describe("heart refund decision (pure)", () => {
       applicationRaw: charged,
       spendExists: true,
       refundExists: true,
+      spendAmount: 30,
     });
     assert.equal(decision.applicable, false);
     assert.equal(decision.reason, "already_refunded");
@@ -202,6 +210,7 @@ describe("heart refund decision (pure)", () => {
       applicationRaw: charged,
       spendExists: false,
       refundExists: false,
+      spendAmount: null,
     });
     assert.equal(decision.applicable, false);
     assert.equal(decision.reason, "spend_missing");
@@ -213,9 +222,58 @@ describe("heart refund decision (pure)", () => {
         applicationRaw: raw,
         spendExists: true,
         refundExists: false,
+        spendAmount: 30,
       });
       assert.equal(decision.applicable, false, JSON.stringify(raw));
       assert.equal(decision.reason, "no_charge");
+    }
+  });
+
+  // D-I (AUD-10): the amount is the actual deduction minus what was already
+  // returned for it — never the application's own number, never a constant.
+  it("the amount is the ledger's deduction, not the number on the application", () => {
+    const decision = decideHeartRefund({
+      applicationRaw: { heartChargeCount: 1, heartCost: 30 },
+      spendExists: true,
+      refundExists: false,
+      spendAmount: 20,
+    });
+    assert.deepEqual([decision.applicable, decision.amount], [true, 20]);
+  });
+
+  it("a partial refund already made leaves only the rest", () => {
+    const decision = decideHeartRefund({
+      applicationRaw: charged,
+      spendExists: true,
+      refundExists: false,
+      spendAmount: 30,
+      refundedAmount: 10,
+    });
+    assert.deepEqual([decision.applicable, decision.reason, decision.amount], [true, "refund", 20]);
+  });
+
+  it("a deduction that was fully returned (or more) gets nothing, by any request", () => {
+    for (const refundedAmount of [30, 45]) {
+      const decision = decideHeartRefund({
+        applicationRaw: charged,
+        spendExists: true,
+        refundExists: false,
+        spendAmount: 30,
+        refundedAmount,
+      });
+      assert.deepEqual([decision.applicable, decision.reason, decision.amount], [false, "fully_refunded", 0]);
+    }
+  });
+
+  it("a spend entry without a usable amount is an unidentified deduction", () => {
+    for (const spendAmount of [undefined, null, 0, -30, "30x", Number.NaN]) {
+      const decision = decideHeartRefund({
+        applicationRaw: charged,
+        spendExists: true,
+        refundExists: false,
+        spendAmount,
+      });
+      assert.deepEqual([decision.applicable, decision.reason, decision.amount], [false, "spend_missing", 0], String(spendAmount));
     }
   });
 });
@@ -249,17 +307,58 @@ describe("Flutter blind meeting production code has no accept / decline action",
   });
 });
 
-describe("legacy deposit normalizer never resurrects the acceptance stage", () => {
-  it("compiled normalizer has no awaiting_acceptance write and no acceptance window", () => {
-    const source = readFileSync(
-      resolve(__dirname, "..", "legacyDepositNormalizer.js"),
-      "utf8"
+describe("T04: the legacy acceptance / deposit repair code is removed and stays removed", () => {
+  function liveSources(): { name: string; source: string }[] {
+    return readdirSync(SRC_DIR)
+      .filter((name) => name.endsWith(".ts") && !isTestFile(name))
+      .map((name) => ({ name, source: readFileSync(resolve(SRC_DIR, name), "utf8") }));
+  }
+
+  it("the three modules do not exist and no source file imports them", () => {
+    const files = readdirSync(SRC_DIR);
+    for (const module of REMOVED_LEGACY_MODULES) {
+      assert.equal(files.includes(`${module}.ts`), false, `${module}.ts must not come back`);
+    }
+    const importPattern = new RegExp(
+      `from\\s+["'][^"']*/(${REMOVED_LEGACY_MODULES.join("|")})["']`
     );
-    assert.doesNotMatch(source, /serverStatus:\s*["']awaiting_acceptance["']/);
-    assert.doesNotMatch(source, /MEETING_STATUS_TO_APP\.awaiting_acceptance/);
-    assert.doesNotMatch(source, /acceptanceWindowStartedAt|acceptanceDeadline|acceptanceWindow/);
-    // outcome 이름에도 폐기된 상태가 없다.
-    assert.doesNotMatch(source, /["']awaiting_acceptance["']/);
+    // Test files too: a suite that imports a removed module does not compile.
+    for (const name of readdirSync(SRC_DIR).filter((file) => file.endsWith(".ts"))) {
+      assert.doesNotMatch(readFileSync(resolve(SRC_DIR, name), "utf8"), importPattern, name);
+    }
+  });
+
+  it("no live module moves a meeting to confirmed: a meeting is only ever created confirmed", () => {
+    for (const { name, source } of liveSources()) {
+      assert.doesNotMatch(
+        source,
+        /transitionMeetingStatus\(\s*[^,]+,\s*["']confirmed["']/,
+        `${name}: a legacy document must never be confirmed after the fact`
+      );
+    }
+  });
+
+  it("no live module repairs, flags or closes a legacy-status meeting", () => {
+    for (const { name, source } of liveSources()) {
+      assert.doesNotMatch(
+        source,
+        /repairLegacy|confirmLegacy|normalizeLegacyAwaiting|legacyRepairRequired|legacy_status_repair|LEGACY_REPAIR_BATCH_LIMIT/,
+        name
+      );
+    }
+  });
+
+  it("the legacy pre-confirmation status is in no live status set that makes a meeting joinable", () => {
+    // The only places outside the parser / FSM tables (types.ts) and the
+    // read-time adapter that may name the status are comments.
+    for (const { name, source } of liveSources()) {
+      if (name === "types.ts" || LEGACY_SERVER_FILES.has(name)) continue;
+      const code = source
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
+        .join("\n");
+      assert.doesNotMatch(code, /awaiting_acceptance|awaitingAcceptance/, name);
+    }
   });
 });
 
@@ -272,15 +371,13 @@ describe("acceptance timeout is fully removed (closure ②)", () => {
   it("scheduler has no response-window expiry step and never cancels for an acceptance timeout", () => {
     const scheduled = compiled("scheduled.js");
     assert.doesNotMatch(scheduled, /acceptanceWindow|responseWindows|acceptance_window_expired|expireBlindMeetingResponseWindows/);
-    // legacy 정규화 단계만 남는다.
-    assert.match(scheduled, /legacyAcceptance/);
+    // T04 (2026-12-23): the legacy normalisation steps are gone as well.
+    assert.doesNotMatch(scheduled, /legacyAcceptance|legacyNormalize|legacyDepositNormalizer/);
   });
 
-  it("no live or legacy module writes acceptance-stage fields", () => {
+  it("no live module writes acceptance-stage fields", () => {
     for (const file of [
       "orchestrator.js",
-      "legacyAcceptance.js",
-      "legacyDepositNormalizer.js",
       "meetingConfirmation.js",
       "scheduled.js",
       "store.js",
@@ -298,8 +395,6 @@ describe("recentlyMet means an actual meeting, not a match", () => {
 
   it("confirmation / chat opening does not record met users", () => {
     assert.doesNotMatch(compiled("meetingConfirmation.js"), /recordMetUsers/);
-    assert.doesNotMatch(compiled("legacyAcceptance.js"), /recordMetUsers/);
-    assert.doesNotMatch(compiled("legacyDepositNormalizer.js"), /recordMetUsers/);
   });
 
   it("recordMetUsers is called from the attendance (safety stamp) path only", () => {

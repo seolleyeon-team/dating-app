@@ -72,6 +72,12 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   unlockDirectChat: reviewCapable("opens a paid 1:1 chat"),
   purchaseRecommendationRefresh: reviewCapable("paid recommendation refresh"),
   sendChatText: reviewCapable("writes a chat message"),
+  proposePromiseScheduleChange: reviewCapable(
+    "proposes a new time / place for a confirmed promise of the caller"
+  ),
+  respondPromiseScheduleChange: reviewCapable(
+    "answers or withdraws a schedule-change proposal of the caller's promise"
+  ),
   getChatRealProfilePhoto: appUser("reads a chat partner's real photo"),
   updateProfileVisibility: appUser("changes the caller's recommendation visibility"),
 
@@ -148,6 +154,57 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
       "sign-in completion issued after it verified control of the mailbox " +
       "(safety/appeals.ts); App Check enforced; bounded text; one appeal " +
       "per subject per day; the same answer for every ticket",
+  },
+
+  // ---- rights of an account in any state (OWNER-Q-01 / OWNER-Q-04) ----------
+  getMyConsentState: {
+    gate: "exempt",
+    reason:
+      "reading one's own consent state is a right of every account state " +
+      "(suspended, banned, deletion pending included). rightsAccess.ts " +
+      "reads users/{request.auth.uid} only and returns consent items, " +
+      "versions and times — nothing else of the document",
+  },
+  updateMyOptionalConsents: {
+    gate: "exempt",
+    reason:
+      "withdrawing an optional consent must work in every account state. " +
+      "rightsAccess.ts writes the caller's own optional consents and their " +
+      "append-only log only; new agreements are bounded per day, a " +
+      "withdrawal is never refused; a required consent is answered with " +
+      "the pointer to account withdrawal",
+  },
+  submitPrivacyRightsInquiry: {
+    gate: "exempt",
+    reason:
+      "the privacy / rights inquiry is the support channel that stays open " +
+      "for a sanctioned account (submitInquiry is behind the active gate). " +
+      "It stores one bounded case per request id for the caller's own " +
+      "account (fixed categories, daily bound), opens no chat room and " +
+      "returns a receipt number only",
+  },
+  rightsTicketAction: {
+    gate: "exempt",
+    reason:
+      "OWNER-Q-01: the caller CANNOT hold a session, so there is no account " +
+      "to gate. The proof is a purpose-bound, single-use, 30-minute ticket " +
+      "issued after the mailbox was re-confirmed (safety/appeals.ts); the " +
+      "subject comes from the ticket document only; an unknown, expired, " +
+      "used or foreign-purpose ticket gets one refusal. Actions: own " +
+      "consent state, optional-consent change, own appeal result, privacy " +
+      "inquiry, account withdrawal through the normal deletion pipeline. " +
+      "No session is minted; App Check enforced",
+  },
+  claimRightsTickets: {
+    gate: "exempt",
+    reason:
+      "OWNER-Q-01: a banned / indefinitely suspended account has its " +
+      "Firebase Auth user disabled, so the mail link cannot become the " +
+      "session the sign-in completion needs. The server token of that mail " +
+      "link (delivered to the mailbox only) is exchanged for the appeal " +
+      "ticket and the rights tickets of a SANCTIONED mailbox, and is spent " +
+      "with them; nothing is issued for a mailbox without a sanction. No " +
+      "session is minted; App Check enforced",
   },
 
   // ---- operators -----------------------------------------------------------
@@ -252,13 +309,15 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   meetingIcebreakerAction: {
     gate: "account_state",
     reason:
-      "meetingIcebreaker/functions.ts: requireActiveAccount before any action; " +
-      "membership is checked per action afterwards",
+      "meetingIcebreaker/functions.ts: requireParticipationAccount (active + verified " +
+      "school mailbox, or the store-review session) before any action; membership " +
+      "is checked per action afterwards",
   },
   submitSafetyStamp: {
     gate: "account_state",
     reason:
-      "safetyStamp.ts: requireActiveAccount before the room membership check",
+      "safetyStamp.ts: requireParticipationAccount (active + verified school mailbox, " +
+      "or the store-review session) before the room membership check",
   },
   submitSafetyStampFollowUp: {
     gate: "account_state",
@@ -268,7 +327,7 @@ export const CALLABLE_ACCOUNT_STATE_POLICY: Readonly<
   prepareSafetyStampProximity: {
     gate: "account_state",
     reason:
-      "safetyStampProximity.ts: requireActiveAccount before the room and " +
+      "safetyStampProximity.ts: requireParticipationAccount before the room and " +
       "promise are read",
   },
 

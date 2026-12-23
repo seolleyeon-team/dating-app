@@ -21,6 +21,14 @@ class IapService extends ChangeNotifier {
 
   static final IapService instance = IapService._();
 
+  /// A service over fakes: the store and the server grant are replaced, the
+  /// purchase handling is the real one.
+  @visibleForTesting
+  IapService.forTesting({
+    required InAppPurchase inAppPurchase,
+    required HeartPurchaseGateway purchaseGateway,
+  }) : this._(inAppPurchase: inAppPurchase, purchaseGateway: purchaseGateway);
+
   final InAppPurchase _inAppPurchase;
   final HeartPurchaseGateway _purchaseGateway;
   final Set<String> _processingTransactionIds = <String>{};
@@ -36,6 +44,10 @@ class IapService extends ChangeNotifier {
   String? _activeProductId;
   String? _lastError;
   String? _lastSuccessProductId;
+  String? _lastHeldNotice;
+  int? _lastTestHeartBalance;
+  bool _lastPurchaseWasTest = false;
+  bool _lastPurchaseWasReplay = false;
   List<ProductDetails> _products = const <ProductDetails>[];
   Set<String> _notFoundProductIds = const <String>{};
 
@@ -58,6 +70,24 @@ class IapService extends ChangeNotifier {
   String? get activeProductId => _activeProductId;
   String? get lastError => _lastError;
   String? get lastSuccessProductId => _lastSuccessProductId;
+
+  /// MONEY-C1: the last purchase is held until the store confirms it. Not an
+  /// error and not a success: nothing was granted yet and the transaction is
+  /// left unfinished so it is delivered again.
+  String? get lastHeldNotice => _lastHeldNotice;
+
+  /// MONEY-C1: the last purchase was credited to the TEST wallet (decided by
+  /// the server). It is never reported as purchased hearts.
+  bool get lastPurchaseWasTest => _lastPurchaseWasTest;
+
+  /// The server answered that this purchase had been processed before and
+  /// that THIS delivery added nothing (`granted: false`,
+  /// `alreadyGranted: true`). It is finished like a grant, but it is not
+  /// reported as a charge.
+  bool get lastPurchaseWasReplay => _lastPurchaseWasReplay;
+
+  /// The test balance the server returned with that test purchase, if any.
+  int? get lastTestHeartBalance => _lastTestHeartBalance;
   List<ProductDetails> get products =>
       List<ProductDetails>.unmodifiable(_products);
   Set<String> get notFoundProductIds =>
@@ -261,6 +291,10 @@ class IapService extends ChangeNotifier {
     _activeProductId = product.id;
     _lastError = null;
     _lastSuccessProductId = null;
+    _lastHeldNotice = null;
+    _lastPurchaseWasTest = false;
+    _lastPurchaseWasReplay = false;
+    _lastTestHeartBalance = null;
     notifyListeners();
     _debugLog(
       '${purchasePlatform.name} purchase requested product=${product.id}',
@@ -401,10 +435,32 @@ class IapService extends ChangeNotifier {
       _handledTransactionIds.add(transactionId);
       _activeProductId = null;
       _lastError = null;
-      _lastSuccessProductId = purchase.productID;
+      _lastHeldNotice = null;
+      if (result.isTestPurchase) {
+        // A test credit is not a purchase of hearts: no success banner of a
+        // real charge, and the real balance did not change.
+        _lastPurchaseWasTest = true;
+        _lastPurchaseWasReplay = false;
+        _lastTestHeartBalance = result.testHeartBalance;
+        _lastSuccessProductId = null;
+      } else {
+        _lastPurchaseWasTest = false;
+        _lastTestHeartBalance = null;
+        // The success banner says that hearts were charged: only for a
+        // delivery that did add them. A replay (`granted: false`) is
+        // finished the same way but added nothing now.
+        _lastPurchaseWasReplay = !result.granted;
+        _lastSuccessProductId = result.granted ? purchase.productID : null;
+      }
       notifyListeners();
     } catch (error) {
       _activeProductId = null;
+      final refusal = granted ? null : heartGrantRefusalOf(error);
+      if (refusal != null) {
+        await _applyGrantRefusal(refusal, purchase, transactionId);
+        return;
+      }
+      _lastHeldNotice = null;
       _recordError(
         granted
             ? '하트는 지급됐지만 결제 마무리를 확인하지 못했어요. 앱을 다시 열어주세요.'
@@ -416,6 +472,46 @@ class IapService extends ChangeNotifier {
     } finally {
       _processingTransactionIds.remove(transactionId);
     }
+  }
+
+  /// MONEY-C1: a stable refusal of the server is a decision, not a failure
+  /// to be retried.
+  Future<void> _applyGrantRefusal(
+    HeartGrantRefusal refusal,
+    PurchaseDetails purchase,
+    String transactionId,
+  ) async {
+    _debugLog(
+      'Purchase refused (${refusal.name}) '
+      'transaction=${_logKey(transactionId)}',
+    );
+    _lastSuccessProductId = null;
+    _lastPurchaseWasTest = false;
+    _lastPurchaseWasReplay = false;
+    _lastTestHeartBalance = null;
+    if (!refusal.finishesTransaction) {
+      // Held until verified: the transaction stays unfinished and is NOT
+      // remembered as handled, so the next delivery (purchase stream, app
+      // start, restore) asks the server again. No retry loop from here.
+      _lastError = null;
+      _lastHeldNotice = refusal.userMessage;
+      notifyListeners();
+      return;
+    }
+    // Nothing will ever be granted for this transaction: finish it so the
+    // store does not deliver it forever, and never ask the server again.
+    _handledTransactionIds.add(transactionId);
+    _lastHeldNotice = null;
+    try {
+      await _completePurchase(purchase, transactionId);
+    } catch (error) {
+      // The next delivery finishes it (see `_handledTransactionIds`).
+      _debugLog(
+        'Finishing a refused purchase failed '
+        'transaction=${_logKey(transactionId)}: ${error.runtimeType}',
+      );
+    }
+    _recordError(refusal.userMessage);
   }
 
   String _verificationDataFor(PurchaseDetails purchase) {

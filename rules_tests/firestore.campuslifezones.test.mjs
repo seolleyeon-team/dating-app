@@ -106,6 +106,16 @@ test("DENY also for an account that is not student-verified yet (profile-edit br
   const me = await kakaoSession(ME);
   await assertFails(updateDoc(doc(me, "users", ME), zonePatch(["gangnam"])));
   await assertFails(updateDoc(doc(me, "users", ME), zonePatch(["sinchon", "songdo", "sinchon"])));
+  // OWNER-Q-07: without a verified school mailbox no onboarding value is
+  // writable, a valid zone included (this request was accepted before).
+  await assertFails(updateDoc(doc(me, "users", ME), zonePatch(["songdo"])));
+});
+
+test("the profile-edit branch of a verified account still validates the value (kakaoUserId omitted from the write)", async () => {
+  await withClearedDb((db) => seedOwner(db, { grade: "1" }));
+  const me = await kakaoSession(ME);
+  await assertFails(updateDoc(doc(me, "users", ME), zonePatch(["gangnam"])));
+  await assertFails(updateDoc(doc(me, "users", ME), zonePatch(["sinchon", "songdo", "sinchon"])));
   await assertSucceeds(updateDoc(doc(me, "users", ME), zonePatch(["songdo"])));
 });
 

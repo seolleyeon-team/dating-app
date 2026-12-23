@@ -30,6 +30,7 @@ import '../../support/fake_auth_session.dart';
 // verification screen is open; the update gate comes before the sanction.
 
 const String _ticketValue = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE';
+const String _rightsTicketValue = 'RightsTicket0123456789-_abcdefghijklmnopqrs';
 final DateTime _now = DateTime(2026, 12, 6, 12);
 
 Map<String, dynamic> _suspended({String category = 'harassment'}) {
@@ -80,6 +81,12 @@ AccountStateRefreshOutcome _knownSuspended() {
         'actionType': 'indefinite_suspension',
         'categoryCode': 'spam_or_fraud',
         'endsAtMs': null,
+      },
+      'restriction': <String, Object?>{
+        'inForce': true,
+        'kind': 'indefinite_suspension',
+        'endsAtMs': null,
+        'remainingMs': null,
       },
       'appeal': null,
     })!,
@@ -153,7 +160,6 @@ void main() {
       monitor = AccountSanctionMonitor(
         watch: watch.call,
         refreshGateway: refresh,
-        now: () => _now,
       )..addListener(() => notifications += 1);
     });
 
@@ -194,13 +200,28 @@ void main() {
       expect(notifications, 2);
     });
 
-    test('an ended timed suspension on the document is not a sanction', () {
+    // REPLACED (OWNER-Q-08 / T02). Before: "an ended timed suspension on the
+    // document is not a sanction" — the monitor compared the stored end with
+    // the device clock.
+    test('a stored end that has passed on this device is still a sanction: '
+        'the monitor compares no time', () {
       monitor.bindUser('u1');
       watch.controllers['u1']!.add(<String, dynamic>{
         ..._suspended(),
-        'suspensionEndsAt': Timestamp.fromDate(DateTime(2026, 12, 6, 11, 59)),
+        'suspensionEndsAt': Timestamp.fromDate(DateTime(2000, 1, 1)),
       });
+      expect(monitor.notice, isNotNull);
+
+      // The server restored the stored status: only that clears it.
+      watch.controllers['u1']!.add(_active);
       expect(monitor.notice, isNull);
+    });
+
+    test('the monitor has no clock to be given (source contract)', () {
+      final source = File(
+        'lib/features/account_sanction/services/account_sanction_monitor.dart',
+      ).readAsStringSync();
+      expect(source, isNot(contains('DateTime')));
     });
 
     test('sign-out drops the listener and everything known', () {
@@ -262,7 +283,6 @@ void main() {
       monitor = AccountSanctionMonitor(
         watch: watch.call,
         refreshGateway: refresh,
-        now: () => _now,
       );
     });
 
@@ -408,7 +428,6 @@ void main() {
       monitor = AccountSanctionMonitor(
         watch: watch.call,
         refreshGateway: _Refresh(),
-        now: () => _now,
       );
       navigatorKey = GlobalKey<NavigatorState>();
       observer = CurrentRouteObserver();
@@ -817,7 +836,7 @@ void main() {
       expect(find.text('some other screen'), findsNothing);
       expect(find.text('route:${RouteNames.accountSanction}'), findsOneWidget);
       // Memory only.
-      expect(SignInRefusalMemory.held(DateTime.now()), same(args.refusal));
+      expect(SignInRefusalMemory.held(), same(args.refusal));
       final prefs = await SharedPreferences.getInstance();
       for (final key in prefs.getKeys()) {
         expect(prefs.get(key).toString(), isNot(contains(_ticketValue)));
@@ -896,6 +915,103 @@ void main() {
       expect(pushed, isEmpty);
       expect(auth.temporarySessionClears, 0);
       provider.dispose();
+    });
+
+    // RIGHTS-C5, case 2: the Auth user itself is disabled (banned /
+    // indefinitely suspended). The sign-in never reaches the completion
+    // callable; the auth service claims the notice and the tickets with the
+    // server token of the same link.
+    testWidgets('a disabled account: the claimed notice and rights tickets '
+        'reach the sanction screen in memory only', (tester) async {
+      final claimed = SanctionSignInRefusal.fromClaim(<String, Object?>{
+        'sanction': <String, Object?>{
+          'kind': 'permanent_ban',
+          'categoryCode': 'harassment',
+          'endsAtMs': null,
+        },
+        'appeal': <String, Object?>{
+          'ticket': _ticketValue,
+          'expiresAtMs': 1797000000000,
+        },
+        'rights': <String, Object?>{
+          'expiresAtMs': 1797000000000,
+          'tickets': <String, Object?>{
+            'appeal_result': _rightsTicketValue,
+            'privacy_inquiry': _rightsTicketValue,
+            'account_withdrawal': _rightsTicketValue,
+          },
+        },
+      })!;
+      auth.completionError = DisabledAccountSignInRefusal(claimed);
+      await tester.pumpWidget(app());
+      final provider = start();
+      await settleAsync(tester);
+
+      await deliver(tester);
+
+      expect(pushed, hasLength(1));
+      expect(pushed.single.name, RouteNames.accountSanction);
+      final args = pushed.single.arguments! as AccountSanctionRouteArgs;
+      expect(args.withoutDetails, isFalse);
+      expect(args.refusal, same(claimed));
+      expect(
+        args.refusal!.rightsTickets!.has(RightsTicketPurpose.accountWithdrawal),
+        isTrue,
+      );
+      expect(auth.temporarySessionClears, 1);
+      expect(provider.isAuthenticated, isFalse);
+      // Memory only, and not in the route name.
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs.getKeys()) {
+        expect(prefs.get(key).toString(), isNot(contains(_ticketValue)));
+        expect(prefs.get(key).toString(), isNot(contains(_rightsTicketValue)));
+      }
+      expect(pushed.single.name, isNot(contains(_rightsTicketValue)));
+      provider.dispose();
+    });
+
+    testWidgets('a disabled account whose claim is not available: the '
+        'generic refusal (ask for a new link), never a way in', (tester) async {
+      auth.completionError = const DisabledAccountSignInRefusal(null);
+      await tester.pumpWidget(app());
+      final provider = start();
+      await settleAsync(tester);
+
+      await deliver(tester);
+
+      expect(pushed, hasLength(1));
+      final args = pushed.single.arguments! as AccountSanctionRouteArgs;
+      expect(args.withoutDetails, isTrue);
+      expect(args.refusal, isNull);
+      expect(provider.isAuthenticated, isFalse);
+      provider.dispose();
+    });
+
+    test('the auth service claims only on `user-disabled`, with the token of '
+        'the same link, and logs nothing of it', () {
+      final source = File('lib/services/auth_service.dart').readAsStringSync();
+      final start = source.indexOf(
+        'await signInWithEmailLink(email: email, emailLink: emailLink);',
+      );
+      expect(start, greaterThan(0));
+      final hook = source.substring(
+        start,
+        source.indexOf('return completePrimaryStudentEmailAuth(', start),
+      );
+      expect(hook, contains("if (error.code != 'user-disabled') rethrow;"));
+      expect(
+        hook,
+        contains('throw await claimRightsOfDisabledAccount(token: token);'),
+      );
+      final claimStart = source.indexOf(
+        'Future<DisabledAccountSignInRefusal> claimRightsOfDisabledAccount(',
+      );
+      final claim = source.substring(
+        claimStart,
+        source.indexOf('\n  }\n', claimStart),
+      );
+      expect(claim, contains('gateway.claim(mailLinkToken: token)'));
+      expect(RegExp(r'\b(print|log|debugPrint)\(').hasMatch(claim), isFalse);
     });
 
     test('the verification screen and the link handler share one presentation '

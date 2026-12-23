@@ -562,7 +562,10 @@ export async function runCommunityContentHideJobSafely(
     return await runCommunityContentHideJob(firestore, jobId, options);
   } catch (error) {
     logger.error("communityModeration.hide: job interrupted, it resumes from its checkpoint", {
-      jobId, error: String(error),
+      // OWNER-Q-09: the error's class only. A Firestore error message can
+      // quote the path of the post or comment the page was writing, next to
+      // a job id that resolves to the author.
+      jobId, errorType: error instanceof Error ? error.name : typeof error,
     });
     const snapshot = await firestore.collection(CONTENT_HIDE_JOB_COLLECTION).doc(jobId).get().catch(() => null);
     return view(jobId, (snapshot?.data() ?? {}) as Record<string, unknown>);

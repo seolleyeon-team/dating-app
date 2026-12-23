@@ -9,6 +9,7 @@ import {
   RetentionPurgeStageError,
   runAccountDeletionRetentionPurgeStages,
   SAFETY_RETENTION_BUDGET_MS,
+  safeErrorMessageHead,
 } from "./accountDeletionRetentionPurge";
 
 /**
@@ -178,4 +179,36 @@ test("RES-07: the schedule declares its timeout, the sanction secret and unwindo
     schedule,
     /safetyRetention: \(\) =>\s*runSafetyRetention\(firestore, \{ budgetMs: SAFETY_RETENTION_BUDGET_MS \}\)/,
   );
+});
+
+test("OWNER-Q-09: the logged head of a stage error keeps the status and drops every path, link and id", () => {
+  const uid = "4212345678";
+  const cases: Array<[unknown, string]> = [
+    [
+      new Error("9 FAILED_PRECONDITION: The query requires an index. You can create it here: https://console.firebase.google.com/v1/r/project/p/firestore/indexes?create_composite=abc"),
+      "9 FAILED_PRECONDITION: The query requires an index. You can create it here:",
+    ],
+    [
+      new Error(`5 NOT_FOUND: No document to update: projects/p/databases/(default)/documents/chat_rooms/dm_${uid}_4298765432/messages/m1`),
+      "5 NOT_FOUND: No document to update:",
+    ],
+    [new Error(`cleanup failed for ${uid}`), "cleanup failed for [id]"],
+    [new Error("owner Zk3vQ9pLm2XyT7uA1bCd could not be purged"), "owner [id] could not be purged"],
+    [new Error(`users/${uid}/deviceTokens is not empty`), ""],
+    [new Error("account_deletion_retention_purge_stage_failed:messages,teams"), "account_deletion_retention_purge_stage_failed:messages,teams"],
+    [new Error("10 ABORTED: Too much contention on these documents."), "10 ABORTED: Too much contention on these documents."],
+    ["plain text 12345678", "plain text [id]"],
+    [{ message: uid }, ""],
+    [undefined, ""],
+  ];
+  for (const [error, expected] of cases) {
+    const head = safeErrorMessageHead(error);
+    assert.equal(head, expected);
+    assert.ok(!head.includes(uid) && head.length <= 120);
+  }
+  // The only error text the schedule logs goes through that function.
+  const source = readFileSync(join(__dirname, "..", "src", "accountDeletionRetentionPurge.ts"), "utf8");
+  assert.equal((source.match(/\.message\b/g) ?? []).length, 1, "one read of an error message: inside safeErrorMessageHead");
+  assert.match(source, /errorMessageHead: safeErrorMessageHead\(error\),/);
+  assert.doesNotMatch(source, /String\(error\)|error\.stack|\$\{error\}/);
 });

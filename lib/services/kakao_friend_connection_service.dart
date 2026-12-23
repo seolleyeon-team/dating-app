@@ -40,16 +40,16 @@ class KakaoFriendConnectionException implements Exception {
   String toString() => userMessage;
 }
 
-/// Result of the one-time friend snapshot callable.
+/// Result of the one-time friend snapshot callable: whether it is recorded as
+/// completed. MATCH-C1: the answer carries no count and no friend — the
+/// client never learns how many friends were found or who they are.
 class KakaoFriendSnapshotResult {
   const KakaoFriendSnapshotResult({
     required this.completed,
-    required this.pairCount,
     this.alreadyCompleted = false,
   });
 
   final bool completed;
-  final int pairCount;
   final bool alreadyCompleted;
 }
 
@@ -284,7 +284,8 @@ class KakaoFriendConnectionService {
   /// `createKakaoFriendPairsOnce` callable. This IS the Friends-API access
   /// verification — there is no separate client-side friends fetch. The
   /// server verifies the token, reads the friend list once, and materializes
-  /// `kakaoFriendPairs` + bilateral `recommendationExclusions`.
+  /// the friend pairs and applies the exclusion itself; none of it is readable
+  /// by the client.
   Future<KakaoFriendSnapshotResult> createFriendSnapshotOnce() async {
     _requireCanonicalSession();
     final accessToken = await _authService.getKakaoAccessTokenForFunctions();
@@ -307,7 +308,6 @@ class KakaoFriendConnectionService {
       return KakaoFriendSnapshotResult(
         completed:
             data['completed'] == true || data['alreadyCompleted'] == true,
-        pairCount: (data['pairCount'] as num?)?.toInt() ?? 0,
         alreadyCompleted: data['alreadyCompleted'] == true,
       );
     } on FirebaseFunctionsException catch (e) {

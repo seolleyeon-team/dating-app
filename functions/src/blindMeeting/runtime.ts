@@ -66,6 +66,3 @@ export const BLIND_MEETING_MATCHING_TICK_LIMITS = {
   /** Waiting applications considered for one replacement search. */
   maxReplacementCandidates: 300,
 } as const;
-
-/** Legacy-status repair: meetings read per run (the sets should be empty). */
-export const LEGACY_REPAIR_BATCH_LIMIT = 200;

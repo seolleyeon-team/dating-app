@@ -260,10 +260,23 @@ service cloud.firestore {
           );
     }
 
+    // OWNER-Q-07: ordinary participation needs a verified school mailbox.
+    // `isStudentVerified` is written by the server only, in the transaction
+    // that binds the mailbox (completePrimaryStudentEmailAuth); no client
+    // allowlist of users/{uid} names it. The one exception is the explicit
+    // Play Review scope (fixed uids + claims, isPlayReviewSession()): review
+    // accounts have no mailbox and keep exactly what they could do before.
+    // The verified test is first, so a verified caller never evaluates the
+    // review expression.
+    function accountDataIsVerified(data) {
+      return data.get('isStudentVerified', false) == true || isPlayReviewSession();
+    }
+
     function callerAccountIsActive() {
       return isSignedIn() &&
           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          accountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+          accountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) &&
+          accountDataIsVerified(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
     }
 
     function callerMayWriteDatingContent() {
@@ -450,11 +463,6 @@ service cloud.firestore {
       return /databases/$(database)/documents/playReviewBambooPosts/$(postId)/comments/$(commentId);
     }
 
-    function reviewBambooParentExists(postId) {
-      return exists(reviewBambooPostPath(postId)) &&
-        get(reviewBambooPostPath(postId)).data.dataPartition == 'play_review';
-    }
-
     function reviewBambooLikeCountBound(postId) {
       return !bambooFieldChanged('likeCount') ||
         (
@@ -534,6 +542,17 @@ service cloud.firestore {
           !isStorageSourcePath(value);
     }
 
+    // users/{uid}.profileImageUrl is what other members are shown. It is in no
+    // client allowlist, so an accepted client write leaves it as stored (first
+    // clause); should a later allowlist ever let a client set it, the value
+    // still has to be a public media URL - never a source-photo path or a
+    // signed URL.
+    function profileImageUrlWriteOk() {
+      return request.resource.data.get('profileImageUrl', null) ==
+            resource.data.get('profileImageUrl', null) ||
+          isSafePublicMediaUrl(request.resource.data.profileImageUrl);
+    }
+
     function isApprovedAvatarStoragePath(value) {
       return value is string &&
           (
@@ -542,144 +561,23 @@ service cloud.firestore {
           );
     }
 
-    function avatarPublicMediaOk(avatar) {
-      return avatar is map &&
-          !avatar.keys().hasAny([
-            'sourcePhotos',
-            'sourcePhotoUrls',
-            'sourcePhotoRefs',
-            'sourcePhotoIds',
-            'sourcePhotoGcsUri',
-            'gcsUri',
-            'clipEmbedding',
-            'clipEmbeddings',
-            'vector',
-            'faceEmbedding',
-            'faceEmbeddings',
-            'qaEmbeddings',
-            'signedUrl',
-            'signedUrls',
-            'previewUrl',
-            'previewUrls',
-            'candidatePreviewUrl',
-            'candidatePreviewUrls'
-          ]) &&
-          (!avatar.keys().hasAny(['approvedAvatarUrl']) ||
-            avatar.approvedAvatarUrl == null ||
-            avatar.approvedAvatarUrl == "" ||
-            isSafePublicMediaUrl(avatar.approvedAvatarUrl)) &&
-          (!avatar.keys().hasAny(['approvedAvatarStoragePath']) ||
-            avatar.approvedAvatarStoragePath == null ||
-            avatar.approvedAvatarStoragePath == "" ||
-            isApprovedAvatarStoragePath(avatar.approvedAvatarStoragePath));
+    // users/{uid}.avatar.approvedAvatarStoragePath is the display reference of
+    // the approved avatar. avatarApprovalFieldsUnchanged() keeps a client from
+    // writing it at all, so the first clause holds for every accepted write;
+    // should a later rule ever let a client set it, the value still has to be
+    // an object of an approved-avatar bucket.
+    function approvedAvatarStoragePathWriteOk() {
+      let after = request.resource.data.get('avatar', null);
+      let before = resource.data.get('avatar', null);
+      return (after is map ? after.get('approvedAvatarStoragePath', null) : null) ==
+            (before is map ? before.get('approvedAvatarStoragePath', null) : null) ||
+          isApprovedAvatarStoragePath(after.approvedAvatarStoragePath);
     }
 
-    function onboardingPhotoUrlsOk(onboarding, data) {
-      return !onboarding.keys().hasAny(['photoUrls']) ||
-          (
-            onboarding.photoUrls is list &&
-            onboarding.photoUrls.size() <= 1 &&
-            (
-              onboarding.photoUrls.size() == 0 ||
-              (
-                data.avatar is map &&
-                data.avatar.approvedAvatarUrl is string &&
-                onboarding.photoUrls[0] == data.avatar.approvedAvatarUrl &&
-                isSafePublicMediaUrl(onboarding.photoUrls[0])
-              )
-            )
-          );
-    }
-
-    function onboardingPublicMediaOk(onboarding, data) {
-      return onboarding is map &&
-          !onboarding.keys().hasAny([
-            'sourcePhotos',
-            'sourcePhotoUrls',
-            'sourcePhotoRefs',
-            'sourcePhotoIds',
-            'sourcePhotoGcsUri',
-            'gcsUri',
-            'clipEmbedding',
-            'clipEmbeddings',
-            'vector',
-            'faceEmbedding',
-            'faceEmbeddings',
-            'signedUrl',
-            'signedUrls',
-            'previewUrl',
-            'previewUrls',
-            'candidatePreviewUrl',
-            'candidatePreviewUrls'
-          ]) &&
-          onboardingPhotoUrlsOk(onboarding, data) &&
-          (
-            !onboarding.keys().hasAny(['avatarUrls']) ||
-            (
-              onboarding.avatarUrls is list &&
-              onboarding.avatarUrls.size() <= 1 &&
-              (
-                onboarding.avatarUrls.size() == 0 ||
-                isSafePublicMediaUrl(onboarding.avatarUrls[0])
-              )
-            )
-          );
-    }
-
-    function avatarApprovalFieldsAbsent(data) {
-      return !data.keys().hasAny(['avatar']) ||
-          !(data.avatar is map) ||
-          !data.avatar.keys().hasAny([
-            'approvedAvatarUrl',
-            'approvedAvatarStoragePath'
-          ]);
-    }
-
-    // B-07: onboarding.representativeImageUrl and onboarding.profileImageUrl
-    // are image URLs the server reads as a member's picture (public profile
-    // projection, chat participantInfo, friend snapshots). No client build
-    // has ever written them, but they were missing from the two lists below,
-    // so a modified client could point them at any external host and have
-    // other members' devices fetch it. They are server-owned like
-    // avatarUrls / photoUrls.
-    function onboardingAvatarPhotoFieldsAbsent(data) {
-      let onboarding = data.get('onboarding', {});
-      return onboarding is map &&
-          !onboarding.keys().hasAny([
-            'sourcePhotoUploadCount',
-            'sourcePhotoUploadStatus',
-            'sourcePhotoLastQueuedAt',
-            'avatarGenerationJobId',
-            'avatarSourceSelectionVersion',
-            'avatarUrls',
-            'photoUrls',
-            'representativeImageUrl',
-            'profileImageUrl',
-            'sourcePhotos',
-            'sourcePhotoUrls',
-            'sourcePhotoRefs',
-            'sourcePhotoIds',
-            'sourcePhotoGcsUri',
-            'sourcePhotoUploadCount',
-            'sourcePhotoUploadStatus',
-            'sourcePhotoLastQueuedAt',
-            'avatarGenerationJobId',
-            'avatarSourceSelectionVersion',
-            'gcsUri',
-            'signedUrl',
-            'signedUrls',
-            'previewUrl',
-            'previewUrls',
-            'candidatePreviewUrl',
-            'candidatePreviewUrls',
-            'clipEmbedding',
-            'clipEmbeddings',
-            'vector',
-            'faceEmbedding',
-            'faceEmbeddings'
-          ]);
-    }
-
+    // The approved avatar is written by the approval callable only. `avatar`
+    // is in no client allowlist of users/{uid}, so this never refuses a write
+    // the allowlists accept; it is stated on the update rule so the protection
+    // does not depend on the allowlists alone.
     function avatarApprovalFieldsUnchanged() {
       return (
           request.resource.data.keys().hasAny(['avatar']) &&
@@ -738,6 +636,13 @@ service cloud.firestore {
           campusLifeZonesValueOk(onboardingCampusLifeZones(request.resource.data));
     }
 
+    // B-07: onboarding.representativeImageUrl and onboarding.profileImageUrl
+    // are image URLs the server reads as a member's picture (public profile
+    // projection, chat participantInfo, friend snapshots). No client build
+    // has ever written them, but they were missing from the list below,
+    // so a modified client could point them at any external host and have
+    // other members' devices fetch it. They are server-owned like
+    // avatarUrls / photoUrls.
     function onboardingAvatarPhotoFieldsUnchanged() {
       let after = request.resource.data.get('onboarding', {});
       let before = resource.data.get('onboarding', {});
@@ -775,57 +680,6 @@ service cloud.firestore {
             'faceEmbedding',
             'faceEmbeddings'
           ]);
-    }
-
-    function clientDoesNotCreateAvatarDisplayFields(data) {
-      return avatarApprovalFieldsAbsent(data) &&
-          onboardingAvatarPhotoFieldsAbsent(data);
-    }
-
-    function clientDoesNotModifyAvatarDisplayFields() {
-      return avatarApprovalFieldsUnchanged() &&
-          onboardingAvatarPhotoFieldsUnchanged();
-    }
-
-    function publicUserMediaOk(data) {
-      return !data.keys().hasAny([
-            'sourcePhotos',
-            'sourcePhotoUrls',
-            'sourcePhotoRefs',
-            'sourcePhotoIds',
-            'sourcePhotoGcsUri',
-            'sourcePhotoGcsUris',
-            'chatRealPhoto',
-            'chatRealPhotoUrl',
-            'realPhotoUrl',
-            'realProfilePhotoUrl',
-            'gcsUri',
-            'signedUrl',
-            'signedUrls',
-            'candidatePreviewUrl',
-            'candidatePreviewUrls',
-            'previewUrl',
-            'previewUrls',
-            'clipEmbedding',
-            'clipEmbeddings',
-            'vector',
-            'faceEmbedding',
-            'faceEmbeddings',
-            'qaEmbeddings'
-          ]) &&
-          (!data.keys().hasAny(['profileImageUrl']) ||
-            data.profileImageUrl == null ||
-            data.profileImageUrl == "" ||
-            (
-              data.avatar is map &&
-              data.avatar.approvedAvatarUrl is string &&
-              data.profileImageUrl == data.avatar.approvedAvatarUrl &&
-              isSafePublicMediaUrl(data.profileImageUrl)
-            )) &&
-          (!data.keys().hasAny(['avatar']) ||
-            avatarPublicMediaOk(data.avatar)) &&
-          (!data.keys().hasAny(['onboarding']) ||
-            onboardingPublicMediaOk(data.onboarding, data));
     }
 
     function chatRoomParticipantIds(data) {
@@ -1012,17 +866,6 @@ service cloud.firestore {
           );
     }
 
-    function isPromiseCancellationUpdate() {
-      return request.resource.data.keys().hasAny(['status']) &&
-          request.resource.data.status == 'cancelled' &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status',
-            'cancelledAt',
-            'cancelledReason',
-            'updatedAt'
-          ]);
-    }
-
     function canCreatePromiseDeletionMessage(roomId) {
       return request.resource.data.keys().hasAll([
             'type',
@@ -1036,13 +879,6 @@ service cloud.firestore {
           isPromiseParty(
             get(/databases/$(database)/documents/chat_rooms/$(roomId)/promises/$(request.resource.data.promiseId)).data
           );
-    }
-
-    function canUpdatePromise(roomId) {
-      return isExistingChatRoomParticipant(roomId) &&
-          (!isPromiseCancellationUpdate() || isPromiseParty(resource.data)) &&
-          (!isBlindMeetingRoomData(blindRoomData(roomId)) ||
-            blindRoomData(roomId).writable == true);
     }
 
     // The only message update a client may perform is the promise-card
@@ -1152,16 +988,6 @@ service cloud.firestore {
       ]);
     }
 
-    // chat_service.dart:updatePromise 는 상대방이 약속을 고치면
-    // requestedBy/requestedTo 를 서로 뒤집는다(= 제안자가 바뀐다).
-    // 이 경로만 예외로 허용하되, 새 제안자는 반드시 수정하는 본인이어야 한다.
-    function promiseAuthorPairSwappedByEditor() {
-      return request.resource.data.requestedBy == request.auth.uid &&
-          request.resource.data.requestedBy == resource.data.requestedTo &&
-          request.resource.data.requestedTo == resource.data.requestedBy &&
-          request.resource.data.status == 'requested';
-    }
-
     // 약속 상태 전이는 "누가" 하는지까지 규칙에서 강제한다.
     //
     // 이전에는 `status in ['rejected','cancelled','requested']` 한 줄이 방
@@ -1170,7 +996,7 @@ service cloud.firestore {
     //
     // in_progress / completed 는 더 이상 여기 없다. 안전도장이 서버 권위로
     // 바뀌면서 그 두 전이는 submitSafetyStamp 만 수행한다 (Admin SDK).
-    function promiseStatusTransitionOk(roomId) {
+    function promiseStatusTransitionOk() {
       return (
         // 상태를 바꾸지 않는 수정(날짜·장소 등)은 약속 당사자만.
         // 이미 끝났거나 진행 중인 약속의 내용은 아무도 못 고친다.
@@ -1178,9 +1004,11 @@ service cloud.firestore {
         // 사고 대응 기록으로서의 의미가 사라진다.
         // B-12: a CONFIRMED promise's schedule is what both parties agreed
         // to (and, for a season meeting, what the server observed). One
-        // party may not move its time or place while it stays confirmed —
-        // that needs the re-request below, which the other side must accept
-        // again (chat_service.dart updatePromise always re-requests).
+        // party may not move its time or place while it stays confirmed.
+        // AUD-07: nor can a client take it back to 'requested' — a change of
+        // a confirmed schedule is PROPOSED and ACCEPTED through the server
+        // (promiseScheduleChange.ts); until the other party accepts, the
+        // confirmed schedule stands.
         (request.resource.data.status == resource.data.status &&
           resource.data.status in ['requested', 'confirmed'] &&
           (resource.data.status == 'requested' || promiseScheduleUnchanged()) &&
@@ -1227,15 +1055,12 @@ service cloud.firestore {
         request.time > resource.data.dateTime + duration.value(1, 'h') &&
         promiseAuthorPairUnchanged() &&
         promiseIsParty()
-      ) || (
-        // 재요청(수정). 상대가 고치면 제안자·수신자가 뒤집힌다.
-        // 종료된 약속(rejected/cancelled/completed)은 되살릴 수 없다.
-        request.resource.data.status == 'requested' &&
-        resource.data.status in ['requested', 'confirmed'] &&
-        (promiseAuthorPairSwappedByEditor() ||
-          (promiseAuthorPairUnchanged() &&
-            request.auth.uid == resource.data.requestedBy))
       );
+      // AUD-07: there is no "re-request" branch any more. It let the
+      // recipient swap requestedBy / requestedTo and either party move a
+      // confirmed promise back to 'requested' with a bare promise write. A
+      // 'requested' promise is still edited in place by its parties (first
+      // branch); nothing here revives an ended promise.
     }
 
     function isPromiseAuthorAtCreate(roomId) {
@@ -1449,6 +1274,18 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
         ) &&
         // Zone hardening: applies to every branch above.
         campusLifeZonesUpdateOk() &&
+        // T11: the media guards. No client allowlist names these fields, so none
+        // refuses a write the allowlists accept.
+        avatarApprovalFieldsUnchanged() &&
+        approvedAvatarStoragePathWriteOk() &&
+        profileImageUrlWriteOk() &&
+        // OWNER-Q-07: the second branch above has no verification test of its
+        // own, so an account without a verified school mailbox could write
+        // its onboarding and the "setup complete" flags. Such an account
+        // keeps its personal-data choices and nothing else; the explicit Play
+        // Review scope is unchanged.
+        (accountDataIsVerified(resource.data) ||
+          restrictedAccountOwnDocUpdateOnly()) &&
         // NEW-24: the state is on this very document, so the gate reads
         // nothing else. A suspended / banned / deletion-pending account can
         // no longer edit its profile (what other users see); it keeps its
@@ -1631,6 +1468,14 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
       allow read, write: if false;
     }
 
+    // OWNER-Q-01: rights tickets of a sanctioned account without a session
+    // (document id = hash of purpose + ticket). Issued and redeemed by
+    // callables only (rightsAccess.ts); a readable document would say which
+    // account is sanctioned and whether a ticket was used.
+    match /safetyRightsTickets/{ticketId} {
+      allow read, write: if false;
+    }
+
     // Server-owned Kakao friend pair materialization (one-time snapshot,
     // kakao-friend-pairs-contract §2). Social-graph-sensitive: never
     // client-readable, even for a pair's own members.
@@ -1764,21 +1609,6 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             )
           )
         );
-    }
-
-    // 클라이언트가 만드는 방은 미팅/매치 연결 필드를 가질 수 없다.
-    // roomType/type 분류를 우회한 위조(예: type:'direct' + threeVsThreeMatchId,
-    // 임의 meetingId 부착)를 create 시점에 차단한다. 시즌/블라인드 방은
-    // 서버(Admin SDK)만 생성하므로 규칙의 영향을 받지 않는다.
-    function chatRoomCreateHasNoMeetingLinkage(data) {
-      return !data.keys().hasAny([
-        'meetingId',
-        'matchId',
-        'threeVsThreeMatchId',
-        'seasonMeetingMatchId',
-        'eventThreeVsThreeMatchId',
-        'eventType'
-      ]);
     }
 
     // 방 문서의 activePromise 는 UI 표시용 미러다. 클라이언트가 여기에
@@ -1957,11 +1787,6 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
       return get(/databases/$(database)/documents/chat_rooms/$(roomId)).data;
     }
 
-    function isRoomParticipant(roomId) {
-      return request.auth != null &&
-          request.auth.uid in blindRoomData(roomId).participantIds;
-    }
-
     // 이전: chat_rooms 와 messages 모두 `allow read: if true` 였다. 인증 없이
     // 전체 사용자의 채팅 원문을 읽을 수 있었다. 또 블라인드 미팅이 아닌 방은
     // create/update 에 조건이 사실상 없어서 누구나 방을 만들고 남의 이름으로
@@ -2048,9 +1873,10 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             blindRoomData(roomId).writable == true) &&
           request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(promiseClientMutableKeys()) &&
-          (promiseAuthorPairUnchanged() || promiseAuthorPairSwappedByEditor()) &&
+          // AUD-07: requestedBy / requestedTo never change through a client.
+          promiseAuthorPairUnchanged() &&
           promiseUpdateDateTimeOk() &&
-          promiseStatusTransitionOk(roomId);
+          promiseStatusTransitionOk();
         allow delete: if false;
 
         // Server-only (functions/src/safetyStampProximity.ts): the per-promise
@@ -2167,6 +1993,13 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
 
       // 내부 매칭 점수: 서버 전용
       match /matchingResult/{docId} {
+        allow read, write: if false;
+      }
+
+      // AUD-04: one document per no-show report; it names the reporter.
+      // Admin SDK only, stated explicitly so a later wildcard under this
+      // match cannot open it.
+      match /noShowInputs/{reportId} {
         allow read, write: if false;
       }
 
@@ -2669,13 +2502,19 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
     // - reason: "kakao_friend_avoidance"
     // - enabledBy: map<uid,bool>; active when either value is true
     // - verifiedAt, updatedAt: timestamps
-    // A user may read only their own materialized exclusion targets. Kakao
+    // OWNER-Q-06: server-only, for the owner too. A target id IS the answer
+    // to "which account belongs to my Kakao friend", a successful get is a
+    // membership test for one guessed uid, and a list is the size of the
+    // friend set. The exclusion is applied on the server (the daily batch,
+    // functions/src/recommendationFeedExclusion.ts, the paid refresh), so no
+    // client needs these documents. There is no collection-group rule for
+    // `targets` either, so a collection-group query is denied as well. Kakao
     // verification and every write are owned by the Admin SDK callable.
     match /recommendationExclusions/{viewerUid} {
       allow get, list, create, update, delete: if false;
 
       match /targets/{targetUid} {
-        allow get, list: if isSelf(viewerUid);
+        allow get, list: if false;
         allow create, update, delete: if false;
       }
     }
@@ -2765,56 +2604,25 @@ request.resource.data.diff(resource.data).affectedKeys().hasOnly([
       }
     }
 
-    // 이전: read/update/delete 가 모두 `if true`.
-    // 본인이 낸 문의는 본인이 볼 수 있어야 하므로 소유자 스코프 read 만 남긴다.
-    // 상태 변경과 삭제는 서버 전용이다.
+    // Support intake (AUD-13 / OWNER-Q-08): server-only.
     //
-    // NEW-24: deliberately NOT account-state gated. Support and the appeal of
-    // a sanction must stay reachable for a suspended, banned or withdrawing
-    // account (owner policy: appeal allowed, permitted support stays open).
+    // A case used to be creatable here directly (a compatibility path of
+    // older builds, left open so that a sanctioned account kept a support
+    // channel). A direct create has no receipt, no request id and no bound:
+    // the same request could be stored any number of times, by any signed-in
+    // session, at any rate. Every case now goes through the server:
+    //   - submitInquiry / submitIssueReport (verified, active account): one
+    //     request id = one receipt, per-account daily bound;
+    //   - submitPrivacyRightsInquiry / ...WithTicket (rightsAccess.ts): the
+    //     channel a suspended, banned or deletion-pending account keeps, with
+    //     or without a session.
+    // No client reads, changes or removes a case.
     match /app_issue_reports/{reportId} {
-      allow create: if
-        isSignedIn() && !isPlayReviewSession() &&
-        request.resource.data.reporterId is string &&
-        request.resource.data.reporterId == request.auth.uid &&
-        request.resource.data.category is string &&
-        request.resource.data.category.size() > 0 &&
-        request.resource.data.content is string &&
-        request.resource.data.content.size() > 0 &&
-        request.resource.data.allowContact is bool &&
-        request.resource.data.sourceScreen is string &&
-        request.resource.data.platform is string &&
-        request.resource.data.status is string &&
-        // Compatibility path for older clients.  New submissions go through
-        // submitIssueReport so a follow-up case and support message are one
-        // server transaction; clients may never opt into follow-up directly.
-        !request.resource.data.keys().hasAny(['allowOperationsFollowUp']);
-
-      allow read: if false;
-      allow update: if false;
-      allow delete: if false;
+      allow read, write: if false;
     }
 
-    // 이전: read/update/delete 가 모두 `if true`.
-    // NEW-24: deliberately NOT account-state gated (see app_issue_reports).
     match /app_inquiries/{inquiryId} {
-      allow create: if
-        isSignedIn() && !isPlayReviewSession() &&
-        request.resource.data.inquirerId is string &&
-        request.resource.data.inquirerId == request.auth.uid &&
-        request.resource.data.category is string &&
-        request.resource.data.category.size() > 0 &&
-        request.resource.data.content is string &&
-        request.resource.data.content.size() > 0 &&
-        request.resource.data.allowContact is bool &&
-        request.resource.data.sourceScreen is string &&
-        request.resource.data.platform is string &&
-        request.resource.data.status is string &&
-        !request.resource.data.keys().hasAny(['allowOperationsFollowUp']);
-
-      allow read: if false;
-      allow update: if false;
-      allow delete: if false;
+      allow read, write: if false;
     }
 
     // -----------------------------------------------------------------------

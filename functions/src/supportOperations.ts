@@ -1,8 +1,10 @@
-import { FieldPath, FieldValue, type Firestore } from "firebase-admin/firestore";
+import { createHash } from "crypto";
+import { FieldPath, FieldValue, Timestamp, type Firestore } from "firebase-admin/firestore";
 import { HttpsError, onCall } from "firebase-functions/v2/https";
 
 import { isRestrictedAccountData } from "./accountStatePolicy";
 import { withAppCheck } from "./appCheckPolicy";
+import { kstDateKeyCompact } from "./shared/kstDate";
 
 type AuthContext = {
   uid?: string;
@@ -94,21 +96,6 @@ async function requireOperations(
   return uid;
 }
 
-async function resolveActiveOperator(firestore: Firestore): Promise<string> {
-  const snapshot = await firestore
-    .collection("admin")
-    .where("active", "==", true)
-    .limit(2)
-    .get();
-  if (snapshot.size !== 1) {
-    throw new HttpsError(
-      "failed-precondition",
-      "활성 운영팀 계정이 정확히 하나여야 해요.",
-    );
-  }
-  return snapshot.docs[0].id;
-}
-
 async function createOrReuseSupportRoom(params: {
   firestore: Firestore;
   operatorId: string;
@@ -186,6 +173,338 @@ async function createOrReuseSupportRoom(params: {
   return roomId;
 }
 
+// ---------------------------------------------------------------------------
+// Intake (AUD-13 / T05 / T06): one request = one receipt
+// ---------------------------------------------------------------------------
+
+export type SupportCaseKind = "inquiry" | "issue_report";
+/**
+ * app            submitInquiry / submitIssueReport of a verified, active account
+ * rights_session the privacy / rights inquiry of a signed-in account in ANY
+ *                account state (rightsAccess.ts)
+ * rights_ticket  the same inquiry proven by a rights ticket (no session)
+ */
+export type SupportCaseChannel = "app" | "rights_session" | "rights_ticket";
+
+/** The client's id of ONE request: a retry carries the same value. */
+export const SUPPORT_CLIENT_REQUEST_ID = /^[A-Za-z0-9_-]{16,64}$/;
+/** New cases one account can file per KST day (both kinds, every channel). */
+export const SUPPORT_DAILY_CASE_LIMIT = 10;
+const SUPPORT_CATEGORY_MAX = 100;
+const SUPPORT_CONTENT_MAX = 4000;
+/** More than one page is never needed: the decision is "none / one / several". */
+const OPERATOR_PAGE = 3;
+
+export type SupportCaseReceipt = {
+  /** The receipt number. The same request always answers the same value. */
+  caseId: string;
+  receiptNumber: string;
+  /** Set when the case was put into a support chat room. */
+  supportRoomId: string | null;
+  /** true: this request had been received before; nothing was created now. */
+  duplicate: boolean;
+  /**
+   * assigned    exactly one active operator: the case is in that support room
+   * unassigned  no operator, several operators, or no follow-up wanted: the
+   *             case is stored for the operators and nothing else is created
+   */
+  assignment: "assigned" | "unassigned";
+};
+
+const SUPPORT_COLLECTION: Record<SupportCaseKind, string> = {
+  inquiry: "app_inquiries",
+  issue_report: "app_issue_reports",
+};
+const SUPPORT_OWNER_FIELD: Record<SupportCaseKind, string> = {
+  inquiry: "inquirerId",
+  issue_report: "reporterId",
+};
+
+export function supportRateLimitError(): HttpsError {
+  return new HttpsError(
+    "resource-exhausted",
+    "오늘은 더 접수할 수 없어요. 내일 다시 시도해주세요.",
+    { detail: "support_rate_limited" },
+  );
+}
+
+/**
+ * The receipt number of a request. Derived from who asks and the client's
+ * request id, so a retry (lost response, double tap, another device replaying
+ * the same request, a restarted server) addresses the SAME document: the
+ * second create can never happen.
+ */
+export function supportCaseId(params: {
+  kind: SupportCaseKind;
+  subjectKey: string;
+  clientRequestId: string;
+}): string {
+  const digest = createHash("sha256")
+    .update(`support_case_v1\u0000${params.kind}\u0000${params.subjectKey}\u0000${params.clientRequestId}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  return `${params.kind === "inquiry" ? "inq" : "isr"}_${digest}`;
+}
+
+/** The active operators, at most OPERATOR_PAGE of them (query; run outside a transaction). */
+async function activeOperatorIds(firestore: Firestore): Promise<string[]> {
+  const snapshot = await firestore
+    .collection("admin")
+    .where("active", "==", true)
+    .limit(OPERATOR_PAGE)
+    .get();
+  return snapshot.docs.map((doc) => doc.id);
+}
+
+type IntakeCounter = { dayKey: string; count: number };
+
+function readIntakeCounter(userData: Record<string, unknown>, dayKey: string): IntakeCounter {
+  const stored = asRecord(userData.supportIntake);
+  const count = typeof stored.count === "number" && Number.isSafeInteger(stored.count) && stored.count > 0
+    ? stored.count
+    : 0;
+  return stored.dayKey === dayKey ? { dayKey, count } : { dayKey, count: 0 };
+}
+
+/**
+ * Stores one support case and answers its receipt.
+ *
+ * - The receipt comes first. The case document is created whatever the
+ *   operator situation is: with no active operator, with several, or with an
+ *   operator whose profile is not usable, the case is stored `unassigned`
+ *   (nothing is lost, and nothing is fanned out to several rooms — who takes
+ *   an unassigned case is not decided here).
+ * - Exactly one active operator and follow-up wanted: the case is also put
+ *   into that operator's support room as ONE message, in the same
+ *   transaction as the case.
+ * - The message is the filer's own message (`senderId` = the filer). The
+ *   unread model counts a message for everybody but its sender, so the filer's
+ *   own case never shows up as the filer's unread, and the operator is counted
+ *   once (the message trigger is idempotent through `unreadAccountedAt`).
+ * - A request id that was already received answers the stored receipt and
+ *   writes nothing: no second case, room, message or counter step.
+ * - Per-account bound: SUPPORT_DAILY_CASE_LIMIT new cases per KST day, kept
+ *   on the account's own document (server-owned field; it goes with the
+ *   account when it is deleted).
+ *
+ * The caller has already decided WHO may file (account state, verification,
+ * or a rights ticket). One `getAll` inside the transaction, no query.
+ */
+export async function fileSupportCase(
+  firestore: Firestore,
+  params: {
+    kind: SupportCaseKind;
+    channel: SupportCaseChannel;
+    /** The account the case belongs to; null for a ticket bound to an identity only. */
+    uid: string | null;
+    /** Server-only reference of a case without an account (safety identity id). */
+    identityId?: string | null;
+    clientRequestId: unknown;
+    category: unknown;
+    content: unknown;
+    allowOperationsFollowUp: boolean;
+    sourceScreen?: unknown;
+    platform?: unknown;
+  },
+  options: { nowMs?: number } = {},
+): Promise<SupportCaseReceipt> {
+  const nowMs = options.nowMs ?? Date.now();
+  const clientRequestId = typeof params.clientRequestId === "string" ? params.clientRequestId : "";
+  if (!SUPPORT_CLIENT_REQUEST_ID.test(clientRequestId)) {
+    throw new HttpsError("invalid-argument", "요청 정보를 확인해주세요.", {
+      detail: "client_request_id_invalid",
+    });
+  }
+  const category = asText(params.category, SUPPORT_CATEGORY_MAX);
+  const content = asText(params.content, SUPPORT_CONTENT_MAX);
+  if (!category || !content) {
+    throw new HttpsError("invalid-argument", "문의 종류와 내용을 입력해주세요.");
+  }
+  const uid = params.uid;
+  const identityId = uid ? null : params.identityId ?? null;
+  const subjectKey = uid ? `uid:${uid}` : identityId ? `identity:${identityId}` : "";
+  if (!subjectKey) {
+    throw new HttpsError("failed-precondition", "요청을 처리할 수 없어요.");
+  }
+  const kind = params.kind;
+  const caseId = supportCaseId({ kind, subjectKey, clientRequestId });
+  const caseRef = firestore.collection(SUPPORT_COLLECTION[kind]).doc(caseId);
+  const userRef = uid ? firestore.collection("users").doc(uid) : null;
+
+  // A room is opened only on the app channel: a rights inquiry gives a
+  // restricted account no chat surface.
+  const wantsRoom = params.channel === "app" && params.allowOperationsFollowUp && uid !== null;
+  const operators = wantsRoom ? await activeOperatorIds(firestore) : [];
+  const operatorId = operators.length === 1 ? operators[0] : null;
+  const roomId = operatorId && uid ? buildSupportRoomId(operatorId, uid) : null;
+  const roomRef = roomId ? firestore.collection("chat_rooms").doc(roomId) : null;
+  const operatorRef = operatorId ? firestore.collection("users").doc(operatorId) : null;
+  const dayKey = kstDateKeyCompact(new Date(nowMs));
+
+  // A case without an account has no document to keep a counter on: its bound
+  // is counted from the stored cases of that identity (equality on one field;
+  // a concurrent burst can pass it by its own width at most). A request that
+  // is already stored is a retry and is never refused.
+  if (!uid && identityId && !(await caseRef.get()).exists) {
+    const stored = await firestore
+      .collection(SUPPORT_COLLECTION[kind])
+      .where("identityId", "==", identityId)
+      .limit(SUPPORT_DAILY_CASE_LIMIT * 20)
+      .get();
+    const today = stored.docs.filter((doc) => {
+      const createdAt: unknown = doc.get("createdAt");
+      return createdAt instanceof Timestamp && kstDateKeyCompact(createdAt.toDate()) === dayKey;
+    }).length;
+    if (today >= SUPPORT_DAILY_CASE_LIMIT) throw supportRateLimitError();
+  }
+
+  return firestore.runTransaction(async (transaction) => {
+    const refs = [
+      caseRef,
+      ...(userRef ? [userRef] : []),
+      ...(operatorRef && roomRef ? [operatorRef, roomRef] : []),
+    ];
+    const snapshots = await transaction.getAll(...refs);
+    const caseSnap = snapshots[0];
+    const userSnap = userRef ? snapshots[1] : null;
+    const operatorSnap = operatorRef && roomRef ? snapshots[userRef ? 2 : 1] : null;
+    const roomSnap = operatorRef && roomRef ? snapshots[userRef ? 3 : 2] : null;
+
+    if (caseSnap.exists) {
+      const stored = asRecord(caseSnap.data());
+      const storedRoomId = typeof stored.supportRoomId === "string" ? stored.supportRoomId : null;
+      return {
+        caseId,
+        receiptNumber: caseId,
+        supportRoomId: storedRoomId,
+        duplicate: true,
+        assignment: storedRoomId ? "assigned" : "unassigned",
+      } satisfies SupportCaseReceipt;
+    }
+
+    let userData: Record<string, unknown> = {};
+    if (userRef) {
+      if (!userSnap?.exists) {
+        throw new HttpsError("failed-precondition", "가입 정보를 찾을 수 없어요.");
+      }
+      userData = asRecord(userSnap.data());
+      const counter = readIntakeCounter(userData, dayKey);
+      if (counter.count >= SUPPORT_DAILY_CASE_LIMIT) throw supportRateLimitError();
+      transaction.set(
+        userRef,
+        { supportIntake: { dayKey, count: counter.count + 1 } },
+        { merge: true },
+      );
+    }
+
+    // The room needs a usable operator profile and an intact room. Anything
+    // else leaves the case unassigned instead of refusing the whole request.
+    const participantIds = operatorId && uid ? [operatorId, uid].sort() : [];
+    const existingIds = roomSnap?.exists ? roomSnap.data()?.participantIds : null;
+    const roomUsable =
+      operatorId !== null && uid !== null && roomRef !== null &&
+      operatorSnap?.exists === true &&
+      isOperationsAccount(asRecord(operatorSnap.data())) &&
+      (!roomSnap?.exists ||
+        (Array.isArray(existingIds) && existingIds.join("|") === participantIds.join("|")));
+    const assignedRoomId = roomUsable ? roomId : null;
+
+    transaction.create(caseRef, {
+      [SUPPORT_OWNER_FIELD[kind]]: uid,
+      ...(identityId ? { identityId } : {}),
+      caseId,
+      channel: params.channel,
+      category,
+      content,
+      allowContact: params.allowOperationsFollowUp,
+      allowOperationsFollowUp: params.allowOperationsFollowUp,
+      sourceScreen: asText(params.sourceScreen, 100) || `settings_${kind}`,
+      platform: asText(params.platform, 40) || "unknown",
+      status: "pending",
+      assignment: assignedRoomId ? "assigned" : "unassigned",
+      supportRoomId: assignedRoomId,
+      // Only a digest: enough to tell two requests apart in an incident.
+      clientRequestIdHash: createHash("sha256").update(clientRequestId, "utf8").digest("hex").slice(0, 16),
+      createdAt: Timestamp.fromMillis(nowMs),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    if (!assignedRoomId || !roomRef || !operatorId || !uid || !operatorSnap) {
+      return {
+        caseId,
+        receiptNumber: caseId,
+        supportRoomId: null,
+        duplicate: false,
+        assignment: "unassigned",
+      } satisfies SupportCaseReceipt;
+    }
+
+    const roomBase = {
+      roomId: assignedRoomId,
+      roomType: "support",
+      type: "support",
+      status: "active",
+      supportStatus: "open",
+      participantIds,
+      userId: uid,
+      operatorId,
+      participantInfo: {
+        [operatorId]: displayProfile(operatorId, asRecord(operatorSnap.data())),
+        [uid]: displayProfile(uid, userData),
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (!roomSnap?.exists) {
+      transaction.create(roomRef, {
+        ...roomBase,
+        createdAt: FieldValue.serverTimestamp(),
+        lastMessage: "",
+        lastMessageAt: null,
+      });
+    } else {
+      transaction.set(roomRef, roomBase, { merge: true });
+    }
+
+    const messageType = kind === "inquiry" ? "support_inquiry" : "support_issue_report";
+    const messageText = kind === "inquiry"
+      ? `[문의] ${category}\n${content}`
+      : `[문제 신고] ${category}\n${content}`;
+    // One message per case, addressed by the case id.
+    transaction.create(roomRef.collection("messages").doc(`case_${caseId}`), {
+      // T06: the filer's own message. It was "system", which the unread model
+      // counts for every participant - the filer included.
+      senderId: uid,
+      type: messageType,
+      messageType,
+      text: messageText,
+      supportCase: {
+        caseId,
+        kind,
+        category,
+        content,
+        submittedBy: uid,
+        submittedAt: FieldValue.serverTimestamp(),
+      },
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    transaction.set(roomRef, {
+      lastMessage: messageText.slice(0, 180),
+      lastMessageAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+      [kind === "inquiry" ? "latestInquiryId" : "latestIssueReportId"]: caseId,
+    }, { merge: true });
+
+    return {
+      caseId,
+      receiptNumber: caseId,
+      supportRoomId: assignedRoomId,
+      duplicate: false,
+      assignment: "assigned",
+    } satisfies SupportCaseReceipt;
+  });
+}
+
 export function createSupportOperationsCallables(deps: SupportOperationsDependencies) {
   const { firestore } = deps;
 
@@ -247,110 +566,21 @@ export function createSupportOperationsCallables(deps: SupportOperationsDependen
 
   async function submitSupportCase(
     request: CallableRequestLike,
-    kind: "inquiry" | "issue_report",
+    kind: SupportCaseKind,
   ) {
     const user = await deps.resolveAppUser(request.auth);
     const data = callableData(request);
-    const category = asText(data.category, 100);
-    const content = asText(data.content, 4000);
-    const allowOperationsFollowUp = data.allowOperationsFollowUp === true;
-    if (!category || !content) {
-      throw new HttpsError("invalid-argument", "문의 종류와 내용을 입력해주세요.");
-    }
-
-    const collection = kind === "inquiry" ? "app_inquiries" : "app_issue_reports";
-    const ownerField = kind === "inquiry" ? "inquirerId" : "reporterId";
-    const caseRef = firestore.collection(collection).doc();
-    const operatorId = allowOperationsFollowUp
-      ? await resolveActiveOperator(firestore)
-      : null;
-    const roomId = operatorId
-      ? buildSupportRoomId(operatorId, user.userId)
-      : null;
-    const roomRef = roomId ? firestore.collection("chat_rooms").doc(roomId) : null;
-
-    await firestore.runTransaction(async (transaction) => {
-      const operatorRef = operatorId ? firestore.collection("users").doc(operatorId) : null;
-      const [operatorSnap, roomSnap] = operatorRef && roomRef
-        ? await Promise.all([transaction.get(operatorRef), transaction.get(roomRef)])
-        : [null, null];
-      if (operatorId && (!operatorSnap?.exists || !isOperationsAccount(asRecord(operatorSnap.data())))) {
-        throw new HttpsError("failed-precondition", "운영팀 프로필을 찾을 수 없어요.");
-      }
-
-      transaction.create(caseRef, {
-        [ownerField]: user.userId,
-        category,
-        content,
-        allowContact: allowOperationsFollowUp,
-        allowOperationsFollowUp,
-        sourceScreen: asText(data.sourceScreen, 100) || `settings_${kind}`,
-        platform: asText(data.platform, 40) || "unknown",
-        status: "pending",
-        createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-
-      if (!operatorId || !roomRef || !operatorSnap) return;
-      const participantIds = [operatorId, user.userId].sort();
-      const roomBase = {
-        roomId,
-        roomType: "support",
-        type: "support",
-        status: "active",
-        supportStatus: "open",
-        participantIds,
-        userId: user.userId,
-        operatorId,
-        participantInfo: {
-          [operatorId]: displayProfile(operatorId, asRecord(operatorSnap.data())),
-          [user.userId]: displayProfile(user.userId, user.data),
-        },
-        updatedAt: FieldValue.serverTimestamp(),
-      };
-      if (!roomSnap?.exists) {
-        transaction.create(roomRef, {
-          ...roomBase,
-          createdAt: FieldValue.serverTimestamp(),
-          lastMessage: "",
-          lastMessageAt: null,
-        });
-      } else {
-        const existingIds = roomSnap.data()?.participantIds;
-        if (!Array.isArray(existingIds) || existingIds.join("|") !== participantIds.join("|")) {
-          throw new HttpsError("failed-precondition", "지원 채팅방 정보가 올바르지 않아요.");
-        }
-        transaction.set(roomRef, roomBase, { merge: true });
-      }
-
-      const messageText = kind === "inquiry"
-        ? `[문의] ${category}\n${content}`
-        : `[문제 신고] ${category}\n${content}`;
-      transaction.create(roomRef.collection("messages").doc(), {
-        senderId: "system",
-        type: kind === "inquiry" ? "support_inquiry" : "support_issue_report",
-        messageType: kind === "inquiry" ? "support_inquiry" : "support_issue_report",
-        text: messageText,
-        supportCase: {
-          caseId: caseRef.id,
-          kind,
-          category,
-          content,
-          submittedBy: user.userId,
-          submittedAt: FieldValue.serverTimestamp(),
-        },
-        createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      transaction.set(roomRef, {
-        lastMessage: messageText.slice(0, 180),
-        lastMessageAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-        [kind === "inquiry" ? "latestInquiryId" : "latestIssueReportId"]: caseRef.id,
-      }, { merge: true });
+    return fileSupportCase(firestore, {
+      kind,
+      channel: "app",
+      uid: user.userId,
+      clientRequestId: data.clientRequestId,
+      category: data.category,
+      content: data.content,
+      allowOperationsFollowUp: data.allowOperationsFollowUp === true,
+      sourceScreen: data.sourceScreen,
+      platform: data.platform,
     });
-
-    return { caseId: caseRef.id, supportRoomId: roomId };
   }
 
   const submitInquiry = onCall(withAppCheck(), (request) => submitSupportCase(request, "inquiry"));

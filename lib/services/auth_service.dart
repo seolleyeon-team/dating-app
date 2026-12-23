@@ -5,6 +5,8 @@ import 'package:kakao_flutter_sdk_user/kakao_flutter_sdk_user.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:uuid/uuid.dart';
 
+import '../features/account_rights/services/rights_gateway.dart';
+import '../features/account_sanction/models/account_sanction.dart';
 import '../models/primary_student_email_auth_completion.dart';
 import '../models/terms_acceptance.dart';
 import '../models/terms_gate_failure.dart';
@@ -28,9 +30,14 @@ import 'onboarding_route_resolver.dart';
 ///   client. Kakao SDK helpers here exist solely for friend connection,
 ///   sharing, and cleaning up stale Kakao sessions on logout.
 class AuthService {
-  AuthService({UserService? userService, AppCheckReadiness? appCheckReadiness})
-    : _userService = userService ?? UserService(),
-      _appCheckReadiness = appCheckReadiness ?? AppCheckReadiness.firebase();
+  AuthService({
+    UserService? userService,
+    AppCheckReadiness? appCheckReadiness,
+    RightsTicketClaimGateway? rightsTicketClaimGateway,
+  }) : _userService = userService ?? UserService(),
+       _appCheckReadiness = appCheckReadiness ?? AppCheckReadiness.firebase(),
+       _rightsTicketClaimGatewayOverride = rightsTicketClaimGateway;
+  final RightsTicketClaimGateway? _rightsTicketClaimGatewayOverride;
   final _uuid = const Uuid();
   final UserService _userService;
   final AppCheckReadiness _appCheckReadiness;
@@ -334,9 +341,30 @@ class AuthService {
         currentEmail == email;
 
     if (!hasVerifiedEmailSession) {
-      await signInWithEmailLink(email: email, emailLink: emailLink);
+      try {
+        await signInWithEmailLink(email: email, emailLink: emailLink);
+      } on FirebaseAuthException catch (error) {
+        if (error.code != 'user-disabled') rethrow;
+        throw await claimRightsOfDisabledAccount(token: token);
+      }
     }
     return completePrimaryStudentEmailAuth(token: token);
+  }
+
+  /// RIGHTS-C5, case 2. The Auth user of a banned / indefinitely suspended
+  /// account is disabled: the mail link cannot sign it in, so the sanction
+  /// notice and the purpose-bound rights tickets are claimed with the server
+  /// token of the SAME link. The token goes to that callable only; neither
+  /// it nor the answer is logged. A claim that is not available yields a
+  /// refusal without details (the user asks for a new link).
+  Future<DisabledAccountSignInRefusal> claimRightsOfDisabledAccount({
+    required String token,
+  }) async {
+    final gateway =
+        _rightsTicketClaimGatewayOverride ??
+        FirebaseRightsTicketClaimGateway(functions: _functions);
+    final refusal = await gateway.claim(mailLinkToken: token);
+    return DisabledAccountSignInRefusal(refusal);
   }
 
   /// Reads the email bound to the opaque token in the continue URL. The token

@@ -75,13 +75,15 @@ test("owner private collections and app feedback rules fail closed", () => {
     "notifications must be owner-readable and client read-status only",
     "match /notifications/{notificationId} { allow get, list: if isSelf(kakaoUserId); allow create: if false; allow update: if isSelf(kakaoUserId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly([ 'isRead', 'readAt' ]); allow delete: if false; }"
   );
+  // AUD-13 / OWNER-Q-08: support intake is server-only (one request id = one
+  // receipt, bounded per account); the direct create of older builds is gone.
   assertContains(
-    "issue reports must be authenticated owner-bound create only",
-    "match /app_issue_reports/{reportId} { allow create: if isSignedIn() && !isPlayReviewSession() && request.resource.data.reporterId is string && request.resource.data.reporterId == request.auth.uid"
+    "issue reports must be server-only",
+    "match /app_issue_reports/{reportId} { allow read, write: if false; }"
   );
   assertContains(
-    "inquiries must be authenticated owner-bound create only",
-    "match /app_inquiries/{inquiryId} { allow create: if isSignedIn() && !isPlayReviewSession() && request.resource.data.inquirerId is string && request.resource.data.inquirerId == request.auth.uid"
+    "inquiries must be server-only",
+    "match /app_inquiries/{inquiryId} { allow read, write: if false; }"
   );
 });
 
@@ -130,10 +132,17 @@ test("operations accounts are excluded before direct-chat and mutual-match side 
   assert.match(indexSource, /toUserData\.accountType === "operations"/);
 });
 
-test("recommendation exclusions are server-written and owner-readable", () => {
+// OWNER-Q-06 (replaces the "owner-readable" pin for the Kakao exclusions): a
+// target id is the uid of a Kakao friend, so not even the owner reads it.
+test("Kakao recommendation exclusions are server-only; same-department ones are owner-readable", () => {
   assertContains(
-    "recommendation exclusion targets must be owner-readable only",
-    "match /recommendationExclusions/{viewerUid} { allow get, list, create, update, delete: if false; match /targets/{targetUid} { allow get, list: if isSelf(viewerUid); allow create, update, delete: if false; } }"
+    "recommendation exclusion targets must be readable by no client, the owner included",
+    "match /recommendationExclusions/{viewerUid} { allow get, list, create, update, delete: if false; match /targets/{targetUid} { allow get, list: if false; allow create, update, delete: if false; } }"
+  );
+  assert.doesNotMatch(
+    rules,
+    /match \/\{[A-Za-z]+=\*\*\}\/targets\//,
+    "a collection-group rule for `targets` would reopen the exclusions"
   );
   assertContains(
     "same-department exclusion targets must be owner-readable only",
@@ -169,6 +178,31 @@ test("festival avatar buckets keep private media out of public user docs", () =>
     "festival approved avatar storage paths must be valid display refs",
     "value.matches('^gs://seolleyeon-festival-approved-avatars/users/[^/]+/avatar/[^/]+$')"
   );
+  // T11: that check lived in a helper chain (publicUserMediaOk ->
+  // avatarPublicMediaOk -> isApprovedAvatarStoragePath) no rule called — the
+  // compiler reported it as unused, so it validated nothing. It is wired into
+  // the users update rule now, behind the stricter guard that a client cannot
+  // write the approved avatar reference at all
+  // (behaviour: rules_tests/firestore.avatarstatus.test.mjs).
+  assertContains(
+    "the approved avatar path check is reached by the users update rule",
+    "function approvedAvatarStoragePathWriteOk() { let after = request.resource.data.get('avatar', null); let before = resource.data.get('avatar', null); return (after is map ? after.get('approvedAvatarStoragePath', null) : null) == (before is map ? before.get('approvedAvatarStoragePath', null) : null) || isApprovedAvatarStoragePath(after.approvedAvatarStoragePath); }"
+  );
+  assertContains(
+    "the approved avatar reference is not client-writable",
+    "function avatarApprovalFieldsUnchanged() { return ( request.resource.data.keys().hasAny(['avatar']) && resource.data.keys().hasAny(['avatar']) && request.resource.data.avatar is map && resource.data.avatar is map && !request.resource.data.avatar.diff(resource.data.avatar).affectedKeys().hasAny([ 'approvedAvatarUrl', 'approvedAvatarStoragePath' ]) ) || ("
+  );
+  assertContains(
+    "the users update rule applies it",
+    "campusLifeZonesUpdateOk() && // T11: the media guards. No client allowlist names these fields, so none // refuses a write the allowlists accept. avatarApprovalFieldsUnchanged() && approvedAvatarStoragePathWriteOk() && profileImageUrlWriteOk() &&"
+  );
+  assertContains(
+    "a displayed profile image is a public media URL or stays as stored",
+    "function profileImageUrlWriteOk() { return request.resource.data.get('profileImageUrl', null) == resource.data.get('profileImageUrl', null) || isSafePublicMediaUrl(request.resource.data.profileImageUrl); }"
+  );
+  for (const unused of ["publicUserMediaOk", "avatarPublicMediaOk", "onboardingPublicMediaOk"]) {
+    assert.ok(!compactRules.includes(unused), `${unused} was never called by a rule`);
+  }
 });
 
 test("festival storage buckets preserve intended client-read boundaries", () => {
@@ -623,8 +657,18 @@ test("RES-05: likes, asks and the ask read-mark read the caller's account state"
   assert.doesNotMatch(compactRules, /suspensionEndsAt/);
   assertContains(
     "the state comes from the caller's own users document, never from the token",
-    "function callerAccountIsActive() { return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && accountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data); }"
+    "function callerAccountIsActive() { return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && accountDataIsActive(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) && accountDataIsVerified(get(/databases/$(database)/documents/users/$(request.auth.uid)).data); }"
   );
+  // OWNER-Q-07: the same gate also requires the verified school mailbox. The
+  // flag is the server-written one; the only other way through is the explicit
+  // Play Review session (fixed uids + claims) — no e-mail string, no missing
+  // field, no account-type heuristic.
+  assertContains(
+    "ordinary participation needs the server-written verification flag",
+    "function accountDataIsVerified(data) { return data.get('isStudentVerified', false) == true || isPlayReviewSession(); }"
+  );
+  assert.equal((compactRules.match(/function accountDataIsVerified\(/g) ?? []).length, 1);
+  assert.equal(compactRules.split("accountDataIsVerified(").length - 1, 3, "definition, the caller gate and the users update gate — no other use");
   assertContains(
     "the isolated review partition is the only exemption",
     "function callerMayWriteDatingContent() { return isPlayReviewSession() || callerAccountIsActive(); }"
@@ -685,6 +729,10 @@ test("zone hardening: onboarding.campusLifeZones is validated whenever it is wri
   assertContains(
     "NEW-24: every users update branch also reads the account state of the document itself",
     "(isPlayReviewSession() || accountDataIsActive(resource.data) || restrictedAccountOwnDocUpdateOnly());"
+  );
+  assertContains(
+    "OWNER-Q-07: every users update branch also needs the verified mailbox; without it only the personal-data choices are writable",
+    "(accountDataIsVerified(resource.data) || restrictedAccountOwnDocUpdateOnly()) && // NEW-24:"
   );
   assertContains(
     "a restricted account keeps its personal-data choices only",

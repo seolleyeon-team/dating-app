@@ -84,7 +84,11 @@ export type BlindMeetingNotificationKind =
   | "party_member_completed"
   | "party_ready"
   | "matched"
-  /** LEGACY_COMPATIBILITY_ONLY: legacy 수락 대기 미팅을 서버가 확정할 때만 */
+  /**
+   * LEGACY_COMPATIBILITY_ONLY: no producer since T04 (2026-12-23; it was sent
+   * when the server confirmed a legacy acceptance-stage meeting). The template
+   * stays so that the ops dispatch view still lists records of this kind.
+   */
   | "confirmed"
   | "chat_created"
   | "schedule_vote"

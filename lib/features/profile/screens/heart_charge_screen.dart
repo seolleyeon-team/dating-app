@@ -9,6 +9,7 @@ import '../../../services/storage_service.dart';
 import '../../../core/constants/app_colors.dart';
 import '../../shop/services/heart_products.dart';
 import '../../shop/services/iap_service.dart';
+import '../../shop/widgets/heart_balance_rows.dart';
 import '../../../shared/utils/in_app_purchase_policy.dart';
 
 class _AppColors {
@@ -98,6 +99,26 @@ class _HeartChargeScreenState extends State<HeartChargeScreen> {
               const SizedBox(height: 16),
               if (_iapService.lastError != null)
                 _PurchaseNotice(message: _iapService.lastError!, isError: true)
+              else if (_iapService.lastHeldNotice != null)
+                // MONEY-C1: held until the store confirms it — not an error
+                // and not a charge.
+                _PurchaseNotice(
+                  message: _iapService.lastHeldNotice!,
+                  isError: false,
+                )
+              else if (_iapService.lastPurchaseWasTest)
+                _PurchaseNotice(
+                  message: testPurchaseNoticeText(
+                    _iapService.lastTestHeartBalance,
+                  ),
+                  isError: false,
+                )
+              else if (_iapService.lastPurchaseWasReplay)
+                // A replay added nothing: never "hearts were charged".
+                const _PurchaseNotice(
+                  message: replayedPurchaseNoticeText,
+                  isError: false,
+                )
               else if (_iapService.lastSuccessProductId != null)
                 const _PurchaseNotice(
                   message: '하트가 성공적으로 충전됐어요.',
@@ -277,9 +298,17 @@ class _CurrentBalance extends StatelessWidget {
           .doc(userId)
           .snapshots(),
       builder: (context, snapshot) {
-        final data = snapshot.data?.data();
-        final balance = (data?['heartBalance'] as num?)?.toInt() ?? 0;
-        return _BalanceRow(balance: balance);
+        final balances = HeartBalances.fromUserDocument(snapshot.data?.data());
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _BalanceRow(balance: balances.hearts),
+            // MONEY-C2: a separate, labelled test balance, only for an
+            // account the server gave one. Never added to the hearts above.
+            if (balances.showsTestBalance)
+              TestHeartBalanceRow(balance: balances.testHearts),
+          ],
+        );
       },
     );
   }

@@ -83,7 +83,6 @@ void main() {
       final endsAt = DateTime.utc(2026, 12, 20, 9, 30);
       final notice = AccountSanctionNotice.fromUserDocument(
         _suspended(endsAt: endsAt),
-        now: _now,
       );
       expect(notice, isNotNull);
       expect(notice!.kind, AccountSanctionKind.timedSuspension);
@@ -93,28 +92,67 @@ void main() {
       expect(notice.endsAt!.toUtc(), endsAt);
     });
 
-    test('a timed suspension whose end has passed is not a sanction', () {
-      final doc = _suspended(endsAt: _now.subtract(const Duration(minutes: 1)));
-      expect(isEndedTimedSuspension(doc, now: _now), isTrue);
-      expect(AccountSanctionNotice.fromUserDocument(doc, now: _now), isNull);
-
-      // Exactly at the end counts as ended (the server uses now >= end).
-      final atEnd = _suspended(endsAt: _now);
-      expect(AccountSanctionNotice.fromUserDocument(atEnd, now: _now), isNull);
-
-      final cleared = withEndedSuspensionCleared(doc, now: _now);
-      expect(cleared['status'], 'active');
-      expect(cleared['loginDisabled'], isFalse);
-      expect(cleared['isActive'], isTrue);
+    // REPLACED (OWNER-Q-08 / T02). Before: "a timed suspension whose end has
+    // passed is not a sanction" (`isEndedTimedSuspension(doc, now:)`,
+    // `withEndedSuspensionCleared`) — the client decided the end with its
+    // own clock. Those helpers are gone: the STORED status decides, and only
+    // the server restores it.
+    test('a timed suspension whose stored end has passed is STILL a sanction '
+        'until the server restores the stored status', () {
+      for (final endsAt in [
+        _now.subtract(const Duration(minutes: 1)),
+        DateTime.utc(2000, 1, 1),
+        _now,
+      ]) {
+        final notice = AccountSanctionNotice.fromUserDocument(
+          _suspended(endsAt: endsAt),
+        );
+        expect(notice, isNotNull, reason: 'end $endsAt does not unlock');
+        expect(notice!.kind, AccountSanctionKind.timedSuspension);
+        // Carried for display only.
+        expect(notice.endsAt!.toUtc(), endsAt);
+      }
+      // The restored document (what the server writes) is no sanction.
+      expect(
+        AccountSanctionNotice.fromUserDocument(<String, dynamic>{
+          ..._suspended(endsAt: DateTime.utc(2000, 1, 1)),
+          'status': 'active',
+          'loginDisabled': false,
+          'isActive': true,
+        }),
+        isNull,
+      );
     });
 
-    test('an investigation restriction with a passed end is over too', () {
+    // REPLACED. Before: "an investigation restriction with a passed end is
+    // over too".
+    test('an investigation restriction with a passed stored end is still in '
+        'force for the client', () {
       final doc = _suspended(
         actionType: 'investigation_restriction',
         category: 'under_investigation',
         endsAt: _now.subtract(const Duration(days: 1)),
       );
-      expect(AccountSanctionNotice.fromUserDocument(doc, now: _now), isNull);
+      expect(
+        AccountSanctionNotice.fromUserDocument(doc)!.kind,
+        AccountSanctionKind.investigationRestriction,
+      );
+    });
+
+    test('the model has no way to take a time (source contract)', () {
+      final source = File(
+        'lib/features/account_sanction/models/account_sanction.dart',
+      ).readAsStringSync();
+      expect(source, isNot(contains('DateTime.now')));
+      expect(source, isNot(contains('isEndedTimedSuspension')));
+      expect(source, isNot(contains('withEndedSuspensionCleared')));
+      expect(
+        source,
+        contains(
+          'static AccountSanctionNotice? fromUserDocument('
+          'Map<String, dynamic>? data)',
+        ),
+      );
     });
 
     test('an investigation restriction in force keeps its end', () {
@@ -125,7 +163,6 @@ void main() {
           category: 'under_investigation',
           endsAt: endsAt,
         ),
-        now: _now,
       );
       expect(notice!.kind, AccountSanctionKind.investigationRestriction);
       expect(notice.endsAt!.toUtc(), endsAt);
@@ -136,17 +173,14 @@ void main() {
         actionType: 'indefinite_suspension',
         endsAt: _now.subtract(const Duration(days: 30)),
       );
-      expect(isEndedTimedSuspension(doc, now: _now), isFalse);
-      final notice = AccountSanctionNotice.fromUserDocument(doc, now: _now);
+      final notice = AccountSanctionNotice.fromUserDocument(doc);
       expect(notice!.kind, AccountSanctionKind.indefiniteSuspension);
       expect(notice.endsAt, isNull);
-      // Unchanged when nothing has ended.
-      expect(identical(withEndedSuspensionCleared(doc, now: _now), doc), true);
     });
 
     test('a timed suspension without a usable end fails closed', () {
       final doc = _suspended()..['suspensionEndsAt'] = 'tomorrow';
-      final notice = AccountSanctionNotice.fromUserDocument(doc, now: _now);
+      final notice = AccountSanctionNotice.fromUserDocument(doc);
       expect(notice, isNotNull);
       expect(notice!.kind, AccountSanctionKind.indefiniteSuspension);
       expect(notice.endsAt, isNull);
@@ -159,7 +193,7 @@ void main() {
         'moderationActionType': 'permanent_ban',
         'moderationCategoryCode': 'spam_or_fraud',
         'suspensionEndsAt': Timestamp.fromDate(_now),
-      }, now: _now);
+      });
       expect(notice!.kind, AccountSanctionKind.permanentBan);
       expect(notice.endsAt, isNull);
       expect(notice.categoryText, accountSanctionCategoryCopy['spam_or_fraud']);
@@ -168,11 +202,9 @@ void main() {
     test('an unknown or missing category falls back to the policy copy', () {
       final unknown = AccountSanctionNotice.fromUserDocument(
         _suspended(category: 'not_a_code', endsAt: _now.add(_day)),
-        now: _now,
       );
       final missing = AccountSanctionNotice.fromUserDocument(
         _suspended(category: null, endsAt: _now.add(_day)),
-        now: _now,
       );
       final general = accountSanctionCategoryCopy['policy_violation'];
       expect(unknown!.categoryText, general);
@@ -207,7 +239,7 @@ void main() {
         ..['moderationReason'] = 'operator free text'
         ..['moderationOperatorId'] = 'op-1'
         ..['reporterId'] = 'reporter-1';
-      final notice = AccountSanctionNotice.fromUserDocument(doc, now: _now)!;
+      final notice = AccountSanctionNotice.fromUserDocument(doc)!;
       final shown = [
         notice.headline,
         notice.description,
@@ -223,6 +255,13 @@ void main() {
     final expiresAtMs = _now
         .add(const Duration(minutes: 30))
         .millisecondsSinceEpoch;
+    var monotonic = Duration.zero;
+
+    setUp(() {
+      monotonic = Duration.zero;
+      sanctionMonotonicNow = () => monotonic;
+    });
+    tearDown(resetSanctionMonotonicNow);
 
     Map<String, Object?> details({
       Object? kind = 'suspension',
@@ -259,11 +298,13 @@ void main() {
         accountSanctionCategoryCopy['safety_risk'],
       );
       expect(refusal.appealTicket!.value, _ticket);
-      expect(refusal.appealTicket!.isExpired(_now), isFalse);
-      expect(
-        refusal.appealTicket!.isExpired(_now.add(const Duration(minutes: 30))),
-        isTrue,
-      );
+      // The ticket's age is measured on the monotonic clock from its
+      // receipt; `expiresAtMs` is never compared with the device clock.
+      expect(refusal.appealTicket!.isExpired, isFalse);
+      monotonic += const Duration(minutes: 29, seconds: 59);
+      expect(refusal.appealTicket!.isExpired, isFalse);
+      monotonic += const Duration(seconds: 1);
+      expect(refusal.appealTicket!.isExpired, isTrue);
     });
 
     test('kinds map to the model; a suspension without an end is open', () {
@@ -427,13 +468,29 @@ void main() {
       );
     });
 
-    test('an ended timed suspension is not held on the sanction rung', () {
-      final doc = {
+    // REPLACED (OWNER-Q-08 / T02). Before: "an ended timed suspension is not
+    // held on the sanction rung" — the launch gate let the account into the
+    // app because the stored end was before the device clock.
+    test('a suspended document is held on the sanction rung whatever its '
+        'stored end reads on this device', () {
+      for (final endsAt in [DateTime.utc(2020, 1, 1), DateTime.utc(2100)]) {
+        final doc = {...completeProfile(), ..._suspended(endsAt: endsAt)};
+        expect(
+          resolveAccountSetupState(hasFirebaseSession: true, userDoc: doc),
+          AccountSetupState.accountSanctioned,
+          reason: 'stored end $endsAt',
+        );
+      }
+      // Once the SERVER restored the stored status the rung is left.
+      final restored = {
         ...completeProfile(),
         ..._suspended(endsAt: DateTime.utc(2020, 1, 1)),
+        'status': 'active',
+        'loginDisabled': false,
+        'isActive': true,
       };
       expect(
-        resolveAccountSetupState(hasFirebaseSession: true, userDoc: doc),
+        resolveAccountSetupState(hasFirebaseSession: true, userDoc: restored),
         isNot(AccountSetupState.accountSanctioned),
       );
     });
