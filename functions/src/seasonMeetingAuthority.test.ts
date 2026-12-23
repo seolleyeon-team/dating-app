@@ -8,9 +8,7 @@ import { Timestamp } from "firebase-admin/firestore";
 import {
   SEASON_NO_SHOW_GRACE_MS,
   decideNoShowReport,
-  deriveCancelWindow,
   evaluateSchedule,
-  kstDayStartMs,
   scopedDocId,
   type ScheduleEvidence,
 } from "./seasonMeetingAuthority";
@@ -118,22 +116,6 @@ describe("P1-13 season meeting authority (pure)", () => {
     assert.equal((decideNoShowReport({ ...base, accusedUid: "d", nowMs: start + 16 * 60_000, schedule: e }) as { reason: string }).reason, "accused_checked_in");
     const lateLock = evaluateSchedule({ promiseId: "p", promise: requested, lock: { ...lock, observedAtMs: start + 1 } });
     assert.equal((decideNoShowReport({ ...base, nowMs: start + 3600_000, schedule: lateLock }) as { reason: string }).reason, "schedule_fixed_after_start");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: e, nowMs: start - 3 * 24 * 3600_000 }), "after_schedule_before_meetup");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: e, nowMs: start - 60_000 }), "day_of_meetup");
-  });
-
-  it("cancel window from server facts; unknown evidence fails closed", () => {
-    const start = Date.UTC(2026, 10, 20, 10, 0); // 19:00 KST
-    const dayStart = kstDayStartMs(start);
-    assert.equal(new Date(dayStart + 9 * 3600_000).toISOString().slice(11, 16), "00:00");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: { state: "unscheduled" }, nowMs: start }), "after_match_before_schedule");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: observed(start), nowMs: dayStart - 1 }), "after_schedule_before_meetup");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: observed(start), nowMs: dayStart }), "day_of_meetup");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: observed(start, { meetupCompleted: true }), nowMs: dayStart }), "after_safety_start");
-    assert.equal(deriveCancelWindow({ phase: "in_meeting", schedule: { state: "unscheduled" }, nowMs: start }), "after_safety_start");
-    assert.equal(deriveCancelWindow({ phase: "request_pending", schedule: { state: "unscheduled" }, nowMs: start }), "before_match_confirmed");
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: { state: "unobserved", startMs: start }, nowMs: start }), null);
-    assert.equal(deriveCancelWindow({ phase: "matched", schedule: { state: "invalid" }, nowMs: start }), null);
   });
 
   it("scoped ids: NUL-separated digest, no delimiter collision", () => {

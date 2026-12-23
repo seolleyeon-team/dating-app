@@ -1,8 +1,9 @@
 /**
  * One-off removal of ONE blind meeting that was a test application, with the
  * documents that belong only to it (owner decision 2026-12-22; the meeting
- * `blindx_residue_correction --task legacy-acceptance-meetings` leaves alone
- * with `legacy_payment_record` — that guard is unchanged and stays).
+ * that the former `blindx_residue_correction --task legacy-acceptance-meetings`
+ * left alone with `legacy_payment_record`. That task and the server code it
+ * called were removed on 2026-12-23, after this tool had deleted the meeting).
  *
  * Input
  *   `--meeting-id <id>`: the one meeting, named explicitly. The script never

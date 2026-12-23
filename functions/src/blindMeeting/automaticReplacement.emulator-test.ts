@@ -18,6 +18,9 @@
  *  H. (NEW-19) 이미 시작·종료된 미팅의 탐색은 채우지도 취소하지도 않고 닫는다.
  *  I–K. (NEW-19 리뷰) 체크인이 열린 당일 미팅, 열린 자리 없이 남은 플래그, app 형식 status 만
  *     가진 문서 — 모두 취소·환불 없이 탐색만 닫는다.
+ *  M. (T04, 2026-12-23) a search open on a meeting in the removed pre-confirmation status
+ *     (either notation, and the older payment-waiting value the parser reads as it) neither
+ *     fills nor cancels — it is closed. Nothing confirms such a meeting any more.
  *
  * 실행 (repo root, JDK 21):
  *   npx tsc -p functions --outDir functions/.p02-lib
@@ -519,4 +522,48 @@ test("L: a deadline left behind by an earlier, already filled search is not reus
   const openDeadline = (meeting.replacementSearchDeadlineAt as Timestamp).toMillis();
   await vacateSeat({ meetingId, userId: males[1] });
   assert.equal(((await meetingData(meetingId)).replacementSearchDeadlineAt as Timestamp).toMillis(), openDeadline);
+});
+
+test("M: a search open on a meeting in the removed pre-confirmation status neither fills nor cancels it — it is closed (T04)", async () => {
+  // Until T04 such a meeting was replaceable, because the legacy confirmation
+  // confirmed it once its six seats were held again. That code is removed: a
+  // newcomer who joined would stay bound to a meeting nothing ever confirms.
+  const { FieldValue } = await import("firebase-admin/firestore");
+  const cases: Array<{ label: string; status: Record<string, unknown>; deadlinePassed: boolean; day: number }> = [
+    { label: "awaiting_acceptance", status: { serverStatus: "awaiting_acceptance", status: "awaitingAcceptance" }, deadlinePassed: false, day: 9 },
+    { label: "awaiting_acceptance past the deadline", status: { serverStatus: "awaiting_acceptance", status: "awaitingAcceptance" }, deadlinePassed: true, day: 10 },
+    { label: "awaitingAcceptance (app format only)", status: { serverStatus: FieldValue.delete(), status: "awaitingAcceptance" }, deadlinePassed: false, day: 11 },
+    { label: "the older payment-waiting status", status: { serverStatus: "awaiting_deposits", status: "awaitingDeposits" }, deadlinePassed: true, day: 12 },
+  ];
+  for (const c of cases) {
+    await isolate();
+    const dateKey = dateKeyInWindow(c.day);
+    const { meetingId, males, females } = await matchMeeting(dateKey);
+    const leaver = males[0];
+    await vacateSeat({ meetingId, userId: leaver });
+    const newcomer = `${tagOf()}_m_legacy`;
+    await seedApplicant({ userId: newcomer, gender: "male" }, [dateKey]);
+    await db.collection("blindMeetings").doc(meetingId).set({
+      ...c.status,
+      replacementSearchDeadlineAt: Timestamp.fromMillis(Date.now() + (c.deadlinePassed ? -1_000 : 3_600_000)),
+    }, { merge: true });
+    assert.equal((await meetingData(meetingId)).replacementSearchActive, true, `${c.label}: the search is open before the run`);
+
+    assert.equal(await fillBlindMeetingVacancies(meetingId), 0, `${c.label}: the direct fill joins nobody`);
+    await processBlindMeetingReplacementSearches();
+
+    const meeting = await meetingData(meetingId);
+    assert.equal(meeting.status, c.status.status, `${c.label}: the status is not rewritten`);
+    assert.notEqual(meeting.serverStatus, "cancelled", `${c.label}: the meeting is not cancelled`);
+    assert.notEqual(meeting.serverStatus, "confirmed", `${c.label}: the meeting is not confirmed`);
+    assert.equal(meeting.replacementSearchActive, false, `${c.label}: the search is closed`);
+    assert.ok(!(meeting.participantIds as string[]).includes(newcomer), `${c.label}: nobody joins`);
+    const app = (await db.collection("blindMeetingApplications").doc(newcomer).get()).data() ?? {};
+    assert.deepEqual([app.open, app.serverStatus, app.meetingId], [true, "applied", null], `${c.label}: the newcomer stays in the pool, unbound`);
+    const room = (await (await roomOf(meetingId)).get()).data() ?? {};
+    assert.notEqual(room.status, "archived", `${c.label}: the room is not archived by the search`);
+    for (const uid of [...males, ...females].filter((u) => u !== leaver)) {
+      assert.equal((await db.collection("users").doc(uid).get()).data()?.heartBalance, 0, `${c.label}/${uid}: no refund`);
+    }
+  }
 });

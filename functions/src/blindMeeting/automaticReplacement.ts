@@ -169,11 +169,14 @@ function recordedSeatGender(value: unknown): Candidate["gender"] | null {
  * meeting can no longer start until every listed seat checks in, so it stays
  * in checkin_open), started, finished, or an unrecognised value — makes the
  * search stale: it is closed without filling or cancelling (fail closed).
+ * T04 (2026-12-23): the removed pre-confirmation status
+ * (`awaiting_acceptance`, or an older value the parser reads as it) is not
+ * replaceable either: nothing confirms such a document any more, so a
+ * newcomer would stay bound to it for ever.
  * leaveBlindMeeting accepts any confirmed member, so a seat can open on the
  * day while the lifecycle tick moves the meeting on.
  */
 const REPLACEABLE_MEETING_STATUSES: ReadonlySet<string> = new Set([
-  "awaiting_acceptance",
   "confirmed",
   "chat_open",
   "schedule_confirmed",

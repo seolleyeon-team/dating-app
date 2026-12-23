@@ -11,15 +11,17 @@
  *   participants      eventThreeVsThreeMatches/{id}.participantUids,      refuse
  *                     left/rightMemberUids (respondTeamMeetingRequest tx)
  *   chat room         chatRoomId == season_<id>, room.participantIds      refuse
- *   schedule          room.activePromise → promises/{p} (confirmed) AND   refuse (no-show),
- *                     serverState/schedule (onSeasonMeetingPromiseWritten:  "schedule pending"
- *                     the time the SERVER first observed that schedule)    (cancel)
+ *   schedule          room.activePromise → promises/{p} (confirmed) AND   refuse (no-show)
+ *                     serverState/schedule (onSeasonMeetingPromiseWritten:
+ *                     the time the SERVER first observed that schedule)
  *   check-in          promise.safetyStamp (submitSafetyStamp only)        treated as "not checked in"
  *   grace period      SEASON_NO_SHOW_GRACE_MS (server constant)           —
- *   cancel authority  meetingGroups/{teamId}.leaderUid (team leader)      refuse
- *   deposit captured  seasonDepositIntents status captured/refund_pending  "not captured"
- *                     (server-only collection)
  *   deposit amount    SEASON_DEPOSIT_AMOUNT_KRW (server constant)         —
+ *
+ * (T08, 2026-12-23: the rows "cancel authority" and "deposit captured", and
+ * the cancel window derived from the schedule, went with the whole-meeting
+ * cancellation — a meeting room cannot be left once it exists, see
+ * createSeasonMeetingCancelFunction. Their helpers had no caller left.)
  *
  * The confirmed promise's dateTime is written by participants and can be
  * edited by either party, so on its own it is NOT evidence. The server-owned
@@ -31,8 +33,8 @@
  * schedule stays in force until a new one is confirmed or the promise is
  * genuinely cancelled (the trigger then deletes the lock). A re-request puts
  * the promise back to `requested` with the PROPOSED time; that is a pending
- * replacement and decides nothing — cancel windows and no-show reports keep
- * reading the active schedule from the lock (see seasonMeetingScheduleLock.ts).
+ * replacement and decides nothing — no-show reports keep reading the active
+ * schedule from the lock (see seasonMeetingScheduleLock.ts).
  */
 import { createHash } from "node:crypto";
 
@@ -50,7 +52,6 @@ import {
   SEASON_MEETING_EVENT_TYPE,
   seasonMeetingChatRoomId,
 } from "./seasonMeetingChat";
-import type { SeasonCancelWindow } from "./seasonMeetingLifecycle";
 import {
   canTransitionSeasonMeeting,
   type SeasonMeetingPhase,
@@ -114,8 +115,6 @@ export function expectedAttendanceDueAtMs(
 /** Product policy: the season deposit (seasonMeetingLifecycle contract). */
 export const SEASON_DEPOSIT_AMOUNT_KRW = 5000;
 export const SEASON_DEPOSIT_CURRENCY = "KRW";
-const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const SEASON_MATCHES = "eventThreeVsThreeMatches";
 export const SEASON_SERVER_STATE = "serverState";
@@ -130,8 +129,6 @@ export const SEASON_PHASES: ReadonlySet<string> = new Set([
   "in_meeting", "roulette_done", "safety_end", "refund_pending", "completed",
   "cancelled", "noshow_review", "replacement_open",
 ]);
-const PRE_MATCH_PHASES = new Set(["team_forming", "team_ready", "exploring", "request_pending"]);
-const SAFETY_STARTED_PHASES = new Set(["safety_start", "in_meeting", "roulette_done", "safety_end"]);
 const SCHEDULED_PROMISE_STATUSES = new Set(["confirmed", "in_progress", "completed"]);
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const CLIENT_KEY = /^[A-Za-z0-9_-]{8,64}$/;
@@ -170,10 +167,6 @@ export function timestampMs(value: unknown): number | null {
     return Number.isFinite(ms) ? ms : null;
   }
   return null;
-}
-
-export function kstDayStartMs(ms: number): number {
-  return Math.floor((ms + KST_OFFSET_MS) / DAY_MS) * DAY_MS - KST_OFFSET_MS;
 }
 
 // ---------------------------------------------------------------------------
@@ -298,21 +291,6 @@ export function decideNoShowReport(params: {
   return { ok: true, meetupStartAtMs: schedule.startMs };
 }
 
-export function deriveCancelWindow(params: {
-  phase: SeasonMeetingPhase;
-  schedule: ScheduleEvidence;
-  nowMs: number;
-}): SeasonCancelWindow | null {
-  const { phase, schedule, nowMs } = params;
-  if (PRE_MATCH_PHASES.has(phase)) return "before_match_confirmed";
-  if (SAFETY_STARTED_PHASES.has(phase)) return "after_safety_start";
-  if (schedule.state === "unscheduled") return "after_match_before_schedule";
-  if (schedule.state !== "observed") return null; // invalid or not yet observed: fail closed
-  if (schedule.meetupCompleted) return "after_safety_start";
-  if (nowMs >= kstDayStartMs(schedule.startMs)) return "day_of_meetup";
-  return "after_schedule_before_meetup";
-}
-
 // ---------------------------------------------------------------------------
 // Transactional reads
 // ---------------------------------------------------------------------------
@@ -431,38 +409,6 @@ export async function assertSamePartition(
 }
 
 /**
- * Whole-meeting cancellation authority: the caller leads one of the two teams
- * (meetingGroups/{teamId}.leaderUid, else captainUid) and belongs to that side.
- * There is no individual-withdrawal lifecycle for season meetings, so an
- * ordinary member is refused rather than given one.
- */
-export async function requireTeamLeader(
-  tx: Transaction,
-  firestore: Firestore,
-  ctx: SeasonMeetingContext,
-  uid: string,
-): Promise<"left" | "right"> {
-  const leftTeamId = typeof ctx.match.leftTeamId === "string" ? ctx.match.leftTeamId : "";
-  const rightTeamId = typeof ctx.match.rightTeamId === "string" ? ctx.match.rightTeamId : "";
-  if (!SAFE_ID.test(leftTeamId) || !SAFE_ID.test(rightTeamId)) {
-    throw new HttpsError("permission-denied", "season_cancel_requires_team_leader");
-  }
-  const [leftTeam, rightTeam] = await Promise.all([
-    tx.get(firestore.collection("meetingGroups").doc(leftTeamId)),
-    tx.get(firestore.collection("meetingGroups").doc(rightTeamId)),
-  ]);
-  const leaderOf = (snap: DocumentSnapshot) => {
-    const data = (snap.data() ?? {}) as Record<string, unknown>;
-    const leader = typeof data.leaderUid === "string" && data.leaderUid ? data.leaderUid
-      : typeof data.captainUid === "string" ? data.captainUid : "";
-    return snap.exists ? leader : "";
-  };
-  if (leaderOf(leftTeam) === uid && ctx.left.includes(uid)) return "left";
-  if (leaderOf(rightTeam) === uid && ctx.right.includes(uid)) return "right";
-  throw new HttpsError("permission-denied", "season_cancel_requires_team_leader");
-}
-
-/**
  * Deposit intents are read inside a transaction BY ID, never by a query in
  * the transaction. Two sources name the ids, and together they miss nothing:
  *
@@ -540,18 +486,4 @@ export async function readSeasonDepositIntentsInTx(
     ...safeIds.map((id) => firestore.collection(SEASON_DEPOSIT_INTENTS).doc(id)),
   );
   return intents.filter((doc) => doc.exists && doc.get("meetingId") === params.meetingId);
-}
-
-/** Captured deposits of this meeting, from the server-only intent ledger. */
-export async function readCapturedDeposit(
-  tx: Transaction,
-  firestore: Firestore,
-  params: {
-    meetingId: string;
-    participantUids: readonly string[];
-    knownIntentIds: readonly string[];
-  },
-): Promise<boolean> {
-  const intents = await readSeasonDepositIntentsInTx(tx, firestore, params);
-  return intents.some((doc) => ["captured", "refund_pending"].includes(String(doc.get("status") ?? "")));
 }

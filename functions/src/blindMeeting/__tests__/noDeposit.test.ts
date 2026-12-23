@@ -57,10 +57,7 @@ const SRC_DIR = resolve(__dirname, "../../../src/blindMeeting");
 const LIB_DIR = resolve(__dirname, "..");
 
 /** legacy 문서 호환 전용 어댑터. 여기에만 deposit 문자열이 남을 수 있다. */
-const LEGACY_ADAPTER_FILES = new Set([
-  "legacyDepositStatus.ts",
-  "legacyDepositNormalizer.ts",
-]);
+const LEGACY_ADAPTER_FILES = new Set(["legacyDepositStatus.ts"]);
 
 function isTestFile(name: string): boolean {
   return name.endsWith(".test.ts") || name.endsWith(".emulator-test.ts");
@@ -68,14 +65,14 @@ function isTestFile(name: string): boolean {
 
 /**
  * deposit 패턴에 걸리는 줄 중 legacy 어댑터 모듈을 import 하는 줄은 제외한다.
- * (읽기 시점 정규화를 위해 store/scheduled 가 어댑터를 참조해야 한다.)
+ * (읽기 시점 정규화를 위해 store/automaticReplacement 가 어댑터를 참조해야 한다.)
  */
 function offendingLines(source: string): string[] {
   return source
     .split(/\r?\n/)
     .map((line, index) => ({ line, index }))
     .filter(({ line }) => isDepositOffence(line))
-    .filter(({ line }) => !/legacyDeposit(Status|Normalizer)/.test(line))
+    .filter(({ line }) => !/legacyDepositStatus/.test(line))
     .map(({ line, index }) => `${index + 1}: ${line.trim()}`);
 }
 
@@ -227,7 +224,6 @@ describe("blind 3:3 callables expose no deposit action", () => {
       "matching.js",
       "party.js",
       "genderBalance.js",
-      "legacyAcceptance.js",
       "meetingConfirmation.js",
     ]) {
       const source = compiled(file);

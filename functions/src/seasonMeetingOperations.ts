@@ -211,9 +211,10 @@ export function createSeasonMeetingDepositIntentFunction(
  * no refund decision, no heart movement.
  *
  * The team leader's whole-meeting cancellation that lived here (cancel
- * window, deposit evidence, `seasonMeetingCancelAudit`) is gone with it; the
- * pure helpers it used stay in seasonMeetingAuthority / seasonMeetingLifecycle
- * for the records that already exist. Operator action, account withdrawal and
+ * window, deposit evidence, `seasonMeetingCancelAudit`) is gone with it, and
+ * so are the helpers only it used (T08, 2026-12-23). Nothing writes
+ * `seasonMeetingCancelAudit` any more; createSeasonMeetingRefundFunction still
+ * reads a record that already exists. Operator action, account withdrawal and
  * the attendance-deadline closure (seasonMeetingAttendance.ts) do not go
  * through this callable.
  */

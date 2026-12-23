@@ -197,7 +197,7 @@ node scripts/moderation_legacy_report_cleanup.mjs --project seolleyeon-final --l
 node scripts/promise_reminder_backfill.mjs --project seolleyeon-final --lib $LIB
 # Blind-meeting residue: every task in one dry run (withdrawn-applications, participant-info,
 # public-profiles, cancelled-profiles, orphan-questionnaires, dispatch-recipients, ghost-team-members,
-# legacy-acceptance-meetings, group-zones)
+# group-zones)
 node scripts/blindx_residue_correction.mjs --project seolleyeon-final --lib $LIB
 # Profile copies of people who left a chat room
 (cd functions && node .ops-cleanup-lib/chatRoomParticipantInfoResidueCli.js --project seolleyeon-final --audit)

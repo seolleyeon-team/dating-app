@@ -55,7 +55,7 @@ describe("blind participant FSM matrix", () => {
     assert.equal(canTransitionParticipant("cancelled", "replacement_pending"), false);
     assert.equal(canTransitionParticipant("replaced", "confirmed"), false);
     assert.equal(canTransitionParticipant("completed", "invited"), false);
-    // legacy invited 좌석은 legacyAcceptance 가 accepted 를 거쳐 확정한다.
+    // legacy invited 좌석에서 confirmed 로 건너뛰는 edge 는 없다.
     assert.equal(canTransitionParticipant("invited", "confirmed"), false);
   });
 });
@@ -187,19 +187,11 @@ describe("status write bypass scan", () => {
     ]);
   });
 
-  it("legacy normalizer only writes the canonical pre-confirm status", () => {
-    // legacy awaiting_deposits 문서를 되돌릴 때 쓰는 유일한 raw write.
-    // confirmed 로의 전이는 legacyAcceptance 의 FSM 경로를 그대로 탄다.
-    assert.deepEqual(
-      extractServerStatusLiterals(readCompiled("legacyDepositNormalizer.js")),
-      // 폐기된 수락 대기 상태(awaiting_acceptance)를 다시 만들지 않는다:
-      // 온전한 6인 match 는 legacyAcceptance 의 FSM 경로로 확정, 아니면 repair 표시만.
-      []
-    );
-  });
-
-  it("legacy acceptance normalizer and confirmation module use the FSM choke points only", () => {
-    for (const file of ["legacyAcceptance.js", "meetingConfirmation.js"]) {
+  // T04 (2026-12-23): legacyDepositNormalizer.js / legacyAcceptance.js are
+  // removed (their two scans went with them); the read-time adapter that is
+  // left writes nothing.
+  it("confirmation module and the legacy read adapter use the FSM choke points only", () => {
+    for (const file of ["meetingConfirmation.js", "legacyDepositStatus.js"]) {
       assert.deepEqual(
         extractServerStatusLiterals(readCompiled(file)),
         [],

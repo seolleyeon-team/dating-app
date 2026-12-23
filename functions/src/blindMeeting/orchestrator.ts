@@ -37,7 +37,6 @@ import {
 import { CURRENT_MATCHING_CONFIG } from "./matchingConfig";
 import { finalRosterSharesCampusLifeZone } from "./automaticReplacement";
 import { refuseMeetingExit } from "./exitPolicy";
-import { confirmLegacyAwaitingAcceptanceMeeting } from "./legacyAcceptance";
 import { openGroupChatForConfirmedMeeting } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
 import { dissolveBlindMeetingPartyForWithdrawnMembers } from "./party";
@@ -1342,11 +1341,14 @@ export async function respondReplacementOffer(params: {
 
     // 활성 단계에서만 대체 합류를 허용한다. 취소·완료·보관된 미팅의
     // 참가자 명단은 교체하지 않는다 (알 수 없는 상태 포함 fail-closed).
+    // T04 (2026-12-23): a document still in the removed pre-confirmation
+    // status (`awaiting_acceptance`, or an older value the parser reads as it)
+    // is not joinable. Nothing confirms such a meeting any more, so a
+    // joiner's application would stay bound to it for ever.
     const meetingServerStatus = String(
       meetingData.serverStatus ?? meetingData.status ?? ""
     );
     const replacementOpenStatuses = new Set([
-      "awaiting_acceptance",
       "confirmed",
       "chat_open",
       "schedule_confirmed",
@@ -1630,14 +1632,6 @@ export async function respondReplacementOffer(params: {
     replacementFound: true,
     emergency: false,
   });
-
-  // LEGACY_COMPATIBILITY_ONLY: 수락 대기(legacy) 미팅에 대체 참가자가 합류해
-  // 여섯 좌석이 모두 찼으면 새 계약(매칭 = 확정)대로 바로 확정하고 채팅방을
-  // 연다. 신규 미팅은 confirmed 로 태어나므로 이 분기를 타지 않는다.
-  const afterJoin = await loadMeeting(meetingId);
-  if (afterJoin.status === "awaiting_acceptance") {
-    await confirmLegacyAwaitingAcceptanceMeeting(meetingId);
-  }
 
   return result;
 }

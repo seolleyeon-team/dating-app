@@ -855,31 +855,18 @@ export function assertParticipant(meeting: MeetingDoc, userId: string): void {
   }
 }
 
-/**
- * 미팅 상태를 검증된 전환만 허용해 변경한다.
- *
- * `gate` (optional): documents read by id in the SAME transaction and a
- * verdict on them; `allows() === false` refuses the transition and nothing is
- * written. The legacy confirmation uses it for the campus-life-zone gate
- * (T03), so the check and the transition cannot be separated by a concurrent
- * profile change.
- */
+/** 미팅 상태를 검증된 전환만 허용해 변경한다. */
 export async function transitionMeetingStatus(
   meetingId: string,
   to: BlindMeetingStatus,
-  extra: Record<string, unknown> = {},
-  gate?: {
-    refs: FirebaseFirestore.DocumentReference[];
-    allows: (snaps: FirebaseFirestore.DocumentSnapshot[]) => boolean;
-  }
+  extra: Record<string, unknown> = {}
 ): Promise<boolean> {
   const ref = db().collection(BLIND_MEETING_COLLECTIONS.meetings).doc(meetingId);
   return db().runTransaction(async (tx) => {
-    const [snap, ...gateSnaps] = await tx.getAll(ref, ...(gate?.refs ?? []));
+    const snap = await tx.get(ref);
     const meeting = readMeetingDoc(meetingId, snap.data());
     if (meeting == null) return false;
     if (meeting.status === to) return false;
-    if (gate != null && !gate.allows(gateSnaps)) return false;
     if (!canTransitionMeeting(meeting.status, to)) {
       logger.warn("blindMeeting illegal transition blocked", {
         meetingId,
@@ -2796,8 +2783,8 @@ export async function resolveRosterGenderEvidence(
  * 단체 채팅방을 보장한다 (idempotent, 복구 경로).
  *
  * 신규 매칭은 createMeetingFromProposal 의 트랜잭션이 미팅과 함께 방을
- * 만들므로 여기서는 이미 있는 방을 확인·보정만 하게 된다. legacy 미팅
- * 확정(legacyAcceptance.ts)과 스케줄러 복구가 이 경로로 방을 만든다.
+ * 만들므로 여기서는 이미 있는 방을 확인·보정만 하게 된다. 스케줄러
+ * 복구(groupChatRepair)가 이 경로로 방을 만든다.
  * participantIds는 서버만 설정하며, 교체된 참가자는 즉시 제외된다.
  *
  * 3남+3녀 재검증은 확정 시점 스냅샷을 우선 근거로 쓴다

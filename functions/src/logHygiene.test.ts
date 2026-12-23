@@ -368,8 +368,6 @@ const RAW_ERROR_LOG_CALLS: Record<string, number> = {
   "avatarApproval.ts": 2,
   "avatarSourceSetAdmission.ts": 2,
   "blindMeeting/automaticReplacement.ts": 2,
-  "blindMeeting/legacyAcceptance.ts": 1,
-  "blindMeeting/legacyDepositNormalizer.ts": 1,
   "blindMeeting/noShowClosure.ts": 2,
   "blindMeeting/orchestrator.ts": 5,
   "blindMeeting/scheduled.ts": 2,

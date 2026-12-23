@@ -32,8 +32,6 @@ import { Timestamp, type Query } from "firebase-admin/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import * as logger from "firebase-functions/logger";
 
-import { repairLegacyAwaitingAcceptanceMeetings } from "./legacyAcceptance";
-import { repairLegacyMeetingStatuses } from "./legacyDepositNormalizer";
 import { repairConfirmedMeetingGroupChat } from "./meetingConfirmation";
 import { notifyBlindMeeting } from "./notifications";
 import {
@@ -197,34 +195,6 @@ async function runBlindMeetingMatchingStep(
   logger.info("blindMeeting scheduled matching", {
     createdMeetings: created.length,
   });
-}
-
-/**
- * 이 변경 이전에 만들어진 결제 대기 상태의 미팅 문서를 canonical 비결제
- * 상태로 복구한다 (LEGACY_STATE_NORMALIZATION). 결제를 요구하거나 결제
- * 화면으로 보내지 않는다. 손상된 문서는 repair 표시만 하고 건너뛴다.
- */
-async function normalizeLegacyBlindMeetingsStep(): Promise<void> {
-  const outcomes = await repairLegacyMeetingStatuses();
-  if (outcomes.length > 0) {
-    logger.info("blindMeeting legacy statuses normalized", { outcomes });
-  }
-}
-
-/**
- * LEGACY_COMPATIBILITY_ONLY — 수락 단계가 있던 시절에 만들어져 아직
- * `awaiting_acceptance` 로 남은 미팅을 새 계약(매칭 = 확정)으로 옮긴다.
- * 온전한 canonical match 는 확정, 대체 충원이 진행 중이면 replacement FSM 에
- * 맡기고, 그 외(빈 좌석·손상)는 repair 표시 1회. 수락 응답 창 만료로 미팅을
- * 취소하는 단계는 존재하지 않는다 (acceptance timeout 완전 제거).
- */
-async function normalizeLegacyAcceptanceStep(): Promise<void> {
-  const outcomes = await repairLegacyAwaitingAcceptanceMeetings();
-  if (outcomes.length > 0) {
-    logger.info("blindMeeting legacy acceptance meetings normalized", {
-      outcomes,
-    });
-  }
 }
 
 /**
@@ -604,8 +574,6 @@ export async function runBlindMeetingLifecycleTick(
     options
   );
   return runSteps(ctx, [
-    { name: "legacyNormalize", run: normalizeLegacyBlindMeetingsStep },
-    { name: "legacyAcceptance", run: normalizeLegacyAcceptanceStep },
     { name: "groupChatRepair", run: () => repairBlindMeetingGroupChatsStep(ctx) },
     { name: "automaticReplacement", run: () => processBlindMeetingReplacementSearches(ctx) },
     { name: "scheduleVotes", run: () => finalizeBlindMeetingScheduleVotesStep(ctx) },

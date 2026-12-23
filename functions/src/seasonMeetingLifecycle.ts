@@ -33,13 +33,6 @@ export type SeasonDepositIntent = {
   providerReference?: string;
 };
 
-export type SeasonCancelWindow =
-  | "before_match_confirmed"
-  | "after_match_before_schedule"
-  | "after_schedule_before_meetup"
-  | "day_of_meetup"
-  | "after_safety_start";
-
 export type SeasonRefundDecision =
   | { action: "none" }
   | { action: "full_refund" }
@@ -69,24 +62,6 @@ export function applySeasonDepositCallback(params: {
   seenCallbackIds: Set<string>;
 }): ReturnType<typeof applyDepositCallback> {
   return applyDepositCallback(params);
-}
-
-export function evaluateCancelRefund(params: {
-  window: SeasonCancelWindow;
-  depositCaptured: boolean;
-}): SeasonRefundDecision {
-  if (!params.depositCaptured) return { action: "none" };
-  switch (params.window) {
-    case "before_match_confirmed":
-    case "after_match_before_schedule":
-      return { action: "full_refund" };
-    case "after_schedule_before_meetup":
-      return { action: "partial_refund", ratio: 0.5 };
-    case "day_of_meetup":
-      return { action: "manual_review" };
-    case "after_safety_start":
-      return { action: "forfeit_pending_review" };
-  }
 }
 
 export type NoShowReport = {

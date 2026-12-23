@@ -291,7 +291,6 @@ test("without --task a dry run reports every task; the output carries counts onl
   assert.deepEqual(Object.keys(report.tasks), [
     "withdrawn-applications", "participant-info", "public-profiles", "group-zones",
     "cancelled-profiles", "orphan-questionnaires", "dispatch-recipients", "ghost-team-members",
-    "legacy-acceptance-meetings",
   ]);
   assert.equal(report.tasks["participant-info"].staleKeys, 1);
   assert.doesNotMatch(JSON.stringify(report), new RegExp(`${t}|secret-nickname`));
@@ -541,66 +540,13 @@ test("G13 end to end on production-shaped data: dry run -> apply closes the one 
   assert.deepEqual([again.openScanned, again.withoutUsersDocument, again.closed], [1, 0, 0]);
 });
 
-// --- legacy acceptance-stage meeting and the Play review fixture ---------------
+// --- the Play review fixture ----------------------------------------------------
 
 const EVERYTHING = [
   "blindMeetings", "blindMeetingApplications", "blindMeetingDna", "blindMeetingDnaDrafts", "blindMeetingOpsReviews",
   "chat_rooms", "users", "heartTransactions", "notificationDispatchLog", "notifications", "blindMeetingParties",
   "blindMeetingStats", "blindMeetingReplacementOffers",
 ];
-const LEGACY_CREATED_AT = new Date("2026-08-31T03:00:00Z");
-
-/**
- * The production document of 2026-08-31, as the inventory describes it: the
- * removed acceptance stage, flagged by the lifecycle, six roster members of
- * whom two have no users document (one `accepted` seat, one `cancelled`
- * seat), a profile snapshot of everybody, applications bound to the meeting.
- * `overrides` changes the meeting document; `intact` keeps all six accounts
- * and seats.
- */
-async function seedLegacyAcceptanceMeeting(t, { overrides = {}, intact = false, applicationExtra = {} } = {}) {
-  const males = [1, 2, 3].map((i) => `${t}_m${i}`);
-  const females = [1, 2, 3].map((i) => `${t}_f${i}`);
-  const all = [...males, ...females];
-  const meetingId = `${t}_legacy`;
-  const meeting = `blindMeetings/${meetingId}`;
-  for (const uid of males) await fx.seedUser(uid, "male");
-  for (const uid of females) await fx.seedUser(uid, "female");
-  const goneAccepted = males[0], goneCancelled = females[2], invited = females[1];
-  await db.doc(meeting).set({
-    meetingType: "blindTasteMeeting", schemaVersion: 1, algorithmVersion: "legacy",
-    status: "awaitingAcceptance", serverStatus: "awaiting_acceptance",
-    slotId: "2026-09-05_evening", teamAUserIds: males, teamBUserIds: females, participantIds: all, waitlistIds: [],
-    legacyRepairRequired: true,
-    legacyRepairReasons: ["participant_status:cancelled", `application_detached:${goneCancelled}`],
-    legacyRepairFlaggedAt: LEGACY_CREATED_AT, createdAt: LEGACY_CREATED_AT,
-    ...overrides,
-  });
-  for (const uid of all) {
-    const status = intact ? "accepted" : uid === goneCancelled ? "cancelled" : uid === invited ? "invited" : "accepted";
-    await db.doc(`${meeting}/participants/${uid}`).set({
-      userId: uid, team: males.includes(uid) ? "teamA" : "teamB", status, serverStatus: status, createdAt: LEGACY_CREATED_AT,
-    });
-    await db.doc(`${meeting}/publicProfiles/${uid}`).set({ userId: uid, nickname: `nick_${uid}`, department: "dept", mbti: "ENFP", oneLineIntro: "profile content" });
-    if (!intact && uid === goneCancelled) continue; // the cancelled seat's holder left no application
-    const applicationStatus = uid === invited && !intact ? "invited" : "accepted";
-    await db.doc(`blindMeetingApplications/${uid}`).set({
-      userId: uid, open: false, status: applicationStatus, serverStatus: applicationStatus, stage: "awaitingAcceptance",
-      meetingId, requestedDateKeys: ["2026-09-05"], prefersAlcoholFree: false, waitlistOptIn: true, appliedAt: LEGACY_CREATED_AT,
-      ...applicationExtra,
-    });
-  }
-  await db.doc(`blindMeetingOpsReviews/${meetingId}_meeting_legacy_status_repair`).set({
-    meetingId, userId: "meeting", kind: "legacy_status_repair", status: "open",
-    detail: { reasons: ["participant_status:cancelled", `application_detached:${goneCancelled}`] }, createdAt: LEGACY_CREATED_AT,
-  });
-  await db.doc(`blindMeetingDna/${goneAccepted}`).set({ availableDateKeys: ["2026-09-05"] });
-  await db.doc(`blindMeetingDnaDrafts/${goneAccepted}`).set({ step: 2 });
-  await db.doc(`blindMeetingDna/${males[1]}`).set({ availableDateKeys: ["2026-09-05"] });
-  if (!intact) for (const uid of [goneAccepted, goneCancelled]) await db.doc(`users/${uid}`).delete();
-  return { meetingId, meeting, males, females, all, goneAccepted, goneCancelled, invited, live: all.filter((uid) => intact || (uid !== goneAccepted && uid !== goneCancelled)) };
-}
-
 /** The store-review fixture meeting (playReviewAccess.ts): chat_open, six confirmed fixture seats, a room. */
 async function seedReviewFixtureMeeting(t, meetingOverrides = {}) {
   const teamA = [1, 2, 3].map((i) => `${t}_ra${i}`), teamB = [1, 2, 3].map((i) => `${t}_rb${i}`);
@@ -629,112 +575,6 @@ const fixturePaths = (dumped, fixture) => Object.fromEntries(Object.entries(dump
   docPath.startsWith(`blindMeetings/${fixture.meetingId}`) || docPath.startsWith(`chat_rooms/${fixture.roomId}`) ||
   fixture.all.some((uid) => docPath.endsWith(`/${uid}`))));
 
-test("legacy-acceptance-meetings on the production shape: the flagged acceptance-stage meeting with two missing accounts is closed in one step (no push, no heart, no re-open); the remaining members can apply again; a second run finds nothing", async () => {
-  const t = tag("lam");
-  const legacy = await seedLegacyAcceptanceMeeting(t);
-  const fixture = await seedReviewFixtureMeeting(t);
-  const before = await dump(...EVERYTHING);
-
-  const dry = (await run("--task", "legacy-acceptance-meetings")).tasks["legacy-acceptance-meetings"];
-  assert.deepEqual(
-    [dry.meetingsScanned, dry.reviewFixtureMeetingsSkipped, dry.legacyAcceptanceMeetings, dry.wouldClose, dry.closed, dry.leftAlone],
-    [2, 1, 1, 1, 0, {}]
-  );
-  assert.deepEqual(
-    [dry.rosterWithoutUsersDocument, dry.seatsToCancel, dry.applicationsToClose, dry.applicationsOfMissingAccounts, dry.profilesToDelete],
-    [2, 5, 5, 1, 6],
-    "two missing accounts; five seats still open; five bound applications, one of a missing account; six snapshots"
-  );
-  assert.deepEqual(await dump(...EVERYTHING), before, "a dry run writes nothing");
-
-  const applied = (await run("--apply", "--task", "legacy-acceptance-meetings")).tasks["legacy-acceptance-meetings"];
-  assert.deepEqual(
-    [applied.closed, applied.seatsCancelled, applied.applicationsClosed, applied.profilesDeleted, applied.changedMeanwhile, applied.failed],
-    [1, 5, 5, 6, 0, 0]
-  );
-  const after = await dump(...EVERYTHING);
-
-  // Exactly the legacy meeting's documents changed.
-  const expectedChanged = [
-    legacy.meeting,
-    ...legacy.all.filter((uid) => uid !== legacy.goneCancelled).map((uid) => `${legacy.meeting}/participants/${uid}`),
-    ...legacy.all.filter((uid) => uid !== legacy.goneCancelled).map((uid) => `blindMeetingApplications/${uid}`),
-    ...legacy.all.map((uid) => `${legacy.meeting}/publicProfiles/${uid}`),
-    `blindMeetingDna/${legacy.goneAccepted}`, `blindMeetingDnaDrafts/${legacy.goneAccepted}`,
-    `blindMeetingOpsReviews/${legacy.meetingId}_meeting_legacy_status_repair`,
-  ];
-  assert.deepEqual(Object.keys(before).filter((docPath) => after[docPath] !== before[docPath]).sort(), expectedChanged.sort());
-  assert.deepEqual(Object.keys(after).filter((docPath) => !(docPath in before)), [], "nothing is created: no users document, no ledger entry, no dispatch record, no notification");
-
-  const meeting = await data(legacy.meeting);
-  assert.deepEqual(
-    [meeting.status, meeting.serverStatus, meeting.cancelReason, meeting.legacyRepairRequired, "legacyRepairReasons" in meeting],
-    ["cancelled", "cancelled", "legacy_acceptance_unrecoverable", false, false]
-  );
-  assert.deepEqual(meeting.participantIds, legacy.all, "the roster is history, not rewritten");
-  for (const uid of legacy.all) {
-    assert.equal((await data(`${legacy.meeting}/participants/${uid}`)).serverStatus, "cancelled", "every seat is cancelled");
-    assert.equal(await exists(`${legacy.meeting}/publicProfiles/${uid}`), false, "no profile snapshot stays under a cancelled meeting");
-  }
-  for (const uid of legacy.live) {
-    const application = await data(`blindMeetingApplications/${uid}`);
-    assert.deepEqual(
-      [application.open, application.serverStatus, application.stage, application.meetingId, application.closedReason, application.accountDeleted],
-      [false, "cancelled", "cancelled", null, "legacy_acceptance_meeting_closed", undefined]
-    );
-    assert.deepEqual(application.requestedDateKeys, ["2026-09-05"], "an existing member's own data is not erased");
-    assert.equal(await fx.heartBalanceOf(uid), 100, "no heart moves");
-  }
-  const gone = await data(`blindMeetingApplications/${legacy.goneAccepted}`);
-  assert.deepEqual(
-    [gone.open, gone.serverStatus, gone.meetingId, gone.closedReason, gone.accountDeleted, gone.requestedDateKeys, "prefersAlcoholFree" in gone],
-    [false, "cancelled", null, "applicant_account_missing", true, [], false],
-    "the application of a missing account is closed as the account deletion closes it"
-  );
-  assert.deepEqual([await exists(`blindMeetingDna/${legacy.goneAccepted}`), await exists(`blindMeetingDnaDrafts/${legacy.goneAccepted}`)], [false, false]);
-  assert.equal(await exists(`blindMeetingDna/${legacy.males[1]}`), true, "an existing member keeps the questionnaire");
-  assert.equal(await exists(`users/${legacy.goneAccepted}`), false);
-  const review = await data(`blindMeetingOpsReviews/${legacy.meetingId}_meeting_legacy_status_repair`);
-  assert.deepEqual([review.status, review.resolution, review.detail], ["resolved", "legacy_acceptance_unrecoverable", { reasons: ["legacy_acceptance_unrecoverable"] }]);
-  assert.ok(!JSON.stringify(review).includes(legacy.goneCancelled), "no reason names an application id (= a uid) any more");
-  assert.deepEqual(fixturePaths(after, fixture), fixturePaths(before, fixture), "the review fixture is untouched");
-
-  // What the closure is for: a remaining member is no longer locked out.
-  const again = legacy.live[0];
-  await fx.payAndApply(again, [fx.dateKeyInWindow(6)]);
-  const reapplied = await data(`blindMeetingApplications/${again}`);
-  assert.deepEqual([reapplied.open, reapplied.serverStatus, reapplied.meetingId ?? null], [true, "applied", null]);
-
-  const second = (await run("--apply", "--task", "legacy-acceptance-meetings")).tasks["legacy-acceptance-meetings"];
-  assert.deepEqual([second.legacyAcceptanceMeetings, second.wouldClose, second.closed, second.leftAlone], [0, 0, 0, {}], "idempotent: a closed meeting is not a legacy acceptance meeting");
-  // And nothing else in the script finds work on it (a cancelled meeting without snapshots).
-  const all = (await run("--apply", "--task", "all")).tasks;
-  assert.deepEqual([all["cancelled-profiles"].profiles, all["public-profiles"].profilesOfVacatedSeats, all["orphan-questionnaires"].documentsOfMissingAccounts], [0, 0, 0]);
-});
-
-test("legacy-acceptance-meetings leaves alone, by reason: a meeting the lifecycle has not flagged, a flagged meeting whose roster is whole, a heart charge, a deposit record, a replacement in progress, a group room", async () => {
-  const cases = [
-    ["not_flagged", { overrides: { legacyRepairRequired: false } }],
-    ["roster_intact", { intact: true }],
-    ["heart_charge", { applicationExtra: { heartChargeCount: 1, heartCost: 30 } }],
-    ["legacy_payment_record", { overrides: { depositIntentId: "legacy_intent" } }],
-    ["replacement_in_progress", { overrides: { replacementSearchActive: true } }],
-    ["has_group_room", { overrides: { groupChatId: "some_room" } }],
-  ];
-  for (const [reason, options] of cases) await seedLegacyAcceptanceMeeting(tag(`la${reason.slice(0, 3)}`), options);
-  // An offered replacement also counts as "in progress".
-  const offered = await seedLegacyAcceptanceMeeting(tag("laoff"));
-  await db.doc(`blindMeetingReplacementOffers/${offered.meetingId}_offer`).set({ meetingId: offered.meetingId, offerStatus: "offered" });
-  const before = await dump(...EVERYTHING);
-
-  const expected = { not_flagged: 1, roster_intact: 1, heart_charge: 1, legacy_payment_record: 1, replacement_in_progress: 2, has_group_room: 1 };
-  const dry = (await run("--task", "legacy-acceptance-meetings")).tasks["legacy-acceptance-meetings"];
-  assert.deepEqual([dry.legacyAcceptanceMeetings, dry.wouldClose, dry.leftAlone], [7, 0, expected]);
-  const applied = (await run("--apply", "--task", "legacy-acceptance-meetings")).tasks["legacy-acceptance-meetings"];
-  assert.deepEqual([applied.legacyAcceptanceMeetings, applied.closed, applied.changedMeanwhile, applied.failed, applied.leftAlone], [7, 0, 0, 0, expected]);
-  assert.deepEqual(await dump(...EVERYTHING), before, "apply writes nothing for a meeting that is left alone");
-});
-
 test("the Play review fixture is never written by any task: `--apply --task all` leaves the fixture meeting, its seats, snapshots, room, applications and accounts byte-identical — even when the fixture carries what each task looks for", async () => {
   const t = tag("rf");
   const fixture = await seedReviewFixtureMeeting(t);
@@ -757,12 +597,11 @@ test("the Play review fixture is never written by any task: `--apply --task all`
   assert.deepEqual(await dump(...EVERYTHING), before, "apply of every task writes nothing to a fixture document");
   for (const tasks of [dry, applied]) {
     assert.deepEqual(
-      [tasks["legacy-acceptance-meetings"].reviewFixtureMeetingsSkipped, tasks["legacy-acceptance-meetings"].legacyAcceptanceMeetings,
-        tasks["public-profiles"].reviewFixtureMeetingsSkipped, tasks["public-profiles"].profilesOfVacatedSeats,
+      [tasks["public-profiles"].reviewFixtureMeetingsSkipped, tasks["public-profiles"].profilesOfVacatedSeats,
         tasks["cancelled-profiles"].reviewFixtureMeetingsSkipped, tasks["cancelled-profiles"].cancelledMeetings,
         tasks["participant-info"].reviewFixtureRoomsSkipped, tasks["participant-info"].staleKeys,
         tasks["withdrawn-applications"].reviewFixtureApplicationsSkipped, tasks["withdrawn-applications"].withoutUsersDocument],
-      [3, 0, 3, 0, 3, 0, 3, 0, 1, 0]
+      [3, 0, 3, 0, 3, 0, 1, 0]
     );
   }
 });
